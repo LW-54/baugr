@@ -1,5 +1,5 @@
 //! Kosaraju SCC stratification and observer-local stratified fixed-point quenching
-//! over full value-carrying promise states `P -> Option<Body<O, U>>`.
+//! over unified 3-variant specifications (`Spec::Fixed`, `Spec::Conditional`, `Spec::Derived`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::cond::{Cond, Obs};
 use super::system::{CompatIndex, PromiseSystem};
 use super::{
-    Binding, Body, DeriveAlgebra, EvalError, LocalView, ObservedOffer, ObservedUse, Promise,
+    AlgebraBody, Binding, Body, DeriveAlgebra, EvalError, LocalView, ObservedBinding, Promise,
     Resolved, Spec,
 };
 
@@ -21,7 +21,7 @@ where
     /// Computes a minimal valid stratification rank per promise via Kosaraju SCC decomposition.
     ///
     /// Positive `Cond` dependencies satisfy `rank(dep) <= rank(p)`; negated `Cond`
-    /// dependencies and all value-derivation `Obs` dependencies satisfy `rank(dep) < rank(p)`.
+    /// dependencies and all `Spec::Derived` `Obs` dependencies satisfy `rank(dep) < rank(p)`.
     /// By Lean 4 theorem `stratification_independent` (Apt–Blair–Walker), any valid
     /// stratification yields the exact same resolved value state.
     ///
@@ -127,15 +127,58 @@ where
         Ok(strata)
     }
 
-    fn runtime_overlap(
+    fn partner_overlap(
         &self,
         bodies: &BTreeMap<P, Body<D::Offer, D::Use>>,
-        offer_id: &P,
-        use_id: &P,
+        pq: &Promise<A, P, D::Offer, D::Use, R>,
+        partner_id: &P,
     ) -> Option<D::Overlap> {
-        match (bodies.get(offer_id), bodies.get(use_id)) {
-            (Some(Body::Offer(ob)), Some(Body::Use(ub))) => self.algebra.overlap(ob, ub),
-            _ => None,
+        if pq.is_offer() {
+            match (bodies.get(&pq.id), bodies.get(partner_id)) {
+                (Some(Body::Offer(ob)), Some(Body::Use(ub))) => self.algebra.overlap(ob, ub),
+                _ => None,
+            }
+        } else {
+            match (bodies.get(partner_id), bodies.get(&pq.id)) {
+                (Some(Body::Offer(ob)), Some(Body::Use(ub))) => self.algebra.overlap(ob, ub),
+                _ => None,
+            }
+        }
+    }
+
+    fn eval_obs_count<F>(
+        &self,
+        compat: &CompatIndex<P>,
+        alpha: &F,
+        bodies: &BTreeMap<P, Body<D::Offer, D::Use>>,
+        me: &A,
+        obs: &Obs<P>,
+    ) -> usize
+    where
+        F: Fn(&A, &P) -> bool,
+    {
+        match obs {
+            Obs::Promise(q) => usize::from(self.promises.get(q).is_some_and(|pq| {
+                self.hierarchy.in_boundary(me, &pq.promiser)
+                    && bodies.contains_key(q)
+                    && alpha(me, q)
+            })),
+            Obs::Bindings(q) => {
+                let Some(pq) = self.promises.get(q) else {
+                    return 0;
+                };
+                if &pq.promiser != me || !bodies.contains_key(q) || !alpha(me, q) {
+                    return 0;
+                }
+                compat.visible_partners.get(q).map_or(0, |partners| {
+                    partners
+                        .iter()
+                        .filter(|pid| {
+                            self.partner_overlap(bodies, pq, pid).is_some() && alpha(me, pid)
+                        })
+                        .count()
+                })
+            }
         }
     }
 
@@ -151,65 +194,11 @@ where
         F: Fn(&A, &P) -> bool,
     {
         match cond {
-            Cond::SelfPromise(q) => self
-                .promises
-                .get(q)
-                .is_some_and(|pq| &pq.promiser == me && bodies.contains_key(q) && alpha(me, q)),
-            Cond::Interior(q) => self.promises.get(q).is_some_and(|pq| {
-                self.hierarchy.visible_interior(me, &pq.promiser)
-                    && bodies.contains_key(q)
-                    && alpha(me, q)
-            }),
-            Cond::Assisted {
-                use_id,
-                min_providers,
-            } => {
-                let Some(pu) = self.promises.get(use_id) else {
-                    return false;
-                };
-                if &pu.promiser != me
-                    || !pu.is_use()
-                    || !bodies.contains_key(use_id)
-                    || !alpha(me, use_id)
-                {
-                    return false;
-                }
-                let n = compat.offers_for_use.get(use_id).map_or(0, |offers| {
-                    offers
-                        .iter()
-                        .filter(|oid| {
-                            self.runtime_overlap(bodies, oid, use_id).is_some() && alpha(me, oid)
-                        })
-                        .count()
+            Cond::Count(k, os) => {
+                let sum = os.iter().fold(0usize, |acc, o| {
+                    acc.saturating_add(self.eval_obs_count(compat, alpha, bodies, me, o))
                 });
-                n >= *min_providers
-            }
-            Cond::Accepted {
-                offer_id,
-                min_acceptors,
-            } => {
-                let Some(po) = self.promises.get(offer_id) else {
-                    return false;
-                };
-                if &po.promiser != me
-                    || !po.is_offer()
-                    || !bodies.contains_key(offer_id)
-                    || !alpha(me, offer_id)
-                {
-                    return false;
-                }
-                let n = compat
-                    .visible_uses_for_offer
-                    .get(offer_id)
-                    .map_or(0, |uses| {
-                        uses.iter()
-                            .filter(|uid| {
-                                self.runtime_overlap(bodies, offer_id, uid).is_some()
-                                    && alpha(me, uid)
-                            })
-                            .count()
-                    });
-                n >= *min_acceptors
+                sum >= *k
             }
             Cond::AtLeast(k, cs) => {
                 cs.iter()
@@ -232,88 +221,47 @@ where
     where
         F: Fn(&A, &P) -> bool,
     {
-        let mut self_bodies = Vec::new();
-        let mut assisted_offers = Vec::new();
-        let mut accepted_uses = Vec::new();
-        let mut interior_bodies = Vec::new();
+        let mut promises = Vec::new();
+        let mut bindings = Vec::new();
 
         for o in obs {
             match o {
-                Obs::SelfPromise(q) => {
+                Obs::Promise(q) => {
                     if let (Some(pq), Some(b)) = (self.promises.get(q), bodies.get(q))
+                        && self.hierarchy.in_boundary(me, &pq.promiser)
+                        && alpha(me, q)
+                    {
+                        promises.push((&pq.id, &pq.promiser, b));
+                    }
+                }
+                Obs::Bindings(q) => {
+                    if let Some(pq) = self.promises.get(q)
                         && &pq.promiser == me
+                        && bodies.contains_key(q)
                         && alpha(me, q)
+                        && let Some(partners) = compat.visible_partners.get(q)
                     {
-                        self_bodies.push((&pq.id, b));
-                    }
-                }
-                Obs::Assisted(use_id) => {
-                    if let (Some(pu), Some(Body::Use(ub))) =
-                        (self.promises.get(use_id), bodies.get(use_id))
-                        && &pu.promiser == me
-                        && pu.is_use()
-                        && alpha(me, use_id)
-                        && let Some(offers) = compat.offers_for_use.get(use_id)
-                    {
-                        for oid in offers {
-                            if alpha(me, oid)
-                                && let (Some(po), Some(Body::Offer(ob))) =
-                                    (self.promises.get(oid), bodies.get(oid))
-                                && let Some(ov) = self.algebra.overlap(ob, ub)
+                        for pid in partners {
+                            if alpha(me, pid)
+                                && let (Some(px), Some(pb)) =
+                                    (self.promises.get(pid), bodies.get(pid))
+                                && let Some(ov) = self.partner_overlap(bodies, pq, pid)
                             {
-                                assisted_offers.push(ObservedOffer {
-                                    use_id: &pu.id,
-                                    offer_id: &po.id,
-                                    promiser: &po.promiser,
-                                    offer: ob,
+                                bindings.push(ObservedBinding {
+                                    own_id: &pq.id,
+                                    partner_id: &px.id,
+                                    partner_agent: &px.promiser,
+                                    partner_body: pb,
                                     overlap: ov,
                                 });
                             }
                         }
-                    }
-                }
-                Obs::Accepted(offer_id) => {
-                    if let (Some(po), Some(Body::Offer(ob))) =
-                        (self.promises.get(offer_id), bodies.get(offer_id))
-                        && &po.promiser == me
-                        && po.is_offer()
-                        && alpha(me, offer_id)
-                        && let Some(uses) = compat.visible_uses_for_offer.get(offer_id)
-                    {
-                        for uid in uses {
-                            if alpha(me, uid)
-                                && let (Some(pu), Some(Body::Use(ub))) =
-                                    (self.promises.get(uid), bodies.get(uid))
-                                && let Some(ov) = self.algebra.overlap(ob, ub)
-                            {
-                                accepted_uses.push(ObservedUse {
-                                    offer_id: &po.id,
-                                    use_id: &pu.id,
-                                    consumer: &pu.promiser,
-                                    use_body: ub,
-                                    overlap: ov,
-                                });
-                            }
-                        }
-                    }
-                }
-                Obs::Interior(q) => {
-                    if let (Some(pq), Some(b)) = (self.promises.get(q), bodies.get(q))
-                        && self.hierarchy.visible_interior(me, &pq.promiser)
-                        && alpha(me, q)
-                    {
-                        interior_bodies.push((&pq.id, &pq.promiser, b));
                     }
                 }
             }
         }
 
-        LocalView {
-            self_bodies,
-            assisted_offers,
-            accepted_uses,
-            interior_bodies,
-        }
+        LocalView { promises, bindings }
     }
 }
 
@@ -325,32 +273,8 @@ where
     D::Offer: Clone,
     D::Use: Clone,
 {
-    fn eval_rule<F>(
-        &self,
-        compat: &CompatIndex<P>,
-        alpha: &F,
-        bodies: &BTreeMap<P, Body<D::Offer, D::Use>>,
-        pr: &Promise<A, P, D::Offer, D::Use, R>,
-    ) -> Option<Body<D::Offer, D::Use>>
-    where
-        F: Fn(&A, &P) -> bool,
-    {
-        match &pr.body {
-            Body::Offer(Spec::Fixed(o)) => Some(Body::Offer(o.clone())),
-            Body::Use(Spec::Fixed(u)) => Some(Body::Use(u.clone())),
-            Body::Offer(Spec::Derived { obs, rule }) => {
-                let view = self.build_local_view(compat, alpha, bodies, &pr.promiser, obs);
-                self.algebra.derive_offer(rule, &view).map(Body::Offer)
-            }
-            Body::Use(Spec::Derived { obs, rule }) => {
-                let view = self.build_local_view(compat, alpha, bodies, &pr.promiser, obs);
-                self.algebra.derive_use(rule, &view).map(Body::Use)
-            }
-        }
-    }
-
     /// Resolves quenched promise bodies and active bindings under observer-local
-    /// assessment `alpha(observer, promise_id)` (`ADR-0018` A3; `arXiv:2606.08552v1` L1070).
+    /// assessment `alpha(observer, promise_id)` (`arXiv:2606.08552v1` L1070).
     ///
     /// # Errors
     /// Returns [`EvalError::UnstratifiableCycle`] if the system cannot be stratified.
@@ -364,53 +288,118 @@ where
         let mut bodies: BTreeMap<P, Body<D::Offer, D::Use>> = BTreeMap::new();
 
         for s in 0..=max_s {
-            let cur_ids: Vec<P> = strata
-                .iter()
-                .filter(|(_, r)| **r == s)
-                .map(|(p, _)| p.clone())
-                .collect();
+            let mut cond_ids: Vec<P> = Vec::new();
+            let mut deferred: Vec<(P, AlgebraBody<D>)> = Vec::new();
 
-            // Pre-evaluate every promise's rule once on the frozen lower strata `< s`.
-            let mut candidates: BTreeMap<P, Body<D::Offer, D::Use>> = BTreeMap::new();
-            for pid in &cur_ids {
-                if let Some(pr) = self.promises.get(pid)
-                    && let Some(body) = self.eval_rule(&compat, &alpha, &bodies, pr)
-                {
-                    candidates.insert(pid.clone(), body);
+            // `Fixed` and `Derived` depend strictly on frozen lower strata `< s`: evaluate ONCE
+            // against pure `< s` `bodies`, bypassing the Jacobi fixed-point loop completely.
+            for (pid, &rank) in &strata {
+                if rank != s {
+                    continue;
                 }
-            }
-
-            // Synchronous Jacobi step within stratum `s`: candidates are frozen, so fixed-point
-            // convergence tracks presence flips with zero `BTreeMap` cloning and no `PartialEq` bound.
-            loop {
-                let mut to_insert = Vec::new();
-                let mut to_remove = Vec::new();
-                for pid in &cur_ids {
-                    if let Some(pr) = self.promises.get(pid) {
-                        let active = candidates.contains_key(pid)
-                            && self.eval_cond(&compat, &alpha, &bodies, &pr.promiser, &pr.cond);
-                        let was_active = bodies.contains_key(pid);
-                        if active && !was_active {
-                            to_insert.push(pid.clone());
-                        } else if !active && was_active {
-                            to_remove.push(pid.clone());
+                let Some(pr) = self.promises.get(pid) else {
+                    continue;
+                };
+                match &pr.body {
+                    Body::Offer(Spec::Fixed(v)) => {
+                        deferred.push((pid.clone(), Body::Offer(v.clone())));
+                    }
+                    Body::Use(Spec::Fixed(v)) => {
+                        deferred.push((pid.clone(), Body::Use(v.clone())));
+                    }
+                    Body::Offer(Spec::Derived { obs, rule }) => {
+                        let view =
+                            self.build_local_view(&compat, &alpha, &bodies, &pr.promiser, obs);
+                        if let Some(v) = self.algebra.derive_offer(rule, &view) {
+                            deferred.push((pid.clone(), Body::Offer(v)));
                         }
                     }
-                }
-                if to_insert.is_empty() && to_remove.is_empty() {
-                    break;
-                }
-                for pid in to_insert {
-                    if let Some(body) = candidates.get(&pid) {
-                        bodies.insert(pid, body.clone());
+                    Body::Use(Spec::Derived { obs, rule }) => {
+                        let view =
+                            self.build_local_view(&compat, &alpha, &bodies, &pr.promiser, obs);
+                        if let Some(v) = self.algebra.derive_use(rule, &view) {
+                            deferred.push((pid.clone(), Body::Use(v)));
+                        }
+                    }
+                    Body::Offer(Spec::Conditional { .. }) | Body::Use(Spec::Conditional { .. }) => {
+                        cond_ids.push(pid.clone());
                     }
                 }
-                for pid in to_remove {
-                    bodies.remove(&pid);
-                }
+            }
+            for (pid, body) in deferred {
+                bodies.insert(pid, body);
+            }
+
+            if !cond_ids.is_empty() {
+                self.converge_conditionals(&compat, &alpha, &cond_ids, &mut bodies);
             }
         }
 
+        let bindings = self.collect_active_bindings(&compat, &alpha, &bodies);
+        Ok(Resolved {
+            bodies,
+            bindings,
+            strata,
+        })
+    }
+
+    fn converge_conditionals<F>(
+        &self,
+        compat: &CompatIndex<P>,
+        alpha: &F,
+        cond_ids: &[P],
+        bodies: &mut BTreeMap<P, AlgebraBody<D>>,
+    ) where
+        F: Fn(&A, &P) -> bool,
+    {
+        loop {
+            let mut to_insert = Vec::new();
+            let mut to_remove = Vec::new();
+            for pid in cond_ids {
+                let Some(pr) = self.promises.get(pid) else {
+                    continue;
+                };
+                let active = pr
+                    .cond()
+                    .is_some_and(|c| self.eval_cond(compat, alpha, bodies, &pr.promiser, c));
+                let was_active = bodies.contains_key(pid);
+                if active && !was_active {
+                    to_insert.push(pid.clone());
+                } else if !active && was_active {
+                    to_remove.push(pid.clone());
+                }
+            }
+            if to_insert.is_empty() && to_remove.is_empty() {
+                break;
+            }
+            for pid in to_insert {
+                if let Some(pr) = self.promises.get(&pid) {
+                    match &pr.body {
+                        Body::Offer(Spec::Conditional { value, .. }) => {
+                            bodies.insert(pid, Body::Offer(value.clone()));
+                        }
+                        Body::Use(Spec::Conditional { value, .. }) => {
+                            bodies.insert(pid, Body::Use(value.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for pid in to_remove {
+                bodies.remove(&pid);
+            }
+        }
+    }
+
+    fn collect_active_bindings<F>(
+        &self,
+        compat: &CompatIndex<P>,
+        alpha: &F,
+        bodies: &BTreeMap<P, AlgebraBody<D>>,
+    ) -> Vec<Binding<A, P, D::Overlap>>
+    where
+        F: Fn(&A, &P) -> bool,
+    {
         let mut bindings = Vec::new();
         for po in self.promises.values() {
             if !po.is_offer() {
@@ -443,12 +432,7 @@ where
                 }
             }
         }
-
-        Ok(Resolved {
-            bodies,
-            bindings,
-            strata,
-        })
+        bindings
     }
 
     /// Static compile-time resolution under uniform optimistic assessment `α ≡ true`.

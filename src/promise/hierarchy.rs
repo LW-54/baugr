@@ -1,7 +1,8 @@
-//! Strictly acyclic dressed superagent containment forest & opaque wall checks
-//! (`arXiv:1505.01716v1` §§3.3–3.7).
+//! Strictly acyclic dressed superagent containment forest & O(1) Opaque-Chamber
+//! encapsulation (`arXiv:1505.01716v1` §§3.3–3.7; Lean 4 `noOpaqueWall_iff_sameChamberOrBorder`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::borrow::Borrow;
 use core::fmt;
 
 /// Error returned when a superagent containment operation violates the strict tree/forest invariant.
@@ -103,50 +104,86 @@ impl<A: Ord + Clone> Hierarchy<A> {
         Ok(())
     }
 
-    pub fn parent_of(&self, agent: &A) -> Option<&A> {
+    pub fn parent_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
+    where
+        A: Borrow<Q>,
+    {
         self.parent.get(agent)
     }
 
-    pub fn is_strict_ancestor(&self, ancestor: &A, node: &A) -> bool {
-        let mut cur = node;
-        while let Some(p) = self.parent.get(cur) {
-            if p == ancestor {
-                return true;
+    /// Nearest strict opaque ancestor ("chamber") of `agent`, or `None` at the top level.
+    pub fn chamber_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
+    where
+        A: Borrow<Q>,
+    {
+        let mut cur = self.parent.get(agent)?;
+        loop {
+            if self.opaque_superagents.contains(cur.borrow()) {
+                return Some(cur);
             }
-            cur = p;
+            cur = self.parent.get(cur.borrow())?;
         }
-        false
     }
 
-    pub fn members_of(&self, superagent: &A) -> BTreeSet<A> {
+    pub fn is_strict_ancestor<Q: ?Sized + Ord>(&self, ancestor: &Q, node: &Q) -> bool
+    where
+        A: Borrow<Q>,
+    {
+        let Some(mut cur) = self.parent.get(node) else {
+            return false;
+        };
+        loop {
+            if cur.borrow() == ancestor {
+                return true;
+            }
+            let Some(p) = self.parent.get(cur.borrow()) else {
+                return false;
+            };
+            cur = p;
+        }
+    }
+
+    pub fn members_of<Q: ?Sized + Ord>(&self, superagent: &Q) -> BTreeSet<A>
+    where
+        A: Borrow<Q>,
+    {
         let mut out = BTreeSet::new();
-        if self.agents.contains(superagent) {
-            out.insert(superagent.clone());
+        if let Some(a) = self.agents.get(superagent) {
+            out.insert(a.clone());
         }
         for a in &self.agents {
-            if self.is_strict_ancestor(superagent, a) {
+            if self.is_strict_ancestor(superagent, a.borrow()) {
                 out.insert(a.clone());
             }
         }
         out
     }
 
+    /// Non-piercing chamber check (`noOpaqueWall_iff_sameChamberOrBorder`):
+    /// two agents share visibility iff they inhabit the same opaque chamber or one is
+    /// the enclosing opaque boundary of the other's chamber.
     pub fn no_opaque_wall(&self, a: &A, b: &A) -> bool {
-        for s in &self.opaque_superagents {
-            let a_strict = self.is_strict_ancestor(s, a);
-            let b_strict = self.is_strict_ancestor(s, b);
-            let a_in = a == s || a_strict;
-            let b_in = b == s || b_strict;
-            if (a_strict && !b_in) || (b_strict && !a_in) {
-                return false;
-            }
-        }
-        true
+        let ca = self.chamber_of(a);
+        let cb = self.chamber_of(b);
+        ca == cb || ca == Some(b) || cb == Some(a)
+    }
+
+    /// Precomputes the chamber map for all registered agents for O(1) repeated wall queries.
+    pub fn chamber_map(&self) -> BTreeMap<&A, Option<&A>> {
+        self.agents
+            .iter()
+            .map(|a| (a, self.chamber_of(a)))
+            .collect()
     }
 
     /// Direct visible interior relation: `me` strictly contains `sub` with NO intermediate
     /// opaque superagent wall separating them (enforces recursive Russian-doll Law II).
     pub fn visible_interior(&self, me: &A, sub: &A) -> bool {
         self.is_strict_ancestor(me, sub) && self.no_opaque_wall(me, sub)
+    }
+
+    /// Unified autonomy boundary membership: `me` itself or a directly visible strict sub-agent.
+    pub fn in_boundary(&self, me: &A, sub: &A) -> bool {
+        sub == me || self.visible_interior(me, sub)
     }
 }

@@ -1,8 +1,8 @@
 //! Multi-tenant cloud host tenancy (`arXiv:1505.01716v1` §4.1) using pure voluntary
-//! promises and conditions (`Cond::assisted`, `Cond::accepted`, and `+f(obs) | C`):
+//! promises, polarity-polymorphic `Obs::bindings` / `Cond::bound`, and `+f(obs)`:
 //! host `host1` accepts tenant terms and port requests, grants each TCP port exclusively
-//! to at most one tenant by construction (preventing collisions without external law
-//! wrappers), and enables power only once a tenant actually accepts its granted lease.
+//! to at most one tenant by construction, and enables power only once a tenant actually
+//! accepts its granted lease.
 //!
 //! Run with: `cargo run --example tenancy`
 
@@ -28,7 +28,7 @@ enum SvcUse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HostRule {
     /// Grants each requested port exclusively to the lexicographically first tenant
-    /// that meets the host's protocol requirement (no port collision possible).
+    /// once terms are accepted (no port collision possible).
     ExclusiveLease { tenant: &'static str, port: u16 },
 }
 
@@ -82,12 +82,14 @@ impl DeriveAlgebra<&'static str, &'static str, HostRule> for CloudAlg {
         rule: &HostRule,
         obs: &LocalView<'_, &'static str, &'static str, Self>,
     ) -> Option<SvcOffer> {
+        // Require at least one tenant to have accepted terms.
+        obs.bindings_of("h1:accept_terms").next()?;
         let HostRule::ExclusiveLease { tenant, port } = rule;
         // Pick the deterministic unique winner requesting `port` on `h1:recv_ports`.
         let mut requesters: Vec<(&'static str, u8)> = obs
-            .assisted("h1:recv_ports")
+            .bindings_of("h1:recv_ports")
             .filter_map(|e| match e.overlap {
-                Some((p, ver)) if p == *port => Some((*e.promiser, ver)),
+                Some((p, ver)) if p == *port => Some((*e.partner_agent, ver)),
                 _ => None,
             })
             .collect();
@@ -149,32 +151,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 proto_ver: 2,
             },
         ));
-        sys.add_promise(
-            Promise::derive_offer(
-                lease_id,
-                "host1",
-                AgentSet::single(t),
-                [Obs::assisted("h1:recv_ports")],
-                HostRule::ExclusiveLease {
-                    tenant: t,
-                    port: 80,
-                },
-            )
-            .when(Cond::assisted("h1:accept_terms")),
-        );
+        sys.add_promise(Promise::derive_offer(
+            lease_id,
+            "host1",
+            AgentSet::single(t),
+            [
+                Obs::bindings("h1:accept_terms"),
+                Obs::bindings("h1:recv_ports"),
+            ],
+            HostRule::ExclusiveLease {
+                tenant: t,
+                port: 80,
+            },
+        ));
     }
 
-    // Tenant1 signs terms; host powers up only once its granted lease is actually accepted.
+    // Tenant1 signs terms; host powers up only once its granted lease offer is accepted (`Cond::bound`).
     sys.add_promise(Promise::offer(
         "t1:terms",
         "tenant1",
         AgentSet::single("host1"),
         SvcOffer::Terms,
     ));
-    sys.add_promise(
-        Promise::offer("h1:power", "host1", AgentSet::All, SvcOffer::Power)
-            .when(Cond::accepted("h1:lease_t1")),
-    );
+    sys.add_promise(Promise::offer_when(
+        "h1:power",
+        "host1",
+        AgentSet::All,
+        SvcOffer::Power,
+        Cond::bound("h1:lease_t1"),
+    ));
 
     let resolved = sys.resolve_optimistic()?;
     println!(

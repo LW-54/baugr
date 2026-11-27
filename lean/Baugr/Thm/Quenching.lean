@@ -1,6 +1,6 @@
 /-
-  Baugr.Thm.Quenching — Knaster-Tarski Quenching, Cycle Rejection, Locality & Polarity Monotonicity
-  Generalized to value-carrying promise states `State P O U = P → Option (Body O U)` (Baugr v0.4).
+  Baugr.Thm.Quenching — Knaster-Tarski Quenching, Cycle Rejection, Tight Locality &
+  Polarity Monotonicity over Unified 2-Atom `Obs`, Flat Counting `Cond` & 3-Variant `Spec`
 -/
 import Baugr.Promise
 
@@ -94,8 +94,7 @@ theorem mem_dedupList {α : Type} [DecidableEq α] {x : α} :
 theorem find?_id_eq {A P O U M : Type} [DecidableEq P]
     {sys : PromiseSystem A P O U M} {pid : P} {pr : Promise A P O U M}
     (h : sys.find? pid = some pr) : pr.id = pid := by
-  have h' : sys.promises.find? (fun y => y.id == pid) = some pr := h
-  have hbeq := List.find?_some h'
+  have hbeq := List.find?_some (p := fun y : Promise A P O U M => y.id == pid) h
   exact eq_of_beq hbeq
 
 theorem find?_isSome_of_mem {A P O U M : Type} [DecidableEq P]
@@ -119,7 +118,7 @@ theorem find?_eq_some_of_unique {A P O U M : Type} [DecidableEq P]
   exact hx
 
 -- ----------------------------------------------------------------------------
--- Flat state order & runtimeOverlap helpers
+-- Flat state order, runtimeOverlap & partnerOverlap helpers
 -- ----------------------------------------------------------------------------
 
 theorem StateLe_isSome {P O U : Type} {S₁ S₂ : State P O U}
@@ -151,29 +150,116 @@ theorem runtimeOverlap_isSome_imp_mayBind {A P O U M : Type} [DecidableEq A]
   | false => simp [hmb] at h
   | true => rfl
 
-theorem runtimeOverlap_some_imp_mayBind {A P O U M : Type} [DecidableEq A]
-    (sys : PromiseSystem A P O U M) (S : State P O U) (po pu : Promise A P O U M) (m : M)
-    (h : runtimeOverlap sys S po pu = some m) :
-    mayBind sys po pu = true :=
-  runtimeOverlap_isSome_imp_mayBind sys S po pu (by simp [h])
+theorem partnerOverlap_isSome_imp_mayPartner {A P O U M : Type} [DecidableEq A]
+    (sys : PromiseSystem A P O U M) (S : State P O U) (me : A)
+    (pq px : Promise A P O U M)
+    (h : (partnerOverlap sys S me pq px).isSome = true) :
+    mayPartner sys me pq px = true := by
+  simp only [partnerOverlap] at h
+  cases hmp : mayPartner sys me pq px with
+  | false => simp [hmp] at h
+  | true => rfl
 
-theorem runtimeOverlap_eq_of_eq {A P O U M : Type} [DecidableEq A]
-    (sys : PromiseSystem A P O U M) (S₁ S₂ : State P O U) (po pu : Promise A P O U M)
-    (ho : S₁ po.id = S₂ po.id) (hu : S₁ pu.id = S₂ pu.id) :
-    runtimeOverlap sys S₁ po pu = runtimeOverlap sys S₂ po pu := by
-  simp [runtimeOverlap, ho, hu]
+theorem partnerOverlap_eq_of_eq {A P O U M : Type} [DecidableEq A]
+    (sys : PromiseSystem A P O U M) (S₁ S₂ : State P O U) (me : A)
+    (pq px : Promise A P O U M)
+    (hq : S₁ pq.id = S₂ pq.id) (hx : S₁ px.id = S₂ px.id) :
+    partnerOverlap sys S₁ me pq px = partnerOverlap sys S₂ me pq px := by
+  simp [partnerOverlap, runtimeOverlap, hq, hx]
 
 -- ----------------------------------------------------------------------------
--- Polarity-indexed dependency lemmas & local evaluation congruence
+-- Exact static cardinality upper bounds (justifies zero phantom causal edges!)
 -- ----------------------------------------------------------------------------
 
-mutual
-theorem condDeps_neg_flip {A P O U M : Type} [DecidableEq A] [DecidableEq P]
-    (sys : PromiseSystem A P O U M) (me : A) (b : Bool) (d : P) :
-    ∀ (c : Cond P),
-    (∃ n, (d, n) ∈ condDeps sys me b c) ↔ (∃ n, (d, n) ∈ condDeps sys me (!b) c)
-  | .selfPromise q => by
-    simp only [condDeps]
+theorem evalObsCount_le_max {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α : Assessment A P) (S : State P O U) (me : A) (o : Obs P) :
+    evalObsCount sys α S me o ≤ maxObsCount sys me o := by
+  cases o with
+  | promise q =>
+    simp only [evalObsCount, maxObsCount]
+    cases sys.find? q with
+    | none => exact Nat.le_refl 0
+    | some pq =>
+      cases hbd : inBoundary sys.hierarchy sys.agents me pq.promiser with
+      | false => simp [hbd]
+      | true => simp only [hbd, Bool.true_and, ↓reduceIte]; split <;> omega
+  | bindings q =>
+    simp only [evalObsCount, maxObsCount]
+    cases sys.find? q with
+    | none => exact Nat.le_refl 0
+    | some pq =>
+      cases hown : (pq.promiser == me) with
+      | false => simp [hown]
+      | true =>
+        simp only [hown, Bool.true_and, ↓reduceIte]
+        split
+        · exact countP_mono _ _ sys.promises (fun px _ h => by
+            simp only [Bool.and_eq_true] at h
+            exact partnerOverlap_isSome_imp_mayPartner sys S me pq px h.1)
+        · exact Nat.zero_le _
+
+theorem evalObsSum_le_max {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α : Assessment A P) (S : State P O U) (me : A)
+    (os : List (Obs P)) :
+    evalObsSum sys α S me os ≤ maxObsSum sys me os := by
+  induction os with
+  | nil => exact Nat.le_refl 0
+  | cons o os ih =>
+    simp only [evalObsSum, maxObsSum]
+    exact Nat.add_le_add (evalObsCount_le_max sys α S me o) ih
+
+theorem countSat_le_length {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α : Assessment A P) (S : State P O U) (me : A)
+    (cs : List (Cond P)) :
+    countSat sys α S me cs ≤ cs.length := by
+  induction cs with
+  | nil => exact Nat.le_refl 0
+  | cons c rs ih =>
+    simp only [countSat, List.length_cons]
+    cases evalCond sys α S me c <;> simp <;> omega
+
+-- ----------------------------------------------------------------------------
+-- Polarity-indexed dependency lemmas & tight local evaluation congruence
+-- ----------------------------------------------------------------------------
+
+theorem obsEntryDeps_snd_eq {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (me : A) (strict : Bool) (o : Obs P) (d : P) (b : Bool)
+    (h : (d, b) ∈ obsEntryDeps sys me strict o) : b = strict := by
+  cases o with
+  | promise q =>
+    simp only [obsEntryDeps] at h
+    cases hfq : sys.find? q <;> simp [hfq] at h
+    exact h.2.2
+  | bindings q =>
+    simp only [obsEntryDeps] at h
+    cases hfq : sys.find? q <;> simp [hfq] at h
+    rcases h.2 with ⟨_, hb⟩ | ⟨_, _, _, hb⟩
+    · exact hb
+    · exact hb.symm
+
+theorem obsDeps_snd_eq {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (me : A) (strict : Bool) (os : List (Obs P)) (d : P) (b : Bool)
+    (h : (d, b) ∈ obsDeps sys me strict os) : b = strict := by
+  simp only [obsDeps, List.mem_flatMap] at h
+  obtain ⟨o, _, ho⟩ := h
+  exact obsEntryDeps_snd_eq sys me strict o d b ho
+
+theorem obsEntryDeps_neg_flip {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (me : A) (b : Bool) (d : P) (o : Obs P) :
+    (∃ n, (d, n) ∈ obsEntryDeps sys me b o) ↔ (∃ n, (d, n) ∈ obsEntryDeps sys me (!b) o) := by
+  cases o with
+  | promise q =>
+    simp only [obsEntryDeps]
+    cases sys.find? q with
+    | none => simp
+    | some pq =>
+      cases h : inBoundary sys.hierarchy sys.agents me pq.promiser with
+      | false => simp [h]
+      | true =>
+        simp only [h, ↓reduceIte]
+        constructor <;> (rintro ⟨n, hm⟩; refine ⟨!n, ?_⟩; simp_all)
+  | bindings q =>
+    simp only [obsEntryDeps]
     cases sys.find? q with
     | none => simp
     | some pq =>
@@ -182,38 +268,35 @@ theorem condDeps_neg_flip {A P O U M : Type} [DecidableEq A] [DecidableEq P]
       | true =>
         simp only [h, ↓reduceIte]
         constructor <;> (rintro ⟨n, hm⟩; refine ⟨!n, ?_⟩; simp_all)
-  | .assisted u _  => by
+
+theorem obsDeps_neg_flip {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (me : A) (b : Bool) (d : P) (os : List (Obs P)) :
+    (∃ n, (d, n) ∈ obsDeps sys me b os) ↔ (∃ n, (d, n) ∈ obsDeps sys me (!b) os) := by
+  simp only [obsDeps, List.mem_flatMap]
+  constructor
+  · rintro ⟨n, o, ho, hdep⟩
+    obtain ⟨m, hm⟩ := (obsEntryDeps_neg_flip sys me b d o).mp ⟨n, hdep⟩
+    exact ⟨m, o, ho, hm⟩
+  · rintro ⟨n, o, ho, hdep⟩
+    obtain ⟨m, hm⟩ := (obsEntryDeps_neg_flip sys me b d o).mpr ⟨n, hdep⟩
+    exact ⟨m, o, ho, hm⟩
+
+mutual
+theorem condDeps_neg_flip {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (me : A) (b : Bool) (d : P) :
+    ∀ (c : Cond P),
+    (∃ n, (d, n) ∈ condDeps sys me b c) ↔ (∃ n, (d, n) ∈ condDeps sys me (!b) c)
+  | .count k os => by
     simp only [condDeps]
-    cases sys.find? u with
-    | none => simp
-    | some pu =>
-      cases h : (pu.promiser == me && pu.isUse) with
-      | false => simp [h]
-      | true =>
-        simp only [h, ↓reduceIte]
-        constructor <;> (rintro ⟨n, hm⟩; refine ⟨!n, ?_⟩; simp_all)
-  | .accepted o _  => by
+    split
+    · simp
+    · exact obsDeps_neg_flip sys me b d os
+  | .atLeast k cs => by
     simp only [condDeps]
-    cases sys.find? o with
-    | none => simp
-    | some po =>
-      cases h : (po.promiser == me && po.isOffer) with
-      | false => simp [h]
-      | true =>
-        simp only [h, ↓reduceIte]
-        constructor <;> (rintro ⟨n, hm⟩; refine ⟨!n, ?_⟩; simp_all)
-  | .interior q    => by
-    simp only [condDeps]
-    cases sys.find? q with
-    | none => simp
-    | some pq =>
-      cases h : visibleInterior sys.hierarchy sys.agents me pq.promiser with
-      | false => simp [h]
-      | true =>
-        simp only [h, ↓reduceIte]
-        constructor <;> (rintro ⟨n, hm⟩; refine ⟨!n, ?_⟩; simp_all)
-  | .atLeast _ cs  => listCondDeps_neg_flip sys me b d cs
-  | .not c         => by
+    split
+    · simp
+    · exact listCondDeps_neg_flip sys me b d cs
+  | .not c => by
     simp only [condDeps, Bool.not_not]
     exact (condDeps_neg_flip sys me b d c).symm
 
@@ -233,6 +316,66 @@ theorem listCondDeps_neg_flip {A P O U M : Type} [DecidableEq A] [DecidableEq P]
       · obtain ⟨m, hm⟩ := (listCondDeps_neg_flip sys me b d rs).mpr ⟨n, h2⟩; exact ⟨m, Or.inr hm⟩
 end
 
+theorem evalObsCount_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α₁ α₂ : Assessment A P)
+    (S₁ S₂ : State P O U) (me : A) (strict : Bool) (o : Obs P)
+    (hagree : ∀ d n, (d, n) ∈ obsEntryDeps sys me strict o → (∃ x, sys.find? d = some x) →
+      S₁ d = S₂ d ∧ α₁ me d = α₂ me d) :
+    evalObsCount sys α₁ S₁ me o = evalObsCount sys α₂ S₂ me o := by
+  cases o with
+  | promise q =>
+    simp only [evalObsCount]
+    cases hfq : sys.find? q with
+    | none => rfl
+    | some pq =>
+      cases hbd : inBoundary sys.hierarchy sys.agents me pq.promiser with
+      | false => simp [hbd]
+      | true =>
+        have hq := hagree q strict (by simp [obsEntryDeps, hfq, hbd]) ⟨pq, hfq⟩
+        simp [hbd, hq.1, hq.2]
+  | bindings q =>
+    simp only [evalObsCount]
+    cases hfq : sys.find? q with
+    | none => rfl
+    | some pq =>
+      cases hown : (pq.promiser == me) with
+      | false => simp [hown]
+      | true =>
+        have hq := hagree q strict (by simp [obsEntryDeps, hfq, hown]) ⟨pq, hfq⟩
+        have hidq : pq.id = q := find?_id_eq hfq
+        simp only [hown, Bool.true_and, hq.1, hq.2]
+        split
+        · apply countP_congr
+          intro px hpx_mem
+          cases hmp : mayPartner sys me pq px with
+          | false => simp [partnerOverlap, hmp]
+          | true =>
+            have hdep : (px.id, strict) ∈ obsEntryDeps sys me strict (.bindings q) := by
+              simp only [obsEntryDeps, hfq, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
+              right; exact ⟨px, ⟨hpx_mem, hmp⟩, rfl⟩
+            have hpx := hagree px.id strict hdep (find?_isSome_of_mem sys px hpx_mem)
+            have hov := partnerOverlap_eq_of_eq sys S₁ S₂ me pq px (by rw [hidq]; exact hq.1) hpx.1
+            simp [hov, hpx.2]
+        · rfl
+
+theorem evalObsSum_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α₁ α₂ : Assessment A P)
+    (S₁ S₂ : State P O U) (me : A) (strict : Bool) (os : List (Obs P))
+    (hagree : ∀ d n, (d, n) ∈ obsDeps sys me strict os → (∃ x, sys.find? d = some x) →
+      S₁ d = S₂ d ∧ α₁ me d = α₂ me d) :
+    evalObsSum sys α₁ S₁ me os = evalObsSum sys α₂ S₂ me os := by
+  induction os with
+  | nil => rfl
+  | cons o rs ih =>
+    simp only [evalObsSum]
+    have h1 := evalObsCount_local sys α₁ α₂ S₁ S₂ me strict o
+      (fun d n hdn hex => hagree d n (List.mem_flatMap.mpr ⟨o, List.mem_cons_self, hdn⟩) hex)
+    have h2 := ih (fun d n hdn hex => by
+      simp only [obsDeps, List.mem_flatMap] at hdn
+      obtain ⟨o', ho', hdep⟩ := hdn
+      exact hagree d n (List.mem_flatMap.mpr ⟨o', List.mem_cons_of_mem o ho', hdep⟩) hex)
+    rw [h1, h2]
+
 mutual
 theorem evalCond_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α₁ α₂ : Assessment A P)
@@ -241,98 +384,36 @@ theorem evalCond_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
       (∀ d n, (d, n) ∈ condDeps sys me false c → (∃ x, sys.find? d = some x) →
         S₁ d = S₂ d ∧ α₁ me d = α₂ me d) →
       evalCond sys α₁ S₁ me c = evalCond sys α₂ S₂ me c
-  | .selfPromise q, hagree => by
+  | .count k os, hagree => by
     simp only [evalCond]
-    cases hfq : sys.find? q with
-    | none => rfl
-    | some pq =>
-      cases hpr : (pq.promiser == me) with
-      | false => simp [hpr]
-      | true =>
-        have hq := hagree q false (by simp [condDeps, hfq, hpr]) ⟨pq, hfq⟩
-        simp [hpr, hq.1, hq.2]
-  | .interior q, hagree => by
-    simp only [evalCond]
-    cases hfq : sys.find? q with
-    | none => rfl
-    | some pq =>
-      cases hvi : visibleInterior sys.hierarchy sys.agents me pq.promiser with
-      | false => simp [hvi]
-      | true =>
-        have hq := hagree q false (by simp [condDeps, hfq, hvi]) ⟨pq, hfq⟩
-        simp [hvi, hq.1, hq.2]
-  | .assisted u minP, hagree => by
-    simp only [evalCond]
-    cases hfu : sys.find? u with
-    | none => rfl
-    | some pu =>
-      cases hown : (pu.promiser == me && pu.isUse) with
-      | false =>
-        have h1 : (pu.promiser == me && pu.isUse && (S₁ u).isSome && α₁ me u) = false := by
-          simp [hown]
-        have h2 : (pu.promiser == me && pu.isUse && (S₂ u).isSome && α₂ me u) = false := by
-          simp [hown]
-        simp [h1, h2]
-      | true =>
-        have hu := hagree u false (by simp [condDeps, hfu, hown]) ⟨pu, hfu⟩
-        have huid : pu.id = u := find?_id_eq hfu
-        simp only [hu.1, hu.2]
-        split
-        · suffices countP (fun po => (runtimeOverlap sys S₁ po pu).isSome && α₁ me po.id) sys.promises =
-                   countP (fun po => (runtimeOverlap sys S₂ po pu).isSome && α₂ me po.id) sys.promises by
-            rw [this]
-          apply countP_congr
-          intro po hpo_mem
-          cases hmb : mayBind sys po pu with
-          | false => simp [runtimeOverlap, hmb]
-          | true =>
-            have hdep : (po.id, false) ∈ condDeps sys me false (.assisted u minP) := by
-              simp only [condDeps, hfu, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
-              right; exact ⟨po, ⟨hpo_mem, hmb⟩, rfl⟩
-            have hpo := hagree po.id false hdep (find?_isSome_of_mem sys po hpo_mem)
-            have hru : runtimeOverlap sys S₁ po pu = runtimeOverlap sys S₂ po pu :=
-              runtimeOverlap_eq_of_eq sys S₁ S₂ po pu hpo.1 (by rw [huid]; exact hu.1)
-            simp [hru, hpo.2]
-        · rfl
-  | .accepted o minA, hagree => by
-    simp only [evalCond]
-    cases hfo : sys.find? o with
-    | none => rfl
-    | some po =>
-      cases hown : (po.promiser == me && po.isOffer) with
-      | false =>
-        have h1 : (po.promiser == me && po.isOffer && (S₁ o).isSome && α₁ me o) = false := by
-          simp [hown]
-        have h2 : (po.promiser == me && po.isOffer && (S₂ o).isSome && α₂ me o) = false := by
-          simp [hown]
-        simp [h1, h2]
-      | true =>
-        have ho := hagree o false (by simp [condDeps, hfo, hown]) ⟨po, hfo⟩
-        have hoid : po.id = o := find?_id_eq hfo
-        simp only [ho.1, ho.2]
-        split
-        · suffices countP (fun pu => (runtimeOverlap sys S₁ po pu).isSome && inScope pu me && α₁ me pu.id) sys.promises =
-                   countP (fun pu => (runtimeOverlap sys S₂ po pu).isSome && inScope pu me && α₂ me pu.id) sys.promises by
-            rw [this]
-          apply countP_congr
-          intro pu hpu_mem
-          cases hmb : mayBind sys po pu with
-          | false => simp [runtimeOverlap, hmb]
-          | true =>
-            cases hsc : inScope pu me with
-            | false => simp
-            | true =>
-              have hdep : (pu.id, false) ∈ condDeps sys me false (.accepted o minA) := by
-                simp only [condDeps, hfo, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
-                right; exact ⟨pu, ⟨hpu_mem, by simp [hmb, hsc]⟩, rfl⟩
-              have hpu := hagree pu.id false hdep (find?_isSome_of_mem sys pu hpu_mem)
-              have hru : runtimeOverlap sys S₁ po pu = runtimeOverlap sys S₂ po pu :=
-                runtimeOverlap_eq_of_eq sys S₁ S₂ po pu (by rw [hoid]; exact ho.1) hpu.1
-              simp [hru, hpu.2]
-        · rfl
+    by_cases h0 : k = 0
+    · subst h0; simp
+    · by_cases hbig : k > maxObsSum sys me os
+      · have h1 := evalObsSum_le_max sys α₁ S₁ me os
+        have h2 := evalObsSum_le_max sys α₂ S₂ me os
+        have hf1 : ¬(evalObsSum sys α₁ S₁ me os ≥ k) := by omega
+        have hf2 : ¬(evalObsSum sys α₂ S₂ me os ≥ k) := by omega
+        simp [hf1, hf2]
+      · have hcond : (k == 0 || decide (k > maxObsSum sys me os)) = false := by simp [h0, hbig]
+        have hsub : ∀ d n, (d, n) ∈ obsDeps sys me false os → (∃ x, sys.find? d = some x) →
+            S₁ d = S₂ d ∧ α₁ me d = α₂ me d := by
+          intro d n hdn hex; apply hagree d n; simp [condDeps, hcond, hdn]; exact hex
+        rw [evalObsSum_local sys α₁ α₂ S₁ S₂ me false os hsub]
   | .atLeast k cs, hagree => by
     simp only [evalCond]
-    rw [countSat_local sys α₁ α₂ S₁ S₂ me cs hagree]
+    by_cases h0 : k = 0
+    · subst h0; simp
+    · by_cases hbig : k > cs.length
+      · have h1 := countSat_le_length sys α₁ S₁ me cs
+        have h2 := countSat_le_length sys α₂ S₂ me cs
+        have hf1 : ¬(countSat sys α₁ S₁ me cs ≥ k) := by omega
+        have hf2 : ¬(countSat sys α₂ S₂ me cs ≥ k) := by omega
+        simp [hf1, hf2]
+      · have hcond : (k == 0 || decide (k > cs.length)) = false := by simp [h0, hbig]
+        have hsub : ∀ d n, (d, n) ∈ listCondDeps sys me false cs → (∃ x, sys.find? d = some x) →
+            S₁ d = S₂ d ∧ α₁ me d = α₂ me d := by
+          intro d n hdn hex; apply hagree d n; simp [condDeps, hcond, hdn]; exact hex
+        rw [countSat_local sys α₁ α₂ S₁ S₂ me cs hsub]
   | .not c, hagree => by
     simp only [evalCond]
     have hsub : ∀ d n, (d, n) ∈ condDeps sys me false c → (∃ x, sys.find? d = some x) →
@@ -362,10 +443,10 @@ end
 theorem buildLocalObs_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α₁ α₂ : Assessment A P)
     (S₁ S₂ : State P O U) (me : A) (obs : List (Obs P))
-    (hagree : ∀ d n, (d, n) ∈ obsDeps sys me obs → (∃ x, sys.find? d = some x) →
+    (hagree : ∀ d n, (d, n) ∈ obsDeps sys me true obs → (∃ x, sys.find? d = some x) →
       S₁ d = S₂ d ∧ α₁ me d = α₂ me d) :
     buildLocalObs sys α₁ S₁ me obs = buildLocalObs sys α₂ S₂ me obs := by
-  have hmem_obs : ∀ o ∈ dedupList obs, ∀ d n, (d, n) ∈ obsEntryDeps sys me o →
+  have hmem_obs : ∀ o ∈ dedupList obs, ∀ d n, (d, n) ∈ obsEntryDeps sys me true o →
       (∃ x, sys.find? d = some x) → S₁ d = S₂ d ∧ α₁ me d = α₂ me d := by
     intro o ho d n hdn hex
     exact hagree d n (List.mem_flatMap.mpr ⟨o, mem_dedupList ho, hdn⟩) hex
@@ -374,159 +455,79 @@ theorem buildLocalObs_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
   · apply list_filterMap_congr
     intro o ho
     cases o with
-    | selfPromise q =>
+    | promise q =>
       cases hfq : sys.find? q with
       | none => simp [hfq]
       | some pq =>
-        cases hpr : (pq.promiser == me) with
+        cases hbd : inBoundary sys.hierarchy sys.agents me pq.promiser with
         | false =>
-          cases h1 : S₁ q <;> cases h2 : S₂ q <;> simp [hfq, h1, h2, hpr]
+          cases h1 : S₁ q <;> cases h2 : S₂ q <;> simp [hfq, h1, h2, hbd]
         | true =>
-          have hq := hmem_obs _ ho q true (by simp [obsEntryDeps, hfq, hpr]) ⟨pq, hfq⟩
+          have hq := hmem_obs _ ho q true (by simp [obsEntryDeps, hfq, hbd]) ⟨pq, hfq⟩
           simp [hfq, hq.1, hq.2]
-    | _ => rfl
+    | bindings _ => rfl
   · apply list_flatMap_congr
     intro o ho
     cases o with
-    | assisted u =>
-      cases hfu : sys.find? u with
-      | none => simp [hfu]
-      | some pu =>
-        cases hown : (pu.promiser == me && pu.isUse) with
-        | false =>
-          simp only [hfu]
-          cases S₁ u with
-          | none =>
-            cases S₂ u with
-            | none => rfl
-            | some bu => cases bu <;> simp [hown]
-          | some bu1 =>
-            cases bu1 with
-            | offer _ =>
-              cases S₂ u with
-              | none => rfl
-              | some bu2 => cases bu2 <;> simp [hown]
-            | use _ =>
-              cases S₂ u with
-              | none => simp [hown]
-              | some bu2 => cases bu2 <;> simp [hown]
-        | true =>
-          have hu := hmem_obs _ ho u true (by simp [obsEntryDeps, hfu, hown]) ⟨pu, hfu⟩
-          have huid : pu.id = u := find?_id_eq hfu
-          simp only [hfu, hu.1, hu.2]
-          cases hsu : S₂ u with
-          | none => simp
-          | some bu =>
-            cases bu with
-            | offer _ => simp
-            | use ub =>
-              dsimp only
-              split
-              · apply list_filterMap_congr
-                intro po hpo_mem
-                cases hmb : mayBind sys po pu with
-                | false => simp [runtimeOverlap, hmb]
-                | true =>
-                  have hdep : (po.id, true) ∈ obsEntryDeps sys me (.assisted u) := by
-                    simp only [obsEntryDeps, hfu, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
-                    right; exact ⟨po, ⟨hpo_mem, hmb⟩, rfl⟩
-                  have hpo := hmem_obs _ ho po.id true hdep (find?_isSome_of_mem sys po hpo_mem)
-                  have hru : runtimeOverlap sys S₁ po pu = runtimeOverlap sys S₂ po pu :=
-                    runtimeOverlap_eq_of_eq sys S₁ S₂ po pu hpo.1 (by rw [huid]; exact hu.1)
-                  simp [hru, hpo.1, hpo.2]
-              · rfl
-    | _ => rfl
-  · apply list_flatMap_congr
-    intro o ho
-    cases o with
-    | accepted oid =>
-      cases hfo : sys.find? oid with
-      | none => simp [hfo]
-      | some po =>
-        cases hown : (po.promiser == me && po.isOffer) with
-        | false =>
-          simp only [hfo]
-          cases S₁ oid with
-          | none =>
-            cases S₂ oid with
-            | none => rfl
-            | some bo => cases bo <;> simp [hown]
-          | some bo1 =>
-            cases bo1 with
-            | use _ =>
-              cases S₂ oid with
-              | none => rfl
-              | some bo2 => cases bo2 <;> simp [hown]
-            | offer _ =>
-              cases S₂ oid with
-              | none => simp [hown]
-              | some bo2 => cases bo2 <;> simp [hown]
-        | true =>
-          have ho_eq := hmem_obs _ ho oid true (by simp [obsEntryDeps, hfo, hown]) ⟨po, hfo⟩
-          have hoid : po.id = oid := find?_id_eq hfo
-          simp only [hfo, ho_eq.1, ho_eq.2]
-          cases hso : S₂ oid with
-          | none => simp
-          | some bo =>
-            cases bo with
-            | use _ => simp
-            | offer ob =>
-              dsimp only
-              split
-              · apply list_filterMap_congr
-                intro pu hpu_mem
-                cases hmb : mayBind sys po pu with
-                | false => simp [runtimeOverlap, hmb]
-                | true =>
-                  cases hsc : inScope pu me with
-                  | false =>
-                    simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-                    split <;> split <;> rfl
-                  | true =>
-                    have hdep : (pu.id, true) ∈ obsEntryDeps sys me (.accepted oid) := by
-                      simp only [obsEntryDeps, hfo, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
-                      right; exact ⟨pu, ⟨hpu_mem, by simp [hmb, hsc]⟩, rfl⟩
-                    have hpu := hmem_obs _ ho pu.id true hdep (find?_isSome_of_mem sys pu hpu_mem)
-                    have hru : runtimeOverlap sys S₁ po pu = runtimeOverlap sys S₂ po pu :=
-                      runtimeOverlap_eq_of_eq sys S₁ S₂ po pu (by rw [hoid]; exact ho_eq.1) hpu.1
-                    simp [hru, hpu.1, hpu.2]
-              · rfl
-    | _ => rfl
-  · apply list_filterMap_congr
-    intro o ho
-    cases o with
-    | interior q =>
+    | promise _ => rfl
+    | bindings q =>
       cases hfq : sys.find? q with
       | none => simp [hfq]
       | some pq =>
-        cases hvi : visibleInterior sys.hierarchy sys.agents me pq.promiser with
+        cases hown : (pq.promiser == me) with
         | false =>
-          cases h1 : S₁ q <;> cases h2 : S₂ q <;> simp [hfq, h1, h2, hvi]
+          cases h1 : S₁ q <;> cases h2 : S₂ q <;> simp [hfq, h1, h2, hown]
         | true =>
-          have hq := hmem_obs _ ho q true (by simp [obsEntryDeps, hfq, hvi]) ⟨pq, hfq⟩
-          simp [hfq, hq.1, hq.2]
-    | _ => rfl
+          have hq := hmem_obs _ ho q true (by simp [obsEntryDeps, hfq, hown]) ⟨pq, hfq⟩
+          have hidq : pq.id = q := find?_id_eq hfq
+          simp only [hfq, hq.1, hq.2]
+          cases S₂ q with
+          | none => simp
+          | some _ =>
+            dsimp only
+            split
+            · apply list_filterMap_congr
+              intro px hpx_mem
+              cases hmp : mayPartner sys me pq px with
+              | false => simp [partnerOverlap, hmp]
+              | true =>
+                have hdep : (px.id, true) ∈ obsEntryDeps sys me true (.bindings q) := by
+                  simp only [obsEntryDeps, hfq, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
+                  right; exact ⟨px, ⟨hpx_mem, hmp⟩, rfl⟩
+                have hpx := hmem_obs _ ho px.id true hdep (find?_isSome_of_mem sys px hpx_mem)
+                have hov := partnerOverlap_eq_of_eq sys S₁ S₂ me pq px (by rw [hidq]; exact hq.1) hpx.1
+                simp [hov, hpx.1, hpx.2]
+            · rfl
 
-theorem evalRule_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+theorem quenchStep_local {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α₁ α₂ : Assessment A P)
-    (S₁ S₂ : State P O U) (pr : Promise A P O U M)
-    (hagree : ∀ d n, (d, n) ∈ obsDeps sys pr.promiser pr.obs → (∃ x, sys.find? d = some x) →
+    (S₁ S₂ : State P O U) (pr : Promise A P O U M) (hfind : sys.find? pr.id = some pr)
+    (hagree : ∀ d strict, (d, strict) ∈ promiseDeps sys pr → (∃ x, sys.find? d = some x) →
       S₁ d = S₂ d ∧ α₁ pr.promiser d = α₂ pr.promiser d) :
-    evalRule sys α₁ S₁ pr = evalRule sys α₂ S₂ pr := by
-  cases hsp : pr.body with
+    quenchStep sys α₁ S₁ pr.id = quenchStep sys α₂ S₂ pr.id := by
+  simp only [quenchStep, hfind]
+  cases hbody : pr.body with
   | offer sp =>
     cases sp with
-    | fixed o => simp [evalRule, hsp]
-    | derived obs produce =>
-      simp only [evalRule, hsp]
-      simp only [hsp, Promise.obs, Spec.obs] at hagree
+    | fixed _ => rfl
+    | conditional _ c =>
+      simp only [evalSpec]
+      simp only [promiseDeps, hbody] at hagree
+      rw [evalCond_local sys α₁ α₂ S₁ S₂ pr.promiser c hagree]
+    | derived obs f =>
+      simp only [evalSpec]
+      simp only [promiseDeps, hbody] at hagree
       rw [buildLocalObs_local sys α₁ α₂ S₁ S₂ pr.promiser obs hagree]
   | use sp =>
     cases sp with
-    | fixed u => simp [evalRule, hsp]
-    | derived obs produce =>
-      simp only [evalRule, hsp]
-      simp only [hsp, Promise.obs, Spec.obs] at hagree
+    | fixed _ => rfl
+    | conditional _ c =>
+      simp only [evalSpec]
+      simp only [promiseDeps, hbody] at hagree
+      rw [evalCond_local sys α₁ α₂ S₁ S₂ pr.promiser c hagree]
+    | derived obs f =>
+      simp only [evalSpec]
+      simp only [promiseDeps, hbody] at hagree
       rw [buildLocalObs_local sys α₁ α₂ S₁ S₂ pr.promiser obs hagree]
 
 theorem quenchStep_ext_promises {A P O U M : Type} [DecidableEq A] [DecidableEq P]
@@ -534,48 +535,26 @@ theorem quenchStep_ext_promises {A P O U M : Type} [DecidableEq A] [DecidableEq 
     (heq : ∀ pr ∈ sys.promises, S₁ pr.id = S₂ pr.id) :
     quenchStep sys α S₁ = quenchStep sys α S₂ := by
   funext pid
-  simp only [quenchStep]
   cases hfind : sys.find? pid with
-  | none => rfl
+  | none => simp [quenchStep, hfind]
   | some pr =>
-    have hagree_all : ∀ d, (∃ x, sys.find? d = some x) → S₁ d = S₂ d := by
-      intro d ⟨x, hx⟩
-      have hx_mem : x ∈ sys.promises := List.mem_of_find?_eq_some hx
-      have hx_id : x.id = d := find?_id_eq hx
-      rw [← hx_id]
-      exact heq x hx_mem
-    have hc := evalCond_local sys α α S₁ S₂ pr.promiser pr.cond
-      (fun d _ _ hex => ⟨hagree_all d hex, rfl⟩)
-    have hr := evalRule_local sys α α S₁ S₂ pr
-      (fun d _ _ hex => ⟨hagree_all d hex, rfl⟩)
-    simp only [hc, hr]
+    have hid : pr.id = pid := find?_id_eq hfind
+    rw [← hid]
+    apply quenchStep_local sys α α S₁ S₂ pr (by rw [hid]; exact hfind)
+    intro d _ _ ⟨x, hx⟩
+    have hx_mem : x ∈ sys.promises := List.mem_of_find?_eq_some hx
+    have hx_id : x.id = d := find?_id_eq hx
+    rw [← hx_id]
+    exact ⟨heq x hx_mem, rfl⟩
 
 -- ----------------------------------------------------------------------------
--- Polarity-indexed monotonicity (handles arbitrary nested `Not` within strata!)
+-- Polarity-indexed monotonicity (handles arbitrary nested `Not` & multi-channel sums!)
 -- ----------------------------------------------------------------------------
 
 /-- Order on `Option (Body O U)` indexed by negation parity (`false` = monotone, `true` = antitone). -/
 def StateLePol {O U : Type} (neg : Bool) (a b : Option (Body O U)) : Prop :=
   if neg then (∀ x, b = some x → a = some x) else (∀ x, a = some x → b = some x)
 
-theorem StateLePol_isSome {O U : Type} {neg : Bool} {a b : Option (Body O U)}
-    (h : StateLePol neg a b) :
-    if neg then (b.isSome = true → a.isSome = true) else (a.isSome = true → b.isSome = true) := by
-  cases neg with
-  | false =>
-    simp only [StateLePol, Bool.false_eq_true, ↓reduceIte] at h ⊢
-    intro ha
-    cases ha_eq : a with
-    | none => simp [ha_eq] at ha
-    | some x => simp [h x ha_eq]
-  | true =>
-    simp only [StateLePol, ↓reduceIte] at h ⊢
-    intro hb
-    cases hb_eq : b with
-    | none => simp [hb_eq] at hb
-    | some x => simp [h x hb_eq]
-
-/-- Order on Bool indexed by negation parity. -/
 def BoolLePol (neg : Bool) (a b : Bool) : Prop :=
   if neg then (b = true → a = true) else (a = true → b = true)
 
@@ -583,208 +562,137 @@ theorem BoolLePol_not (neg a b : Bool) (h : BoolLePol (!neg) a b) :
     BoolLePol neg (!a) (!b) := by
   cases neg <;> cases a <;> cases b <;> simp_all [BoolLePol]
 
+theorem evalObsCount_mono_pol {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α : Assessment A P)
+    (S₁ S₂ : State P O U) (me : A) (neg : Bool) (o : Obs P)
+    (hdep : ∀ d b, (d, b) ∈ obsEntryDeps sys me neg o → StateLePol b (S₁ d) (S₂ d)) :
+    if neg then evalObsCount sys α S₂ me o ≤ evalObsCount sys α S₁ me o
+    else evalObsCount sys α S₁ me o ≤ evalObsCount sys α S₂ me o := by
+  have helper : ∀ (Sa Sb : State P O U),
+      (∀ d b, (d, b) ∈ obsEntryDeps sys me neg o → ∀ v, Sa d = some v → Sb d = some v) →
+      evalObsCount sys α Sa me o ≤ evalObsCount sys α Sb me o := by
+    intro Sa Sb hle
+    cases o with
+    | promise q =>
+      simp only [evalObsCount]
+      cases hfq : sys.find? q with
+      | none => exact Nat.le_refl 0
+      | some pq =>
+        cases hbd : inBoundary sys.hierarchy sys.agents me pq.promiser with
+        | false => simp [hbd]
+        | true =>
+          have hmem : (q, neg) ∈ obsEntryDeps sys me neg (.promise q) := by simp [obsEntryDeps, hfq, hbd]
+          cases hSa : Sa q with
+          | none => simp [hbd]
+          | some v =>
+            have hSb := hle q neg hmem v hSa
+            simp [hbd, hSb]
+    | bindings q =>
+      simp only [evalObsCount]
+      cases hfq : sys.find? q with
+      | none => exact Nat.le_refl 0
+      | some pq =>
+        cases hown : (pq.promiser == me) with
+        | false => simp [hown]
+        | true =>
+          have hmemq : (q, neg) ∈ obsEntryDeps sys me neg (.bindings q) := by simp [obsEntryDeps, hfq, hown]
+          have hidq : pq.id = q := find?_id_eq hfq
+          cases hSa : Sa q with
+          | none => simp [hown]
+          | some vq =>
+            have hSb := hle q neg hmemq vq hSa
+            simp only [hown, Bool.true_and, Option.isSome_some, hSb]
+            split
+            · apply countP_mono
+              intro px hpx_mem hact
+              simp only [Bool.and_eq_true] at hact ⊢
+              refine ⟨?_, hact.2⟩
+              have hmp := partnerOverlap_isSome_imp_mayPartner sys Sa me pq px hact.1
+              have hmemx : (px.id, neg) ∈ obsEntryDeps sys me neg (.bindings q) := by
+                simp only [obsEntryDeps, hfq, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
+                right; exact ⟨px, ⟨hpx_mem, hmp⟩, rfl⟩
+              simp only [partnerOverlap, hmp, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hact ⊢
+              cases hio : pq.isOffer with
+              | true =>
+                simp only [hio, ↓reduceIte, runtimeOverlap] at hact ⊢
+                cases hmb : mayBind sys pq px with
+                | false => simp [hmb] at hact
+                | true =>
+                  simp only [hmb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hidq, hSa, hSb] at hact ⊢
+                  cases hSx : Sa px.id with
+                  | none => cases vq <;> simp [hSx] at hact
+                  | some vx =>
+                    have hSbx := hle px.id neg hmemx vx hSx
+                    rw [hSx] at hact; rw [hSbx]; exact hact.1
+              | false =>
+                simp only [hio, Bool.false_eq_true, ↓reduceIte, runtimeOverlap] at hact ⊢
+                cases hmb : mayBind sys px pq with
+                | false => simp [hmb] at hact
+                | true =>
+                  simp only [hmb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hidq, hSa, hSb] at hact ⊢
+                  cases hSx : Sa px.id with
+                  | none => simp [hSx] at hact
+                  | some vx =>
+                    have hSbx := hle px.id neg hmemx vx hSx
+                    rw [hSx] at hact; rw [hSbx]; exact hact.1
+            · exact Nat.zero_le _
+  cases neg with
+  | false =>
+    exact helper S₁ S₂ (fun d b hd => by
+      have hb := obsEntryDeps_snd_eq sys me false o d b hd
+      subst hb; exact hdep d false hd)
+  | true =>
+    exact helper S₂ S₁ (fun d b hd => by
+      have hb := obsEntryDeps_snd_eq sys me true o d b hd
+      subst hb; exact hdep d true hd)
+
+theorem evalObsSum_mono_pol {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α : Assessment A P)
+    (S₁ S₂ : State P O U) (me : A) (neg : Bool) (os : List (Obs P))
+    (hdep : ∀ d b, (d, b) ∈ obsDeps sys me neg os → StateLePol b (S₁ d) (S₂ d)) :
+    if neg then evalObsSum sys α S₂ me os ≤ evalObsSum sys α S₁ me os
+    else evalObsSum sys α S₁ me os ≤ evalObsSum sys α S₂ me os := by
+  induction os with
+  | nil => cases neg <;> exact Nat.le_refl 0
+  | cons o rs ih =>
+    have h1 := evalObsCount_mono_pol sys α S₁ S₂ me neg o
+      (fun d b h => hdep d b (List.mem_flatMap.mpr ⟨o, List.mem_cons_self, h⟩))
+    have h2 := ih (fun d b h => by
+      simp only [obsDeps, List.mem_flatMap] at h
+      obtain ⟨o', ho', h'⟩ := h
+      exact hdep d b (List.mem_flatMap.mpr ⟨o', List.mem_cons_of_mem o ho', h'⟩))
+    cases neg <;> simp only [Bool.false_eq_true, ↓reduceIte, evalObsSum] at h1 h2 ⊢ <;> omega
+
 mutual
-/-- Polarity-indexed monotonicity of `evalCond` under arbitrary nested `Not` over value states. -/
+/-- Polarity-indexed monotonicity of `evalCond` under arbitrary nested `Not` and multi-channel sums. -/
 theorem evalCond_mono_pol {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α : Assessment A P)
     (S₁ S₂ : State P O U) (me : A) :
     ∀ (neg : Bool) (c : Cond P),
       (∀ d b, (d, b) ∈ condDeps sys me neg c → StateLePol b (S₁ d) (S₂ d)) →
       BoolLePol neg (evalCond sys α S₁ me c) (evalCond sys α S₂ me c)
-  | neg, .selfPromise q, hdep => by
-    cases hfind : sys.find? q with
-    | none => cases neg <;> simp [BoolLePol, evalCond, hfind]
-    | some pq =>
-      cases hpr : (pq.promiser == me) with
-      | false => cases neg <;> simp [BoolLePol, evalCond, hfind, hpr]
-      | true =>
-        have hq := StateLePol_isSome (hdep q neg (by simp [condDeps, hfind, hpr]))
-        cases neg <;> simp only [BoolLePol, evalCond, hfind, hpr, Bool.true_and] at hq ⊢
-        · simp only [Bool.and_eq_true]; intro h; exact ⟨hq h.1, h.2⟩
-        · simp only [Bool.and_eq_true]; intro h; exact ⟨hq h.1, h.2⟩
-  | neg, .interior q, hdep => by
-    cases hfind : sys.find? q with
-    | none => cases neg <;> simp [BoolLePol, evalCond, hfind]
-    | some pq =>
-      cases hvi : visibleInterior sys.hierarchy sys.agents me pq.promiser with
-      | false => cases neg <;> simp [BoolLePol, evalCond, hfind, hvi]
-      | true =>
-        have hq := StateLePol_isSome (hdep q neg (by simp [condDeps, hfind, hvi]))
-        cases neg <;> simp only [BoolLePol, evalCond, hfind, hvi, Bool.true_and] at hq ⊢
-        · simp only [Bool.and_eq_true]; intro h; exact ⟨hq h.1, h.2⟩
-        · simp only [Bool.and_eq_true]; intro h; exact ⟨hq h.1, h.2⟩
-  | neg, .assisted u minP, hdep => by
-    cases hfu : sys.find? u with
-    | none => cases neg <;> simp [BoolLePol, evalCond, hfu]
-    | some pu =>
-      cases hown : (pu.promiser == me && pu.isUse) with
-      | false =>
-        have h1 : (pu.promiser == me && pu.isUse && (S₁ u).isSome && α me u) = false := by simp [hown]
-        have h2 : (pu.promiser == me && pu.isUse && (S₂ u).isSome && α me u) = false := by simp [hown]
-        cases neg <;> simp [BoolLePol, evalCond, hfu, h1, h2]
-      | true =>
-        have hu := hdep u neg (by simp [condDeps, hfu, hown])
-        have hu_some := StateLePol_isSome hu
-        have huid : pu.id = u := find?_id_eq hfu
-        have hpo : ∀ po ∈ sys.promises, mayBind sys po pu = true →
-            StateLePol neg (S₁ po.id) (S₂ po.id) := by
-          intro po hmem hmb
-          apply hdep po.id neg
-          simp only [condDeps, hfu, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
-          right; exact ⟨po, ⟨hmem, hmb⟩, rfl⟩
-        cases neg <;> simp only [BoolLePol, evalCond, hfu] at hu hu_some ⊢
-        · intro h
-          split at h
-          · next hcond =>
-            simp only [Bool.and_eq_true] at hcond
-            have hcond2 : (pu.promiser == me && pu.isUse && (S₂ u).isSome && α me u) = true := by
-              simp [hcond.1.1.1, hcond.1.1.2, hu_some hcond.1.2, hcond.2]
-            simp only [hcond2, ↓reduceIte, decide_eq_true_eq] at h ⊢
-            exact Nat.le_trans h (countP_mono _ _ sys.promises fun po hmem hp => by
-              simp only [Bool.and_eq_true] at hp ⊢
-              refine ⟨?_, hp.2⟩
-              have hmb := runtimeOverlap_isSome_imp_mayBind sys S₁ po pu hp.1
-              have hpol := hpo po hmem hmb
-              simp only [StateLePol, Bool.false_eq_true, ↓reduceIte] at hpol hu
-              simp only [runtimeOverlap, hmb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp ⊢
-              cases hso : S₁ po.id with
-              | none => simp [hso] at hp
-              | some bo =>
-                cases bo with
-                | use _ => simp [hso] at hp
-                | offer ob =>
-                  cases hsu : S₁ pu.id with
-                  | none => simp [hso, hsu] at hp
-                  | some bu =>
-                    cases bu with
-                    | offer _ => simp [hso, hsu] at hp
-                    | use ub =>
-                      have hso2 := hpol _ hso
-                      have hsu2 : S₂ pu.id = some (.use ub) := by
-                        rw [huid] at hsu ⊢; exact hu _ hsu
-                      simp only [hso, hsu] at hp
-                      simp [hso2, hsu2, hp.1])
-          · simp at h
-        · intro h
-          split at h
-          · next hcond =>
-            simp only [Bool.and_eq_true] at hcond
-            have hcond1 : (pu.promiser == me && pu.isUse && (S₁ u).isSome && α me u) = true := by
-              simp [hcond.1.1.1, hcond.1.1.2, hu_some hcond.1.2, hcond.2]
-            simp only [hcond1, ↓reduceIte, decide_eq_true_eq] at h ⊢
-            exact Nat.le_trans h (countP_mono _ _ sys.promises fun po hmem hp => by
-              simp only [Bool.and_eq_true] at hp ⊢
-              refine ⟨?_, hp.2⟩
-              have hmb := runtimeOverlap_isSome_imp_mayBind sys S₂ po pu hp.1
-              have hpol := hpo po hmem hmb
-              simp only [StateLePol, ↓reduceIte] at hpol hu
-              simp only [runtimeOverlap, hmb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp ⊢
-              cases hso : S₂ po.id with
-              | none => simp [hso] at hp
-              | some bo =>
-                cases bo with
-                | use _ => simp [hso] at hp
-                | offer ob =>
-                  cases hsu : S₂ pu.id with
-                  | none => simp [hso, hsu] at hp
-                  | some bu =>
-                    cases bu with
-                    | offer _ => simp [hso, hsu] at hp
-                    | use ub =>
-                      have hso1 := hpol _ hso
-                      have hsu1 : S₁ pu.id = some (.use ub) := by
-                        rw [huid] at hsu ⊢; exact hu _ hsu
-                      simp only [hso, hsu] at hp
-                      simp [hso1, hsu1, hp.1])
-          · simp at h
-  | neg, .accepted o minA, hdep => by
-    cases hfo : sys.find? o with
-    | none => cases neg <;> simp [BoolLePol, evalCond, hfo]
-    | some po =>
-      cases hown : (po.promiser == me && po.isOffer) with
-      | false =>
-        have h1 : (po.promiser == me && po.isOffer && (S₁ o).isSome && α me o) = false := by simp [hown]
-        have h2 : (po.promiser == me && po.isOffer && (S₂ o).isSome && α me o) = false := by simp [hown]
-        cases neg <;> simp [BoolLePol, evalCond, hfo, h1, h2]
-      | true =>
-        have ho := hdep o neg (by simp [condDeps, hfo, hown])
-        have ho_some := StateLePol_isSome ho
-        have hoid : po.id = o := find?_id_eq hfo
-        have hpu : ∀ pu ∈ sys.promises, mayBind sys po pu = true →
-            inScope pu me = true → StateLePol neg (S₁ pu.id) (S₂ pu.id) := by
-          intro pu hmem hmb hsc
-          apply hdep pu.id neg
-          simp only [condDeps, hfo, hown, ↓reduceIte, List.mem_cons, List.mem_map, List.mem_filter]
-          right; exact ⟨pu, ⟨hmem, by simp [hmb, hsc]⟩, rfl⟩
-        cases neg <;> simp only [BoolLePol, evalCond, hfo] at ho ho_some ⊢
-        · intro h
-          split at h
-          · next hcond =>
-            simp only [Bool.and_eq_true] at hcond
-            have hcond2 : (po.promiser == me && po.isOffer && (S₂ o).isSome && α me o) = true := by
-              simp [hcond.1.1.1, hcond.1.1.2, ho_some hcond.1.2, hcond.2]
-            simp only [hcond2, ↓reduceIte, decide_eq_true_eq] at h ⊢
-            exact Nat.le_trans h (countP_mono _ _ sys.promises fun pu hmem hp => by
-              simp only [Bool.and_eq_true] at hp ⊢
-              refine ⟨⟨?_, hp.1.2⟩, hp.2⟩
-              have hmb := runtimeOverlap_isSome_imp_mayBind sys S₁ po pu hp.1.1
-              have hpol := hpu pu hmem hmb hp.1.2
-              simp only [StateLePol, Bool.false_eq_true, ↓reduceIte] at hpol ho
-              simp only [runtimeOverlap, hmb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp ⊢
-              cases hso : S₁ po.id with
-              | none => simp [hso] at hp
-              | some bo =>
-                cases bo with
-                | use _ => simp [hso] at hp
-                | offer ob =>
-                  cases hsu : S₁ pu.id with
-                  | none => simp [hso, hsu] at hp
-                  | some bu =>
-                    cases bu with
-                    | offer _ => simp [hso, hsu] at hp
-                    | use ub =>
-                      have hso2 : S₂ po.id = some (.offer ob) := by
-                        rw [hoid] at hso ⊢; exact ho _ hso
-                      have hsu2 := hpol _ hsu
-                      simp only [hso, hsu] at hp
-                      simp [hso2, hsu2, hp.1.1])
-          · simp at h
-        · intro h
-          split at h
-          · next hcond =>
-            simp only [Bool.and_eq_true] at hcond
-            have hcond1 : (po.promiser == me && po.isOffer && (S₁ o).isSome && α me o) = true := by
-              simp [hcond.1.1.1, hcond.1.1.2, ho_some hcond.1.2, hcond.2]
-            simp only [hcond1, ↓reduceIte, decide_eq_true_eq] at h ⊢
-            exact Nat.le_trans h (countP_mono _ _ sys.promises fun pu hmem hp => by
-              simp only [Bool.and_eq_true] at hp ⊢
-              refine ⟨⟨?_, hp.1.2⟩, hp.2⟩
-              have hmb := runtimeOverlap_isSome_imp_mayBind sys S₂ po pu hp.1.1
-              have hpol := hpu pu hmem hmb hp.1.2
-              simp only [StateLePol, ↓reduceIte] at hpol ho
-              simp only [runtimeOverlap, hmb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp ⊢
-              cases hso : S₂ po.id with
-              | none => simp [hso] at hp
-              | some bo =>
-                cases bo with
-                | use _ => simp [hso] at hp
-                | offer ob =>
-                  cases hsu : S₂ pu.id with
-                  | none => simp [hso, hsu] at hp
-                  | some bu =>
-                    cases bu with
-                    | offer _ => simp [hso, hsu] at hp
-                    | use ub =>
-                      have hso1 : S₁ po.id = some (.offer ob) := by
-                        rw [hoid] at hso ⊢; exact ho _ hso
-                      have hsu1 := hpol _ hsu
-                      simp only [hso, hsu] at hp
-                      simp [hso1, hsu1, hp.1.1])
-          · simp at h
+  | neg, .count k os, hdep => by
+    by_cases h0 : k = 0
+    · subst h0; cases neg <;> simp [BoolLePol, evalCond]
+    · by_cases hbig : k > maxObsSum sys me os
+      · have h1 := evalObsSum_le_max sys α S₁ me os
+        have h2 := evalObsSum_le_max sys α S₂ me os
+        cases neg <;> simp [BoolLePol, evalCond] <;> omega
+      · have hcond : (k == 0 || decide (k > maxObsSum sys me os)) = false := by simp [h0, hbig]
+        have hsum := evalObsSum_mono_pol sys α S₁ S₂ me neg os (fun d b hd => by
+          apply hdep d b; simp [condDeps, hcond, hd])
+        cases neg <;> simp only [Bool.false_eq_true, ↓reduceIte, BoolLePol, evalCond, decide_eq_true_eq] at hsum ⊢ <;> omega
   | neg, .atLeast k cs, hdep => by
-    have hcs := countSat_mono_pol sys α S₁ S₂ me neg cs hdep
-    cases neg <;> simp only [BoolLePol, evalCond, decide_eq_true_eq] at hcs ⊢ <;>
-      exact fun h => Nat.le_trans h hcs
+    by_cases h0 : k = 0
+    · subst h0; cases neg <;> simp [BoolLePol, evalCond]
+    · by_cases hbig : k > cs.length
+      · have h1 := countSat_le_length sys α S₁ me cs
+        have h2 := countSat_le_length sys α S₂ me cs
+        cases neg <;> simp [BoolLePol, evalCond] <;> omega
+      · have hcond : (k == 0 || decide (k > cs.length)) = false := by simp [h0, hbig]
+        have hcs := countSat_mono_pol sys α S₁ S₂ me neg cs (fun d b hd => by
+          apply hdep d b; simp [condDeps, hcond, hd])
+        cases neg <;> simp only [Bool.false_eq_true, ↓reduceIte, BoolLePol, evalCond, decide_eq_true_eq] at hcs ⊢ <;> omega
   | neg, .not c, hdep => by
     simp only [evalCond]
     exact BoolLePol_not neg _ _ (evalCond_mono_pol sys α S₁ S₂ me (!neg) c hdep)
@@ -825,46 +733,17 @@ mutual
 theorem condDeps_positive_only {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (me : A) :
     ∀ (c : Cond P), c.isPositive → ∀ d b, (d, b) ∈ condDeps sys me false c → b = false
-  | .selfPromise q, _, _, _, h => by
+  | .count k os, _, d, b, h => by
     simp only [condDeps] at h
-    cases hfq : sys.find? q with
-    | none => simp [hfq] at h
-    | some pq =>
-      simp only [hfq] at h
-      split at h
-      · simp at h; exact h.2
-      · simp at h
-  | .interior q, _, _, _, h => by
+    split at h
+    · simp at h
+    · exact obsDeps_snd_eq sys me false os d b h
+  | .atLeast k cs, hpos, d, b, h => by
     simp only [condDeps] at h
-    cases hfq : sys.find? q with
-    | none => simp [hfq] at h
-    | some pq =>
-      simp only [hfq] at h
-      split at h
-      · simp at h; exact h.2
-      · simp at h
-  | .assisted u _, _, _, _, h => by
-    simp only [condDeps] at h
-    cases hfu : sys.find? u with
-    | none => simp [hfu] at h
-    | some pu =>
-      simp only [hfu] at h
-      split at h
-      · simp only [List.mem_cons, List.mem_map, Prod.mk.injEq] at h
-        rcases h with ⟨_, hb⟩ | ⟨po, _, _, hb⟩ <;> simp_all
-      · simp at h
-  | .accepted o _, _, _, _, h => by
-    simp only [condDeps] at h
-    cases hfo : sys.find? o with
-    | none => simp [hfo] at h
-    | some po =>
-      simp only [hfo] at h
-      split at h
-      · simp only [List.mem_cons, List.mem_map, Prod.mk.injEq] at h
-        rcases h with ⟨_, hb⟩ | ⟨pu, _, _, hb⟩ <;> simp_all
-      · simp at h
-  | .atLeast _ cs, hpos, d, b, h => listCondDeps_positive_only sys me cs hpos d b h
-  | .not _,        hpos, _, _, _ => False.elim hpos
+    split at h
+    · simp at h
+    · exact listCondDeps_positive_only sys me cs hpos d b h
+  | .not _, hpos, _, _, _ => False.elim hpos
 
 theorem listCondDeps_positive_only {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (me : A) :
@@ -902,14 +781,33 @@ theorem quenchStep_mono {A P O U M : Type} [DecidableEq A] [DecidableEq P]
   | some pr =>
     simp only [hfind] at h ⊢
     have hpr := hpos pr (List.mem_of_find?_eq_some hfind)
-    split at h
-    · next hc1 =>
-      have hc2 := evalCond_mono sys α S₁ S₂ pr.promiser pr.cond hpr.1 hsub hc1
-      simp only [hc2, ↓reduceIte]
-      have hr : evalRule sys α S₁ pr = evalRule sys α S₂ pr :=
-        evalRule_local sys α α S₁ S₂ pr (fun d n hd _ => by simp [obsDeps, hpr.2] at hd)
-      rwa [← hr]
-    · cases h
+    cases hbody : pr.body with
+    | offer sp =>
+      simp only [Promise.isPositive, hbody] at hpr
+      simp only [hbody] at h ⊢
+      cases sp with
+      | fixed v => exact h
+      | conditional v c =>
+        simp only [evalSpec] at h ⊢
+        split at h
+        · next hc1 =>
+          have hc2 := evalCond_mono sys α S₁ S₂ pr.promiser c hpr hsub hc1
+          simp [hc2, h]
+        · cases h
+      | derived _ _ => exact False.elim hpr
+    | use sp =>
+      simp only [Promise.isPositive, hbody] at hpr
+      simp only [hbody] at h ⊢
+      cases sp with
+      | fixed v => exact h
+      | conditional v c =>
+        simp only [evalSpec] at h ⊢
+        split at h
+        · next hc1 =>
+          have hc2 := evalCond_mono sys α S₁ S₂ pr.promiser c hpr hsub hc1
+          simp [hc2, h]
+        · cases h
+      | derived _ _ => exact False.elim hpr
 
 /-- T1b: Knaster-Tarski leastness — every iterate is bounded by any pre-fixed point. -/
 theorem quenchIter_le_any_prefixed {A P O U M : Type} [DecidableEq A] [DecidableEq P]
@@ -932,6 +830,13 @@ theorem quenchIter_chain {A P O U M : Type} [DecidableEq A] [DecidableEq P]
   | zero => intro _ _ h; simp [quenchIter] at h
   | succ k ih => exact quenchStep_mono sys α hpos _ _ ih
 
+/-- Candidate static body of a positive (`fixed` or `conditional`) promise. -/
+def staticBody {A P O U M : Type} (pr : Promise A P O U M) : Option (Body O U) :=
+  match pr.body with
+  | .offer (.fixed v) | .offer (.conditional v _) => some (.offer v)
+  | .use   (.fixed v) | .use   (.conditional v _) => some (.use v)
+  | .offer (.derived _ _) | .use (.derived _ _)   => none
+
 /-- T2: Cyclic self-dependent conditionals NEVER quench in the least fixed point. -/
 theorem cyclic_conditional_never_quenches {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α : Assessment A P)
@@ -940,12 +845,12 @@ theorem cyclic_conditional_never_quenches {A P O U M : Type} [DecidableEq A] [De
     (hclosed : ∀ p, C p = true →
       quenchStep sys α (fun q =>
         if C q then none else match sys.find? q with
-          | some pr => evalRule sys α (fun _ => none) pr
+          | some pr => staticBody pr
           | none    => none) p = none) :
     ∀ n p, C p = true → quenchIter sys α n p = none := by
   let F : State P O U := fun q =>
     if C q then none else match sys.find? q with
-      | some pr => evalRule sys α (fun _ => none) pr
+      | some pr => staticBody pr
       | none    => none
   have hpre : StateLe (quenchStep sys α F) F := by
     intro p b hp
@@ -962,11 +867,29 @@ theorem cyclic_conditional_never_quenches {A P O U M : Type} [DecidableEq A] [De
       | some pr =>
         simp only [hfind] at hp ⊢
         have hpr := hpos pr (List.mem_of_find?_eq_some hfind)
-        split at hp
-        · have hr : evalRule sys α F pr = evalRule sys α (fun _ => none) pr :=
-            evalRule_local sys α α F (fun _ => none) pr (fun d n hd _ => by simp [obsDeps, hpr.2] at hd)
-          rwa [← hr]
-        · cases hp
+        cases hbody : pr.body with
+        | offer sp =>
+          simp only [Promise.isPositive, hbody] at hpr
+          simp only [hbody, staticBody] at hp ⊢
+          cases sp with
+          | fixed v => exact hp
+          | conditional v c =>
+            simp only [evalSpec] at hp
+            split at hp
+            · exact hp
+            · cases hp
+          | derived _ _ => exact False.elim hpr
+        | use sp =>
+          simp only [Promise.isPositive, hbody] at hpr
+          simp only [hbody, staticBody] at hp ⊢
+          cases sp with
+          | fixed v => exact hp
+          | conditional v c =>
+            simp only [evalSpec] at hp
+            split at hp
+            · exact hp
+            · cases hp
+          | derived _ _ => exact False.elim hpr
   intro n p hcp
   cases hq : quenchIter sys α n p with
   | none => rfl

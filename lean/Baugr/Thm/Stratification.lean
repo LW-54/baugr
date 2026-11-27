@@ -3,7 +3,7 @@
   Apt–Blair–Walker Stratification Independence Theorem (T3b–T3d)
 
   Proved over full value-carrying states `State P O U = P → Option (Body O U)` with
-  arbitrary nested `Not` and value-derived conditional promises `+f(obs) | C`!
+  unified 3-variant `Spec`, flat multi-channel `Cond.count`, and arbitrary nested `Not`!
 -/
 import Baugr.Thm.LightCone
 
@@ -19,58 +19,12 @@ theorem checkValidStratification_sound {A P O U M : Type} [DecidableEq A] [Decid
   have hpr := h pr hmem (dep, strict) hdep
   cases strict <;> simp_all
 
-theorem obsDeps_strict {A P O U M : Type} [DecidableEq A] [DecidableEq P]
-    (sys : PromiseSystem A P O U M) (me : A) (obs : List (Obs P)) (d : P) (strict : Bool)
-    (h : (d, strict) ∈ obsDeps sys me obs) :
-    strict = true := by
-  simp only [obsDeps, List.mem_flatMap] at h
-  obtain ⟨o, _, ho⟩ := h
-  cases o with
-  | selfPromise q =>
-    simp only [obsEntryDeps] at ho
-    cases hfq : sys.find? q with
-    | none => simp [hfq] at ho
-    | some pq =>
-      simp only [hfq] at ho
-      split at ho
-      · simp at ho; exact ho.2
-      · simp at ho
-  | interior q =>
-    simp only [obsEntryDeps] at ho
-    cases hfq : sys.find? q with
-    | none => simp [hfq] at ho
-    | some pq =>
-      simp only [hfq] at ho
-      split at ho
-      · simp at ho; exact ho.2
-      · simp at ho
-  | assisted u =>
-    simp only [obsEntryDeps] at ho
-    cases hfu : sys.find? u with
-    | none => simp [hfu] at ho
-    | some pu =>
-      simp only [hfu] at ho
-      split at ho
-      · simp only [List.mem_cons, List.mem_map, Prod.mk.injEq] at ho
-        rcases ho with ⟨_, hs⟩ | ⟨po, _, _, hs⟩ <;> simp_all
-      · simp at ho
-  | accepted o =>
-    simp only [obsEntryDeps] at ho
-    cases hfo : sys.find? o with
-    | none => simp [hfo] at ho
-    | some po =>
-      simp only [hfo] at ho
-      split at ho
-      · simp only [List.mem_cons, List.mem_map, Prod.mk.injEq] at ho
-        rcases ho with ⟨_, hs⟩ | ⟨pu, _, _, hs⟩ <;> simp_all
-      · simp at ho
-
 -- ----------------------------------------------------------------------------
 -- Stratum monotonicity, invariants, and exact finite convergence (≤ |P| + 1 steps)
 -- ----------------------------------------------------------------------------
 
-/-- T3b: `stratumStep` is monotone on stratum `s` under arbitrary nested `Not` and
-    value-derived `Obs` barriers for any valid stratification. -/
+/-- T3b: `stratumStep` is monotone on stratum `s` under arbitrary nested `Not`,
+    multi-channel counts, and value-derived `Spec.derived` barriers for any valid stratification. -/
 theorem stratumStep_mono {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α : Assessment A P)
     (rank : P → Nat) (hv : ValidStratification sys rank)
@@ -94,29 +48,63 @@ theorem stratumStep_mono {A P O U M : Type} [DecidableEq A] [DecidableEq P]
         have hmem : pr ∈ sys.promises := List.mem_of_find?_eq_some hfind
         have hid : pr.id = pid := find?_id_eq hfind
         have hrank_eq : rank pr.id = s := by rw [hid]; exact eq_of_beq heq
-        split at h
-        · next hc1 =>
-          have hc2 : evalCond sys α S₂ pr.promiser pr.cond = true :=
-            evalCond_mono_pol sys α S₁ S₂ pr.promiser false pr.cond (fun d neg hdep => by
-              have hst := hv pr hmem d neg (List.mem_append_left _ hdep)
-              cases neg with
-              | false => exact hsub d
-              | true =>
+        have hspec_mono : ∀ {T : Type} (sp : Spec A P O U M T)
+            (hdeps : ∀ (d : P) (strict : Bool), (d, strict) ∈ (match sp with
+              | .fixed _ => ([] : List (P × Bool))
+              | .conditional _ c => condDeps sys pr.promiser false c
+              | .derived obs _ => obsDeps sys pr.promiser true obs) →
+              if strict then rank d < s else rank d ≤ s)
+            {v : T}, evalSpec sys α S₁ pr.promiser sp = some v →
+              evalSpec sys α S₂ pr.promiser sp = some v := by
+          intro T sp hdeps v hv1
+          cases sp with
+          | fixed _ => exact hv1
+          | conditional w c =>
+            simp only [evalSpec] at hv1 ⊢
+            split at hv1
+            · next hc1 =>
+              have hc2 : evalCond sys α S₂ pr.promiser c = true :=
+                evalCond_mono_pol sys α S₁ S₂ pr.promiser false c (fun d neg hdep => by
+                  have hst := hdeps d neg hdep
+                  cases neg with
+                  | false => exact hsub d
+                  | true =>
+                    simp only [↓reduceIte] at hst
+                    simp only [StateLePol, ↓reduceIte]
+                    intro x hx; rw [hlow d hst]; exact hx) hc1
+              simp [hc2, hv1]
+            · cases hv1
+          | derived obs f =>
+            simp only [evalSpec] at hv1 ⊢
+            have hobs : buildLocalObs sys α S₁ pr.promiser obs = buildLocalObs sys α S₂ pr.promiser obs :=
+              buildLocalObs_local sys α α S₁ S₂ pr.promiser obs (fun d strict hdep _ => by
+                have htr := obsDeps_snd_eq sys pr.promiser true obs d strict hdep
+                have hst := hdeps d strict hdep
+                rw [htr] at hst
                 simp only [↓reduceIte] at hst
-                have hlt_s : rank d < s := by rw [← hrank_eq]; exact hst
-                simp only [StateLePol, ↓reduceIte]
-                intro x hx; rw [hlow d hlt_s]; exact hx) hc1
-          simp only [hc2, ↓reduceIte]
-          have hr : evalRule sys α S₁ pr = evalRule sys α S₂ pr :=
-            evalRule_local sys α α S₁ S₂ pr (fun d strict hdep _ => by
-              have htr := obsDeps_strict sys pr.promiser pr.obs d strict hdep
-              have hst := hv pr hmem d strict (List.mem_append_right _ hdep)
-              rw [htr] at hst
-              simp only [↓reduceIte] at hst
-              have hlt_s : rank d < s := by rw [← hrank_eq]; exact hst
-              exact ⟨hlow d hlt_s, rfl⟩)
-          rwa [← hr]
-        · cases h
+                exact ⟨hlow d hst, rfl⟩)
+            rwa [← hobs]
+        cases hbody : pr.body with
+        | offer sp =>
+          simp only [hbody] at h ⊢
+          cases h1 : evalSpec sys α S₁ pr.promiser sp with
+          | none => simp [h1] at h
+          | some v =>
+            simp only [h1, Option.map_some, Option.some.injEq] at h
+            have h2 := hspec_mono sp (fun d strict hd => by
+              have hst := hv pr hmem d strict (by simp only [promiseDeps, hbody]; cases sp <;> exact hd)
+              rwa [hrank_eq] at hst) h1
+            simp [h2, h]
+        | use sp =>
+          simp only [hbody] at h ⊢
+          cases h1 : evalSpec sys α S₁ pr.promiser sp with
+          | none => simp [h1] at h
+          | some v =>
+            simp only [h1, Option.map_some, Option.some.injEq] at h
+            have h2 := hspec_mono sp (fun d strict hd => by
+              have hst := hv pr hmem d strict (by simp only [promiseDeps, hbody]; cases sp <;> exact hd)
+              rwa [hrank_eq] at hst) h1
+            simp [h2, h]
     · cases h
 
 theorem stratumIter_low {A P O U M : Type} [DecidableEq A] [DecidableEq P]
@@ -302,26 +290,19 @@ theorem evalStratified_fixed_below {A P O U M : Type} [DecidableEq A] [Decidable
                   evalStratified sys α rank steps k p :=
         evalStratified_low sys α rank steps k (k + 1) (Nat.le_succ k) p hle_k
       rw [hcur, ih p hle_k]
-      simp only [quenchStep]
       cases hfind : sys.find? p with
-      | none => rfl
+      | none => simp [quenchStep, hfind]
       | some pr =>
         have hmem : pr ∈ sys.promises := List.mem_of_find?_eq_some hfind
         have hid : pr.id = p := find?_id_eq hfind
-        have hagree : ∀ d strict, (d, strict) ∈ promiseDeps sys pr → (∃ x, sys.find? d = some x) →
-            evalStratified sys α rank steps k d = evalStratified sys α rank steps (k + 1) d ∧
-            α pr.promiser d = α pr.promiser d := by
-          intro d strict hdep _
-          have hst := hv pr hmem d strict hdep
-          rw [hid] at hst
-          have hd_le : rank d ≤ k := by
-            cases strict <;> simp at hst <;> omega
-          exact ⟨(evalStratified_low sys α rank steps k (k + 1) (Nat.le_succ k) d hd_le).symm, rfl⟩
-        have hc := evalCond_local sys α α _ _ pr.promiser pr.cond
-          (fun d n hdn hex => hagree d n (List.mem_append_left _ hdn) hex)
-        have hr := evalRule_local sys α α _ _ pr
-          (fun d n hdn hex => hagree d n (List.mem_append_right _ hdn) hex)
-        simp only [hc, hr]
+        rw [← hid]
+        apply quenchStep_local sys α α _ _ pr (by rw [hid]; exact hfind)
+        intro d strict hdep _
+        have hst := hv pr hmem d strict hdep
+        rw [hid] at hst
+        have hd_le : rank d ≤ k := by
+          cases strict <;> simp at hst <;> omega
+        exact ⟨(evalStratified_low sys α rank steps k (k + 1) (Nat.le_succ k) d hd_le).symm, rfl⟩
     · have heq : rank p = k + 1 := by omega
       have hfix := stratumIter_fixed_point sys α rank hv (k + 1)
         (evalStratified sys α rank steps k) steps hsteps
@@ -373,6 +354,15 @@ theorem causalReach_rank_le {A P O U M : Type} [DecidableEq A] [DecidableEq P]
       cases strict <;> simp at hst <;> omega
     exact Nat.le_trans hstep_le (ih pr.id p hb' hc)
 
+private def stratumCand {A P O U M : Type} [DecidableEq A] [DecidableEq P]
+    (sys : PromiseSystem A P O U M) (α : Assessment A P) (base : State P O U)
+    (pr : Promise A P O U M) : Option (Body O U) :=
+  match pr.body with
+  | .offer (.fixed v)         | .offer (.conditional v _) => some (.offer v)
+  | .use   (.fixed v)         | .use   (.conditional v _) => some (.use v)
+  | .offer (.derived obs f) => (f (buildLocalObs sys α base pr.promiser obs)).map .offer
+  | .use   (.derived obs f) => (f (buildLocalObs sys α base pr.promiser obs)).map .use
+
 private theorem evalStratified_le_of_cone {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α : Assessment A P)
     (rank₁ : P → Nat) (M₁ : Nat)
@@ -413,7 +403,7 @@ private theorem evalStratified_le_of_cone {A P O U M : Type} [DecidableEq A] [De
       else if rank₁ x = s then
         (if CausalReach (projectSst sys) (.promise x) (.promise p) then F₂ x
          else match sys.find? x with
-           | some prx => evalRule sys α base prx
+           | some prx => stratumCand sys α base prx
            | none     => none)
       else none
     have hG_low : ∀ d, rank₁ d < s → G d = base d := fun d hlt => by simp [G, hlt]
@@ -426,17 +416,16 @@ private theorem evalStratified_le_of_cone {A P O U M : Type} [DecidableEq A] [De
         · next heq =>
           have hxs : rank₁ x = s := eq_of_beq heq
           simp only [G, hxs, Nat.lt_irrefl, ↓reduceIte]
-          simp only [quenchStep] at hx
           cases hfx : sys.find? x with
-          | none => simp [hfx] at hx
+          | none => simp [quenchStep, hfx] at hx
           | some prx =>
-            simp only [hfx] at hx
             have hmem_x : prx ∈ sys.promises := List.mem_of_find?_eq_some hfx
             have hid_x : prx.id = x := find?_id_eq hfx
             split
             · next hreach =>
-              have hdep_eq : ∀ d strict, (d, strict) ∈ promiseDeps sys prx →
-                  (∃ y, sys.find? d = some y) → G d = F₂ d ∧ α prx.promiser d = α prx.promiser d := by
+              have hq_eq : quenchStep sys α G x = quenchStep sys α F₂ x := by
+                rw [← hid_x]
+                apply quenchStep_local sys α α G F₂ prx (by rw [hid_x]; exact hfx)
                 intro d strict hdep hex
                 have hedge : SstEdge.mk (.promise d) .leadsTo (.promise x) ∈ (projectSst sys).edges := by
                   rw [← hid_x]; exact dep_gives_leadsTo sys prx hmem_x d strict hdep hex
@@ -452,24 +441,52 @@ private theorem evalStratified_le_of_cone {A P O U M : Type} [DecidableEq A] [De
                   exact hcone_lt d hd_reach hd_lt
                 · have hd_eq : rank₁ d = s := by omega
                   simp [G, hd_eq, hd_reach]
-              have hev_c := evalCond_local sys α α G F₂ prx.promiser prx.cond
-                (fun d n hdn hex => hdep_eq d n (List.mem_append_left _ hdn) hex)
-              have hev_r := evalRule_local sys α α G F₂ prx
-                (fun d n hdn hex => hdep_eq d n (List.mem_append_right _ hdn) hex)
-              rw [hev_c, hev_r] at hx
-              have hq2 : quenchStep sys α F₂ x = some b := by simp [quenchStep, hfx, hx]
-              rwa [hfix₂] at hq2
-            · split at hx
-              · have hev_r : evalRule sys α G prx = evalRule sys α base prx :=
-                  evalRule_local sys α α G base prx (fun d strict hdep _ => by
-                    have htr := obsDeps_strict sys prx.promiser prx.obs d strict hdep
-                    have hst := hv₁ prx hmem_x d strict (List.mem_append_right _ hdep)
-                    rw [hid_x, hxs, htr] at hst
-                    simp only [↓reduceIte] at hst
-                    exact ⟨hG_low d hst, rfl⟩)
-                dsimp only
-                rwa [← hev_r]
-              · cases hx
+              rw [hq_eq, hfix₂] at hx
+              exact hx
+            · simp only [quenchStep, hfx] at hx
+              cases hbody : prx.body with
+              | offer sp =>
+                simp only [hbody, stratumCand] at hx ⊢
+                cases sp with
+                | fixed v => exact hx
+                | conditional v c =>
+                  simp only [evalSpec] at hx
+                  split at hx
+                  · exact hx
+                  · cases hx
+                | derived obs f =>
+                  simp only [evalSpec] at hx
+                  have hobs : buildLocalObs sys α G prx.promiser obs =
+                              buildLocalObs sys α base prx.promiser obs :=
+                    buildLocalObs_local sys α α G base prx.promiser obs (fun d strict hdep _ => by
+                      have htr := obsDeps_snd_eq sys prx.promiser true obs d strict hdep
+                      have hst := hv₁ prx hmem_x d strict (by simp [promiseDeps, hbody, hdep])
+                      rw [hid_x, hxs, htr] at hst
+                      simp only [↓reduceIte] at hst
+                      exact ⟨hG_low d hst, rfl⟩)
+                  dsimp only
+                  rwa [← hobs]
+              | use sp =>
+                simp only [hbody, stratumCand] at hx ⊢
+                cases sp with
+                | fixed v => exact hx
+                | conditional v c =>
+                  simp only [evalSpec] at hx
+                  split at hx
+                  · exact hx
+                  · cases hx
+                | derived obs f =>
+                  simp only [evalSpec] at hx
+                  have hobs : buildLocalObs sys α G prx.promiser obs =
+                              buildLocalObs sys α base prx.promiser obs :=
+                    buildLocalObs_local sys α α G base prx.promiser obs (fun d strict hdep _ => by
+                      have htr := obsDeps_snd_eq sys prx.promiser true obs d strict hdep
+                      have hst := hv₁ prx hmem_x d strict (by simp [promiseDeps, hbody, hdep])
+                      rw [hid_x, hxs, htr] at hst
+                      simp only [↓reduceIte] at hst
+                      exact ⟨hG_low d hst, rfl⟩)
+                  dsimp only
+                  rwa [← hobs]
         · cases hx
     intro b hp1
     have hp_s : evalStratified sys α rank₁ steps s p = some b := by
@@ -482,7 +499,7 @@ private theorem evalStratified_le_of_cone {A P O U M : Type} [DecidableEq A] [De
 
 /-- T3d (APT–BLAIR–WALKER STRATIFICATION INDEPENDENCE THEOREM):
     ANY two valid stratifications `rank₁` and `rank₂` of a PromiseSystem produce the
-    EXACT SAME resolved value state `P → Option (Body O U)` (for both fixed and derived promises!). -/
+    EXACT SAME resolved value state `P → Option (Body O U)` (across fixed, conditional, and derived promises!). -/
 theorem stratification_independent {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α : Assessment A P)
     (rank₁ rank₂ : P → Nat) (M₁ M₂ : Nat)

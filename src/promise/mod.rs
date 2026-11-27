@@ -1,5 +1,10 @@
-//! Pure Promise Theory algebra: static and value-derived conditional promises
-//! (`±b | C`, `±f(obs) | C`), observer-local assessments, and dressed superagents.
+//! Pure Unified Promise Theory algebra (`baugr` v0.5).
+//!
+//! Models exact Bergstra–Burgess 4-tuple promises (`⟨promiser, target, body|C, σ⟩` + `id`),
+//! 2 irreducible local observations (`Obs::Promise`, `Obs::Bindings`), flat counting
+//! conditions (`Cond`), unified 3-variant specifications (`Spec::Fixed`,
+//! `Spec::Conditional`, `Spec::Derived`), observer-local assessments `α(a, π)`, and
+//! O(1) Opaque-Chamber dressed superagents.
 //!
 //! Derived directly from Bergstra & Burgess (`arXiv:0810.3294v5`, `1401.3381v1`,
 //! `1411.5563`, `1505.01716v1`, `1608.02193`, `2606.08552v1`) and mirrored 1:1
@@ -38,29 +43,30 @@ pub trait BodyAlgebra {
     fn overlap(&self, offer: &Self::Offer, use_: &Self::Use) -> Option<Self::Overlap>;
 }
 
-/// Read-only view of either a fixed constant body or a derived rule, passed to
-/// [`DeriveAlgebra::may_overlap`] for conservative static channel compatibility.
+/// Read-only view of either a statically known body (`Fixed` / `Conditional`) or a
+/// value-derived rule (`Derived`), passed to [`DeriveAlgebra::may_overlap`] for
+/// conservative static channel compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecRef<'a, T, R = Infallible> {
-    /// Static constant offer/use body.
+    /// Statically known constant offer/use payload.
     Fixed(&'a T),
     /// Value-derived offer/use rule.
     Derived(&'a R),
 }
 
-/// Optional extension of [`BodyAlgebra`] for value-dependent conditional promises
-/// (`+f(obs) | C` and `-f(obs) | C`, `arXiv:1505.01716v1` §4.1).
+/// Optional extension of [`BodyAlgebra`] for value-derived promises (`±f(obs)`,
+/// `arXiv:1505.01716v1` §4.1).
 ///
 /// Automatically implemented for `R = Infallible` on every [`BodyAlgebra`], so
 /// purely static systems need zero extra trait implementations.
 pub trait DeriveAlgebra<A, P, R>: BodyAlgebra {
-    /// Derives a concrete offer body from frozen local observations, returning
-    /// `None` to leave the promise unquenched.
+    /// Derives a concrete offer body from frozen lower-stratum local observations,
+    /// returning `None` to leave the promise unquenched.
     fn derive_offer(&self, _rule: &R, _obs: &LocalView<'_, A, P, Self>) -> Option<Self::Offer> {
         None
     }
 
-    /// Derives a concrete acceptance/use body from frozen local observations,
+    /// Derives a concrete acceptance/use body from frozen lower-stratum local observations,
     /// returning `None` to leave the promise unquenched.
     fn derive_use(&self, _rule: &R, _obs: &LocalView<'_, A, P, Self>) -> Option<Self::Use> {
         None
@@ -69,11 +75,8 @@ pub trait DeriveAlgebra<A, P, R>: BodyAlgebra {
     /// Optional conservative static channel compatibility filter between an offer
     /// specification and a use specification when at least one endpoint is derived.
     ///
-    /// Defaults to `true` (every structurally bindable derived pair may bind).
-    /// Implementing this in multi-protocol systems (e.g., returning `false` between
-    /// a `PowerGrant` rule and an `AcceptRequests` use) keeps stratification acyclic
-    /// and Semantic Spacetime light cones sharp. Because runtime overlap gates on
-    /// static compatibility, all Lean 4 laws remain 100% sound for any implementation.
+    /// Defaults to `true`. Because runtime overlap gates on static compatibility,
+    /// all Lean 4 universal laws remain 100% sound for any implementation.
     fn may_overlap(
         &self,
         _offer: SpecRef<'_, Self::Offer, R>,
@@ -133,11 +136,11 @@ where
     }
 }
 
-/// Unified polarity and typed payload (ratified in `ADR-0018` A1).
+/// Unified polarity and typed payload (`ADR-0018` A1).
 ///
 /// Polarity lives exclusively here; illegal polarity/body mismatches are
 /// structurally unrepresentable.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Body<O, U> {
     /// `+b`: offer / assertion promise made by the promiser.
     Offer(O),
@@ -145,14 +148,24 @@ pub enum Body<O, U> {
     Use(U),
 }
 
-/// Orthogonal static-vs-derived body specification parameterized by payload type `T`.
+/// Unified 3-variant body specification living directly inside [`Body`]
+/// (matching Bergstra & Burgess's `±b`, `±b | C`, and `±f(obs)`).
 ///
-/// Paired with [`Body`] as `Body<Spec<P, O, R>, Spec<P, U, R>>`, eliminating duplicate
-/// polarity tagging and enforcing deduplicated canonical [`Obs`] sets by construction.
+/// - [`Spec::Fixed`]: unconditional static promise (zero condition overhead, stratum 0).
+/// - [`Spec::Conditional`]: static conditional promise (`±b | C`, supports monotone positive cycles).
+/// - [`Spec::Derived`]: value-derived promise (`±f(obs) -> Option<T>`, strict lower strata,
+///   eliminates duplicating `Obs` and `Cond`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Spec<P, T, R = Infallible> {
-    /// Static constant offer or acceptance payload (`+b` / `-b`).
+    /// Unconditional static offer or acceptance payload (`+b` / `-b`).
     Fixed(T),
+    /// Conditional static offer or acceptance payload (`+b | C` / `-b | C`).
+    Conditional {
+        /// Concrete payload emitted when `cond` holds.
+        value: T,
+        /// Flat counting/threshold condition formula over [`Obs`].
+        cond: Cond<P>,
+    },
     /// Value-derived payload computed strictly from deduplicated local observations (`+f(obs)` / `-f(obs)`).
     Derived {
         /// Deduplicated canonical set of autonomy-grounded local observations read by `rule`.
@@ -167,46 +180,31 @@ impl<P, T, R> Spec<P, T, R> {
     #[must_use]
     pub const fn as_ref(&self) -> SpecRef<'_, T, R> {
         match self {
-            Self::Fixed(v) => SpecRef::Fixed(v),
+            Self::Fixed(v) | Self::Conditional { value: v, .. } => SpecRef::Fixed(v),
             Self::Derived { rule, .. } => SpecRef::Derived(rule),
         }
     }
 
-    /// Returns `true` if this specification is value-derived (`+f(obs)` / `-f(obs)`).
+    /// Returns `true` if this specification is value-derived (`±f(obs)`).
     #[must_use]
     pub const fn is_derived(&self) -> bool {
         matches!(self, Self::Derived { .. })
     }
-}
 
-/// A kept upstream offer observed via [`Obs::Assisted`] inside a [`LocalView`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObservedOffer<'a, A, P, O, M> {
-    /// Identifier of the promiser's `Use` promise that matched this offer.
-    pub use_id: &'a P,
-    /// Identifier of the matched upstream `Offer` promise.
-    pub offer_id: &'a P,
-    /// Upstream promiser agent.
-    pub promiser: &'a A,
-    /// Resolved body of the upstream offer.
-    pub offer: &'a O,
-    /// Effective mutual-information overlap `offer ∩ use`.
-    pub overlap: M,
-}
+    /// Returns `true` if this specification is static unconditional (`±b`).
+    #[must_use]
+    pub const fn is_fixed(&self) -> bool {
+        matches!(self, Self::Fixed(_))
+    }
 
-/// A visible kept acceptance observed via [`Obs::Accepted`] inside a [`LocalView`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObservedUse<'a, A, P, U, M> {
-    /// Identifier of the promiser's `Offer` promise that was accepted.
-    pub offer_id: &'a P,
-    /// Identifier of the accepting `Use` promise.
-    pub use_id: &'a P,
-    /// Accepting consumer agent.
-    pub consumer: &'a A,
-    /// Resolved body of the accepting use promise.
-    pub use_body: &'a U,
-    /// Effective mutual-information overlap `offer ∩ use`.
-    pub overlap: M,
+    /// Returns the condition formula if this specification is [`Spec::Conditional`].
+    #[must_use]
+    pub const fn cond(&self) -> Option<&Cond<P>> {
+        match self {
+            Self::Conditional { cond, .. } => Some(cond),
+            Self::Fixed(_) | Self::Derived { .. } => None,
+        }
+    }
 }
 
 /// Shorthand for a resolved [`Body`] parameterized by a [`BodyAlgebra`].
@@ -216,16 +214,78 @@ pub type AlgebraBody<D> = Body<<D as BodyAlgebra>::Offer, <D as BodyAlgebra>::Us
 pub type AlgebraPromise<A, P, D, R = Infallible> =
     Promise<A, P, <D as BodyAlgebra>::Offer, <D as BodyAlgebra>::Use, R>;
 
-/// Restricted deduplicated autonomy-grounded observation snapshot handed to [`DeriveAlgebra`].
+/// A visible kept opposite-polarity partner binding observed via [`Obs::Bindings`]
+/// inside a [`LocalView`].
+pub struct ObservedBinding<'a, A, P, D: BodyAlgebra + ?Sized> {
+    /// Identifier of the promiser's own promise (`Offer` or `Use`) that bound to `partner_id`.
+    pub own_id: &'a P,
+    /// Identifier of the visible kept partner promise (opposite polarity to `own_id`).
+    pub partner_id: &'a P,
+    /// Autonomous agent that made `partner_id`.
+    pub partner_agent: &'a A,
+    /// Resolved body of the partner promise (`Body::Offer` if `own_id` is `Use`, `Body::Use` if `own_id` is `Offer`).
+    pub partner_body: &'a AlgebraBody<D>,
+    /// Effective mutual-information overlap `offer ∩ use`.
+    pub overlap: D::Overlap,
+}
+
+impl<A, P, D> fmt::Debug for ObservedBinding<'_, A, P, D>
+where
+    A: fmt::Debug,
+    P: fmt::Debug,
+    D: BodyAlgebra + ?Sized,
+    D::Offer: fmt::Debug,
+    D::Use: fmt::Debug,
+    D::Overlap: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedBinding")
+            .field("own_id", &self.own_id)
+            .field("partner_id", &self.partner_id)
+            .field("partner_agent", &self.partner_agent)
+            .field("partner_body", &self.partner_body)
+            .field("overlap", &self.overlap)
+            .finish()
+    }
+}
+
+impl<A, P, D> PartialEq for ObservedBinding<'_, A, P, D>
+where
+    A: PartialEq,
+    P: PartialEq,
+    D: BodyAlgebra + ?Sized,
+    D::Offer: PartialEq,
+    D::Use: PartialEq,
+    D::Overlap: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.own_id == other.own_id
+            && self.partner_id == other.partner_id
+            && self.partner_agent == other.partner_agent
+            && self.partner_body == other.partner_body
+            && self.overlap == other.overlap
+    }
+}
+
+impl<A, P, D> Eq for ObservedBinding<'_, A, P, D>
+where
+    A: Eq,
+    P: Eq,
+    D: BodyAlgebra + ?Sized,
+    D::Offer: Eq,
+    D::Use: Eq,
+    D::Overlap: Eq,
+{
+}
+
+/// Restricted deduplicated 2-field autonomy-grounded observation snapshot handed to [`DeriveAlgebra`].
 ///
-/// Mirrors `Lean`'s `LocalObs` 1:1: only values explicitly declared in the promise's
-/// canonical `BTreeSet<Obs<P>>` and passing ownership, recursive opaque-wall, scope,
-/// and local assessment `α(promiser, _)` checks appear here—each at most once.
+/// Mirrors Lean's `LocalObs` 1:1: only values explicitly declared in the promise's
+/// canonical `BTreeSet<Obs<P>>` and passing boundary, chamber, scope, and local
+/// assessment `α(promiser, _)` checks appear here—each at most once.
 pub struct LocalView<'a, A, P, D: BodyAlgebra + ?Sized> {
-    pub(crate) self_bodies: Vec<(&'a P, &'a AlgebraBody<D>)>,
-    pub(crate) assisted_offers: Vec<ObservedOffer<'a, A, P, D::Offer, D::Overlap>>,
-    pub(crate) accepted_uses: Vec<ObservedUse<'a, A, P, D::Use, D::Overlap>>,
-    pub(crate) interior_bodies: Vec<(&'a P, &'a A, &'a AlgebraBody<D>)>,
+    pub(crate) promises: Vec<(&'a P, &'a A, &'a AlgebraBody<D>)>,
+    pub(crate) bindings: Vec<ObservedBinding<'a, A, P, D>>,
 }
 
 impl<A, P, D> fmt::Debug for LocalView<'_, A, P, D>
@@ -239,139 +299,77 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalView")
-            .field("self_bodies", &self.self_bodies)
-            .field("assisted_offers", &self.assisted_offers)
-            .field("accepted_uses", &self.accepted_uses)
-            .field("interior_bodies", &self.interior_bodies)
+            .field("promises", &self.promises)
+            .field("bindings", &self.bindings)
             .finish()
     }
 }
 
 impl<'a, A, P, D: BodyAlgebra + ?Sized> LocalView<'a, A, P, D> {
-    /// All observed self-promise `(id, body)` pairs in canonical order.
+    /// All observed boundary promises `(promise_id, promiser, body)` from [`Obs::Promise`],
+    /// in canonical order.
     #[must_use]
-    pub fn self_entries(&self) -> &[(&'a P, &'a AlgebraBody<D>)] {
-        &self.self_bodies
+    pub fn promises(&self) -> &[(&'a P, &'a A, &'a AlgebraBody<D>)] {
+        &self.promises
     }
 
-    /// All observed assisted upstream offers in canonical order.
+    /// All observed visible kept partner bindings from [`Obs::Bindings`], in canonical order.
     #[must_use]
-    pub fn assisted_entries(&self) -> &[ObservedOffer<'a, A, P, D::Offer, D::Overlap>] {
-        &self.assisted_offers
+    pub fn bindings(&self) -> &[ObservedBinding<'a, A, P, D>] {
+        &self.bindings
     }
 
-    /// All observed visible acceptances in canonical order.
+    /// Looks up an observed boundary promise `(promiser, body)` by identifier.
     #[must_use]
-    pub fn accepted_entries(&self) -> &[ObservedUse<'a, A, P, D::Use, D::Overlap>] {
-        &self.accepted_uses
-    }
-
-    /// All observed interior sub-agent `(promise_id, promiser, body)` triples in canonical order.
-    #[must_use]
-    pub fn interior_entries(&self) -> &[(&'a P, &'a A, &'a AlgebraBody<D>)] {
-        &self.interior_bodies
-    }
-
-    /// Looks up an observed self-promise body by identifier.
-    #[must_use]
-    pub fn self_body<Q: ?Sized + Eq>(&self, id: &Q) -> Option<&'a AlgebraBody<D>>
+    pub fn promise<Q: ?Sized + Eq>(&self, id: &Q) -> Option<(&'a A, &'a AlgebraBody<D>)>
     where
         P: Borrow<Q>,
     {
-        self.self_bodies
-            .iter()
-            .find(|(p, _)| (*p).borrow() == id)
-            .map(|(_, b)| *b)
-    }
-
-    /// Looks up an observed self-offer body by identifier.
-    #[must_use]
-    pub fn self_offer<Q: ?Sized + Eq>(&self, id: &Q) -> Option<&'a D::Offer>
-    where
-        P: Borrow<Q>,
-    {
-        match self.self_body(id) {
-            Some(Body::Offer(o)) => Some(o),
-            _ => None,
-        }
-    }
-
-    /// Looks up an observed self-use body by identifier.
-    #[must_use]
-    pub fn self_use<Q: ?Sized + Eq>(&self, id: &Q) -> Option<&'a D::Use>
-    where
-        P: Borrow<Q>,
-    {
-        match self.self_body(id) {
-            Some(Body::Use(u)) => Some(u),
-            _ => None,
-        }
-    }
-
-    /// Iterates over kept upstream offers bound to the promiser's `Use` promise `use_id`.
-    pub fn assisted<'s, Q: ?Sized + Eq>(
-        &'s self,
-        use_id: &'s Q,
-    ) -> impl Iterator<Item = &'s ObservedOffer<'a, A, P, D::Offer, D::Overlap>> + 's
-    where
-        P: Borrow<Q>,
-    {
-        self.assisted_offers
-            .iter()
-            .filter(move |entry| entry.use_id.borrow() == use_id)
-    }
-
-    /// Iterates over visible kept acceptances bound to the promiser's `Offer` promise `offer_id`.
-    pub fn accepted<'s, Q: ?Sized + Eq>(
-        &'s self,
-        offer_id: &'s Q,
-    ) -> impl Iterator<Item = &'s ObservedUse<'a, A, P, D::Use, D::Overlap>> + 's
-    where
-        P: Borrow<Q>,
-    {
-        self.accepted_uses
-            .iter()
-            .filter(move |entry| entry.offer_id.borrow() == offer_id)
-    }
-
-    /// Looks up an observed interior sub-agent promise `(promiser, body)` by identifier.
-    #[must_use]
-    pub fn interior_body<Q: ?Sized + Eq>(&self, id: &Q) -> Option<(&'a A, &'a AlgebraBody<D>)>
-    where
-        P: Borrow<Q>,
-    {
-        self.interior_bodies
+        self.promises
             .iter()
             .find(|(p, _, _)| (*p).borrow() == id)
             .map(|(_, a, b)| (*a, *b))
     }
 
-    /// Looks up an observed interior sub-agent offer `(promiser, offer)` by identifier.
+    /// Looks up an observed boundary offer `(promiser, offer)` by identifier.
     #[must_use]
-    pub fn interior_offer<Q: ?Sized + Eq>(&self, id: &Q) -> Option<(&'a A, &'a D::Offer)>
+    pub fn offer<Q: ?Sized + Eq>(&self, id: &Q) -> Option<(&'a A, &'a D::Offer)>
     where
         P: Borrow<Q>,
     {
-        match self.interior_body(id) {
+        match self.promise(id) {
             Some((a, Body::Offer(o))) => Some((a, o)),
             _ => None,
         }
     }
 
-    /// Looks up an observed interior sub-agent acceptance/use `(promiser, use_body)` by identifier.
+    /// Looks up an observed boundary use `(promiser, use_body)` by identifier.
     #[must_use]
-    pub fn interior_use<Q: ?Sized + Eq>(&self, id: &Q) -> Option<(&'a A, &'a D::Use)>
+    pub fn use_body<Q: ?Sized + Eq>(&self, id: &Q) -> Option<(&'a A, &'a D::Use)>
     where
         P: Borrow<Q>,
     {
-        match self.interior_body(id) {
+        match self.promise(id) {
             Some((a, Body::Use(u))) => Some((a, u)),
             _ => None,
         }
     }
+
+    /// Iterates over visible kept partner bindings attached to the promiser's own promise `own_id`.
+    pub fn bindings_of<'s, Q: ?Sized + Eq>(
+        &'s self,
+        own_id: &'s Q,
+    ) -> impl Iterator<Item = &'s ObservedBinding<'a, A, P, D>> + 's
+    where
+        P: Borrow<Q>,
+    {
+        self.bindings
+            .iter()
+            .filter(move |entry| entry.own_id.borrow() == own_id)
+    }
 }
 
-/// Set of agents used for promisee targeting (`target`) and witness visibility (`scope`).
+/// Set of agents used for promisee targeting (`target`) and explicit witness visibility (`scope`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentSet<A> {
     /// All agents in the system (`*` / universal scope in Burgess's notation).
@@ -383,7 +381,10 @@ pub enum AgentSet<A> {
 impl<A: Ord> AgentSet<A> {
     /// Returns `true` if agent `a` belongs to this set.
     #[must_use]
-    pub fn contains(&self, a: &A) -> bool {
+    pub fn contains<Q: ?Sized + Ord>(&self, a: &Q) -> bool
+    where
+        A: Borrow<Q>,
+    {
         match self {
             Self::All => true,
             Self::Set(s) => s.contains(a),
@@ -411,11 +412,26 @@ impl<A: Ord> AgentSet<A> {
     }
 }
 
-/// A directed conditional promise with static or value-derived body.
+/// Witness observability scope `σ` on a [`Promise`] (`arXiv:0810.3294v5` §3.2).
+///
+/// [`Scope::Default`] equals `target ∪ {promiser}` with zero cloning or heap allocation;
+/// [`Scope::Explicit`] widens visibility to third-party witnesses (for Complete Information)
+/// or narrows it (for silent/passive listeners).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Scope<A> {
+    /// Default witness scope: `target ∪ {promiser}` (zero extra allocation).
+    #[default]
+    Default,
+    /// Explicit custom witness set `σ` (effective scope always retains `promiser`).
+    Explicit(AgentSet<A>),
+}
+
+/// Exact Bergstra–Burgess 4-tuple directed promise `⟨promiser, target, bodySpec, σ⟩`
+/// with unique identifier `id`.
 ///
 /// Separates promisee `target` from witness observability `scope` (`arXiv:0810.3294v5`
-/// L722, `arXiv:1401.3381v1` L663) and unifies polarity with static/derived specifications
-/// via `Body<Spec<P, O, R>, Spec<P, U, R>>`.
+/// L722, `arXiv:1401.3381v1` L663) and unifies polarity, static/conditional activation,
+/// and value-derivation inside `body: Body<Spec<P, O, R>, Spec<P, U, R>>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Promise<A, P, O, U, R = Infallible> {
     /// Unique identifier of this promise.
@@ -424,40 +440,70 @@ pub struct Promise<A, P, O, U, R = Infallible> {
     pub promiser: A,
     /// Intended promisee(s).
     pub target: AgentSet<A>,
-    /// Observability scope `σ` (effective scope always includes `promiser`).
-    pub scope: AgentSet<A>,
-    /// Polarity (`Offer` / `Use`) paired with static or value-derived body specification.
+    /// Witness observability scope `σ` (defaults to `target ∪ {promiser}`).
+    pub scope: Scope<A>,
+    /// Polarity (`Offer` / `Use`) paired with unified `Fixed` / `Conditional` / `Derived` body specification.
     pub body: Body<Spec<P, O, R>, Spec<P, U, R>>,
-    /// Boolean quenching condition (`Cond::always()` for unconditional promises).
-    pub cond: Cond<P>,
 }
 
-impl<A: Ord + Clone, P, O, U, R> Promise<A, P, O, U, R> {
-    /// Creates a static offer promise (`+b`) whose default scope covers `promiser ∪ target`.
+impl<A: Ord, P, O, U, R> Promise<A, P, O, U, R> {
+    /// Creates an unconditional static offer promise (`+b`) with default scope `target ∪ {promiser}`.
     #[must_use]
-    pub fn offer(id: P, promiser: A, target: AgentSet<A>, body: O) -> Self {
-        let scope = default_scope(&promiser, &target);
+    pub const fn offer(id: P, promiser: A, target: AgentSet<A>, value: O) -> Self {
         Self {
             id,
             promiser,
             target,
-            scope,
-            body: Body::Offer(Spec::Fixed(body)),
-            cond: Cond::always(),
+            scope: Scope::Default,
+            body: Body::Offer(Spec::Fixed(value)),
         }
     }
 
-    /// Creates a static acceptance/use promise (`-b`) whose default scope covers `promiser ∪ target`.
+    /// Creates an unconditional static acceptance/use promise (`-b`) with default scope `target ∪ {promiser}`.
     #[must_use]
-    pub fn accept(id: P, promiser: A, target: AgentSet<A>, body: U) -> Self {
-        let scope = default_scope(&promiser, &target);
+    pub const fn accept(id: P, promiser: A, target: AgentSet<A>, value: U) -> Self {
         Self {
             id,
             promiser,
             target,
-            scope,
-            body: Body::Use(Spec::Fixed(body)),
-            cond: Cond::always(),
+            scope: Scope::Default,
+            body: Body::Use(Spec::Fixed(value)),
+        }
+    }
+
+    /// Creates a conditional static offer promise (`+b | cond`) with default scope `target ∪ {promiser}`.
+    #[must_use]
+    pub const fn offer_when(
+        id: P,
+        promiser: A,
+        target: AgentSet<A>,
+        value: O,
+        cond: Cond<P>,
+    ) -> Self {
+        Self {
+            id,
+            promiser,
+            target,
+            scope: Scope::Default,
+            body: Body::Offer(Spec::Conditional { value, cond }),
+        }
+    }
+
+    /// Creates a conditional static acceptance/use promise (`-b | cond`) with default scope `target ∪ {promiser}`.
+    #[must_use]
+    pub const fn accept_when(
+        id: P,
+        promiser: A,
+        target: AgentSet<A>,
+        value: U,
+        cond: Cond<P>,
+    ) -> Self {
+        Self {
+            id,
+            promiser,
+            target,
+            scope: Scope::Default,
+            body: Body::Use(Spec::Conditional { value, cond }),
         }
     }
 
@@ -474,17 +520,15 @@ impl<A: Ord + Clone, P, O, U, R> Promise<A, P, O, U, R> {
     where
         P: Ord,
     {
-        let scope = default_scope(&promiser, &target);
         Self {
             id,
             promiser,
             target,
-            scope,
+            scope: Scope::Default,
             body: Body::Offer(Spec::Derived {
                 obs: obs.into_iter().collect(),
                 rule,
             }),
-            cond: Cond::always(),
         }
     }
 
@@ -501,50 +545,59 @@ impl<A: Ord + Clone, P, O, U, R> Promise<A, P, O, U, R> {
     where
         P: Ord,
     {
-        let scope = default_scope(&promiser, &target);
         Self {
             id,
             promiser,
             target,
-            scope,
+            scope: Scope::Default,
             body: Body::Use(Spec::Derived {
                 obs: obs.into_iter().collect(),
                 rule,
             }),
-            cond: Cond::always(),
         }
     }
 
-    /// Attaches a boolean quenching condition (`±b | cond` or `±f(obs) | cond`).
-    #[must_use]
-    pub fn when(mut self, cond: Cond<P>) -> Self {
-        self.cond = cond;
-        self
-    }
-
-    /// Overrides the observability scope `σ` (effective scope always retains `promiser`).
+    /// Overrides the witness observability scope `σ` (effective scope always retains `promiser`).
     #[must_use]
     pub fn with_scope(mut self, scope: AgentSet<A>) -> Self {
-        self.scope = scope;
+        self.scope = Scope::Explicit(scope);
         self
     }
 
-    /// Returns `true` if `obs` can observe this promise (`obs ∈ σ ∪ {promiser}`).
+    /// Returns `true` if `obs` can observe this promise (`obs == promiser` or `obs ∈ σ`).
     #[must_use]
-    pub fn in_scope(&self, obs: &A) -> bool {
-        obs == &self.promiser || self.scope.contains(obs)
+    pub fn in_scope<Q: ?Sized + Ord>(&self, obs: &Q) -> bool
+    where
+        A: Borrow<Q>,
+    {
+        if self.promiser.borrow() == obs {
+            return true;
+        }
+        match &self.scope {
+            Scope::Default => self.target.contains(obs),
+            Scope::Explicit(s) => s.contains(obs),
+        }
     }
 
-    /// Returns `true` if this promise is a positive offer (`+b` or `+f(obs)`).
+    /// Returns `true` if this promise is a positive offer (`+`).
     #[must_use]
     pub const fn is_offer(&self) -> bool {
         matches!(self.body, Body::Offer(_))
     }
 
-    /// Returns `true` if this promise is a negative acceptance/use (`-b` or `-f(obs)`).
+    /// Returns `true` if this promise is a negative acceptance/use (`-`).
     #[must_use]
     pub const fn is_use(&self) -> bool {
         matches!(self.body, Body::Use(_))
+    }
+
+    /// Returns `true` if this promise is static unconditional (`±b`).
+    #[must_use]
+    pub const fn is_fixed(&self) -> bool {
+        match &self.body {
+            Body::Offer(sp) => sp.is_fixed(),
+            Body::Use(sp) => sp.is_fixed(),
+        }
     }
 
     /// Returns `true` if this promise computes its body dynamically via [`DeriveAlgebra`].
@@ -556,27 +609,50 @@ impl<A: Ord + Clone, P, O, U, R> Promise<A, P, O, U, R> {
         }
     }
 
-    /// Iterates over the canonical deduplicated [`Obs`] entries for this promise
-    /// (empty for static promises).
+    /// Returns the condition formula if this promise is [`Spec::Conditional`].
+    #[must_use]
+    pub const fn cond(&self) -> Option<&Cond<P>> {
+        match &self.body {
+            Body::Offer(sp) => sp.cond(),
+            Body::Use(sp) => sp.cond(),
+        }
+    }
+
+    /// Iterates over the canonical deduplicated [`Obs`] entries for a [`Spec::Derived`] promise
+    /// (empty for `Fixed` and `Conditional` promises).
     pub fn obs(&self) -> impl Iterator<Item = &Obs<P>> {
         let set = match &self.body {
             Body::Offer(Spec::Derived { obs, .. }) | Body::Use(Spec::Derived { obs, .. }) => {
                 Some(obs)
             }
-            Body::Offer(Spec::Fixed(_)) | Body::Use(Spec::Fixed(_)) => None,
+            Body::Offer(Spec::Fixed(_) | Spec::Conditional { .. })
+            | Body::Use(Spec::Fixed(_) | Spec::Conditional { .. }) => None,
         };
         set.into_iter().flat_map(BTreeSet::iter)
     }
 }
 
-fn default_scope<A: Ord + Clone>(promiser: &A, target: &AgentSet<A>) -> AgentSet<A> {
-    match target {
-        AgentSet::All => AgentSet::All,
-        AgentSet::Set(s) => {
-            let mut sc = s.clone();
-            sc.insert(promiser.clone());
-            AgentSet::Set(sc)
-        }
+impl<A: Ord, P, O, U> Promise<A, P, O, U, Infallible> {
+    /// Ergonomic builder shorthand for purely static systems (`R = Infallible`),
+    /// upgrading a static promise into a conditional promise (`±b | cond`).
+    ///
+    /// Statically guaranteed total because `Spec::Derived` is uninhabited when `R = Infallible`.
+    /// For rule-bearing systems (`R != Infallible`), use [`Promise::offer_when`] /
+    /// [`Promise::accept_when`] so conditions can never be silently attached to derived promises.
+    #[must_use]
+    pub fn when(mut self, cond: Cond<P>) -> Self {
+        self.body = match self.body {
+            Body::Offer(Spec::Fixed(value) | Spec::Conditional { value, .. }) => {
+                Body::Offer(Spec::Conditional { value, cond })
+            }
+            Body::Use(Spec::Fixed(value) | Spec::Conditional { value, .. }) => {
+                Body::Use(Spec::Conditional { value, cond })
+            }
+            Body::Offer(Spec::Derived { rule, .. }) | Body::Use(Spec::Derived { rule, .. }) => {
+                match rule {}
+            }
+        };
+        self
     }
 }
 
@@ -601,7 +677,7 @@ pub struct Binding<A, P, M> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError<P> {
     /// The strongly connected component contains at least one strict stratum barrier
-    /// (`Not` or `Obs`) and therefore admits no canonical stratified fixed point.
+    /// (`Not` or `Spec::Derived`) and therefore admits no canonical stratified fixed point.
     UnstratifiableCycle(BTreeSet<P>),
 }
 
@@ -620,14 +696,13 @@ impl<P: fmt::Debug> core::error::Error for EvalError<P> {}
 /// Diagnostic warning for incomplete promise information.
 ///
 /// Flagged when a target of a conditional or derived promise lies outside the
-/// observability scope of a surface dependency (`SelfPromise`, `Assisted`, or
-/// `Accepted`) (`arXiv:1505.01716v1` Def. L475, `arXiv:2606.08552v1` L671).
+/// witness observability scope of one of its own surface dependencies
+/// (`arXiv:1505.01716v1` Def. L475, `arXiv:2606.08552v1` L671).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncompleteInfoWarning<A, P> {
     /// Conditional or derived promise with incomplete information.
     pub conditional_promise: P,
-    /// Surface dependency (`SelfPromise`, `Assisted` use, or `Accepted` offer)
-    /// whose observability scope omits `blind_target`.
+    /// Surface dependency (owned by the same promiser) whose witness scope omits `blind_target`.
     pub dependency: P,
     /// Target agent unable to observe `dependency`.
     pub blind_target: A,
@@ -635,56 +710,46 @@ pub struct IncompleteInfoWarning<A, P> {
 
 /// Static diagnostic warning emitted by [`PromiseSystem::lint`].
 ///
-/// Reports conditions, observations, or targets that are syntactically well-typed
-/// yet structurally vacuous, blocked by an opaque boundary, unsatisfiable, or
-/// scope-incomplete.
+/// Reports observations, conditions, or targets that are syntactically well-typed
+/// yet structurally vacuous, blocked by an opaque chamber wall, unsatisfiable, or
+/// scope-incomplete. (Polarity mismatches are impossible by construction under [`Obs::Bindings`].)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConditionWarning<A, P> {
-    /// Condition or observation references a promise identifier not registered in the system.
+    /// Observation references a promise identifier not registered in the system.
     DanglingRef {
         /// Promise containing the reference.
         promise: P,
         /// Missing referenced promise identifier.
         referenced: P,
     },
-    /// Local condition/observation (`SelfPromise`, `Assisted`, `Accepted`) references
-    /// a promise owned by a different agent (always empty/false by autonomy).
-    WrongPromiser {
+    /// [`Obs::Promise`] references a promise made by an agent outside `promiser`'s boundary
+    /// (neither `promiser` itself nor a strict descendant).
+    OutsideBoundary {
         /// Promise containing the reference.
         promise: P,
         /// Referenced promise identifier.
         referenced: P,
         /// Promiser of `promise`.
+        promiser: A,
+        /// Actual promiser of `referenced`.
+        actual_promiser: A,
+    },
+    /// [`Obs::Bindings`] references a promise not directly owned by `promiser` itself
+    /// (always empty by autonomy).
+    NotOwnPromise {
+        /// Promise containing the `Obs::Bindings` reference.
+        promise: P,
+        /// Referenced promise identifier.
+        referenced: P,
+        /// Expected owner (`promiser` of `promise`).
         expected: A,
         /// Actual promiser of `referenced`.
         actual: A,
     },
-    /// `Assisted` references an `Offer` (expected `Use`), or `Accepted` references
-    /// a `Use` (expected `Offer`).
-    WrongPolarity {
-        /// Promise containing the reference.
-        promise: P,
-        /// Referenced promise identifier.
-        referenced: P,
-        /// `true` if an `Offer` was expected (`Accepted`); `false` if a `Use` was expected (`Assisted`).
-        expected_offer: bool,
-    },
-    /// `Interior` references a promise whose promiser is not strictly contained
-    /// inside this superagent.
-    NonInteriorRef {
-        /// Superagent promise containing the `Interior` reference.
-        promise: P,
-        /// Referenced promise identifier.
-        referenced: P,
-        /// Superagent promiser.
-        superagent: A,
-        /// Actual promiser of `referenced`.
-        actual_promiser: A,
-    },
-    /// `Interior` references a descendant hidden behind an intermediate opaque superagent wall
-    /// (structurally blocked by recursive Law II encapsulation).
+    /// [`Obs::Promise`] references a strict descendant hidden behind an intermediate opaque
+    /// chamber wall (structurally blocked by recursive Law II encapsulation).
     OpaqueWallBlocked {
-        /// Enclosing superagent promise attempting to look past an inner opaque boundary.
+        /// Enclosing superagent promise attempting to look past an inner opaque chamber wall.
         promise: P,
         /// Referenced descendant promise identifier.
         referenced: P,
@@ -693,27 +758,24 @@ pub enum ConditionWarning<A, P> {
         /// Actual promiser hidden behind an inner opaque superagent.
         target_promiser: A,
     },
-    /// `Assisted`, `Accepted`, or `AtLeast(k, cs)` requires more partners or sub-conditions
-    /// than can statically succeed (permanently null-potent in Bergstra–Burgess Promise Theory).
+    /// [`Cond::Count`] or [`Cond::AtLeast`] requires a threshold strictly exceeding the
+    /// maximum statically achievable count (permanently false).
     UnsatisfiableMinCount {
-        /// Promise containing the unsatisfiable bound.
+        /// Promise containing the unsatisfiable threshold.
         promise: P,
-        /// Referenced `Use`/`Offer` for `Assisted`/`Accepted`, or `None` for `AtLeast(k, cs)`.
-        referenced: Option<P>,
         /// Minimum count `k` required.
         required: usize,
-        /// Maximum statically achievable count (`may_bind` partners or `cs.len()`).
+        /// Maximum statically achievable count (`max_obs_sum` or `cs.len()`).
         max_possible: usize,
     },
-    /// Explicit `AgentSet::Set` target names an agent not registered anywhere in the system
-    /// (commonly a typo that silently prevents binding).
+    /// Explicit `AgentSet::Set` target names an agent not registered anywhere in the system.
     UnknownTargetAgent {
         /// Promise carrying the unregistered target agent.
         promise: P,
         /// Unregistered target agent identifier.
         target: A,
     },
-    /// Incomplete promise information: a target cannot observe a surface dependency.
+    /// Incomplete promise information: a target cannot witness a surface dependency.
     IncompleteInformation(IncompleteInfoWarning<A, P>),
 }
 
@@ -800,27 +862,16 @@ impl<A, P: Ord, D: BodyAlgebra> Resolved<A, P, D> {
         self.bodies.contains_key(id)
     }
 
-    /// Returns the number of quenched promises.
+    /// Returns the resolved [`Body`] of promise `id` if quenched.
     #[must_use]
-    pub fn quenched_count(&self) -> usize {
-        self.bodies.len()
-    }
-
-    /// Iterates over the identifiers of all quenched promises in ascending order.
-    pub fn quenched_ids(&self) -> impl Iterator<Item = &P> {
-        self.bodies.keys()
-    }
-
-    /// Returns the resolved [`Body`] (`Offer` or `Use`) of quenched promise `id`, if active.
-    #[must_use]
-    pub fn body<Q: ?Sized + Ord>(&self, id: &Q) -> Option<&AlgebraBody<D>>
+    pub fn body<Q: ?Sized + Ord>(&self, id: &Q) -> Option<&Body<D::Offer, D::Use>>
     where
         P: Borrow<Q>,
     {
         self.bodies.get(id)
     }
 
-    /// Returns the resolved offer body of quenched offer `id`, if active.
+    /// Returns the resolved offer payload of promise `id` if it quenched as an `Offer`.
     #[must_use]
     pub fn offer<Q: ?Sized + Ord>(&self, id: &Q) -> Option<&D::Offer>
     where
@@ -832,7 +883,7 @@ impl<A, P: Ord, D: BodyAlgebra> Resolved<A, P, D> {
         }
     }
 
-    /// Returns the resolved acceptance/use body of quenched use `id`, if active.
+    /// Returns the resolved acceptance/use payload of promise `id` if it quenched as a `Use`.
     #[must_use]
     pub fn use_body<Q: ?Sized + Ord>(&self, id: &Q) -> Option<&D::Use>
     where
@@ -845,6 +896,5 @@ impl<A, P: Ord, D: BodyAlgebra> Resolved<A, P, D> {
     }
 }
 
-/// Indexed collection of typed promises parameterized by a [`BodyAlgebra`] and derivation rule `R`.
-pub type PromiseMap<A, P, D, R = Infallible> =
-    BTreeMap<P, Promise<A, P, <D as BodyAlgebra>::Offer, <D as BodyAlgebra>::Use, R>>;
+/// Shorthand for the promise registry map stored inside [`PromiseSystem`].
+pub type PromiseMap<A, P, D, R = Infallible> = BTreeMap<P, AlgebraPromise<A, P, D, R>>;

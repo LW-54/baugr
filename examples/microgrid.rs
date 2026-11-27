@@ -1,6 +1,6 @@
 //! Microgrid failover with an opaque 2-of-3 battery-bank superagent, emergent
-//! interior-cell capacity, symmetric value-derived promises (`+f(obs) | C` on the
-//! provider and `-f(obs)` on the consumer) with channel-sharp `may_overlap`,
+//! interior-cell capacity, symmetric value-derived promises (`±f(obs)` with ZERO
+//! duplication between observations and conditions) and channel-sharp `may_overlap`,
 //! autonomous consumer handling (partial take + dynamic residual draw from `aux`
 //! vs. all-or-nothing local diesel failover), blocked piercing, causal light cones,
 //! and superagent directory.
@@ -38,11 +38,12 @@ enum GridOverlap {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GridRule {
-    /// Provider-side `+f(obs) | C`: computes emergent wattage from healthy interior cells,
-    /// sorts accepted requests by priority, and grants `recipient` its exact share.
+    /// Provider-side `+f(obs)`: activates only when mains sensing is unbound and at least
+    /// 2 of 3 interior cells are healthy, sums healthy wattage, sorts accepted requests by
+    /// priority, and grants `recipient` its exact share.
     PriorityGrant { recipient: &'static str },
     /// Consumer-side `-f(obs)`: computes exact residual draw (`total_wanted - received`)
-    /// from secondary supplier `aux`, or stays inactive (`None`) when already satisfied.
+    /// from secondary supplier `aux` when partially served, or stays inactive (`None`).
     ResidualDraw {
         primary_use: &'static str,
         total_wanted: u32,
@@ -106,18 +107,29 @@ impl DeriveAlgebra<&'static str, &'static str, GridRule> for GridAlgebra {
         let GridRule::PriorityGrant { recipient } = rule else {
             return None;
         };
-        // Emergent capacity = sum of healthy interior cells (1600W with 2/3, 2400W with 3/3).
+        // Failover guard: stay inactive whenever municipal mains sensing is bound.
+        if obs.bindings_of("bank:sense").next().is_some() {
+            return None;
+        }
+        // Emergent capacity: require >= 2 healthy interior cells (1600W with 2/3, 2400W with 3/3).
+        let mut healthy_cells: usize = 0;
         let mut total_cap: u32 = 0;
-        for (_, _, body) in obs.interior_entries() {
+        for (_, _, body) in obs.promises() {
             if let Body::Offer(GridOffer::CellPower { watts }) = body {
+                healthy_cells = healthy_cells.saturating_add(1);
                 total_cap = total_cap.saturating_add(*watts);
             }
         }
+        if healthy_cells < 2 {
+            return None;
+        }
         // Gather active voluntary requests and allocate in deterministic priority order.
         let mut reqs: Vec<(u8, &'static str, u32)> = obs
-            .assisted("bank:recv_req")
+            .bindings_of("bank:recv_req")
             .filter_map(|e| match e.overlap {
-                GridOverlap::Requested { watts, priority } => Some((priority, *e.promiser, watts)),
+                GridOverlap::Requested { watts, priority } => {
+                    Some((priority, *e.partner_agent, watts))
+                }
                 GridOverlap::Supplied { .. } => None,
             })
             .collect();
@@ -150,13 +162,17 @@ impl DeriveAlgebra<&'static str, &'static str, GridRule> for GridAlgebra {
             return None;
         };
         let mut received: u32 = 0;
-        for e in obs.assisted(*primary_use) {
+        for e in obs.bindings_of(*primary_use) {
             if let GridOverlap::Supplied { watts, .. } = e.overlap {
                 received = received.saturating_add(watts);
             }
         }
+        // Draw residual shortfall only when partially served (`0 < received < total_wanted`).
+        if received == 0 || received >= *total_wanted {
+            return None;
+        }
         let deficit = total_wanted.saturating_sub(received);
-        (deficit > 0).then_some(GridUse::DrawPower {
+        Some(GridUse::DrawPower {
             voltage: 230,
             min_watts: deficit,
             max_watts: deficit,
@@ -225,38 +241,25 @@ fn add_battery_bank(sys: &mut MicrogridSystem) -> Result<(), HierarchyError<&'st
         .with_scope(AgentSet::All),
     );
 
-    // 3. Provider-side `+f(obs) | C`: emergent failover grants bounded by healthy cells!
-    let failover_cond = Cond::all(vec![
-        !Cond::assisted("bank:sense"),
-        Cond::at_least(
-            2,
-            vec![
-                Cond::interior("cell1:chg"),
-                Cond::interior("cell2:chg"),
-                Cond::interior("cell3:chg"),
-            ],
-        ),
-    ]);
+    // 3. Provider-side `+f(obs)`: single unified observation list, zero Cond/Obs duplication!
     let bank_obs = [
-        Obs::assisted("bank:recv_req"),
-        Obs::interior("cell1:chg"),
-        Obs::interior("cell2:chg"),
-        Obs::interior("cell3:chg"),
+        Obs::bindings("bank:sense"),
+        Obs::bindings("bank:recv_req"),
+        Obs::promise("cell1:chg"),
+        Obs::promise("cell2:chg"),
+        Obs::promise("cell3:chg"),
     ];
     for (pid, recipient) in [
         ("bank:grant_hosp", "hospital"),
         ("bank:grant_clinic", "clinic"),
     ] {
-        sys.add_promise(
-            Promise::derive_offer(
-                pid,
-                "bank",
-                AgentSet::single(recipient),
-                bank_obs.clone(),
-                GridRule::PriorityGrant { recipient },
-            )
-            .when(failover_cond.clone()),
-        );
+        sys.add_promise(Promise::derive_offer(
+            pid,
+            "bank",
+            AgentSet::single(recipient),
+            bank_obs,
+            GridRule::PriorityGrant { recipient },
+        ));
     }
     Ok(())
 }
@@ -285,8 +288,8 @@ fn add_consumers(sys: &mut MicrogridSystem, clinic_min_watts: u32) {
     // 5. Consumers freely decide how to handle received offers:
     //    - hospital draws 1000W from {grid, bank}; piercing `cell1` directly is blocked!
     //    - clinic draws from `bank` with its own autonomous `min_watts`;
-    //      if partially satisfied, consumer-side `-f(obs)` (`derive_use`) dynamically draws
-    //      the exact leftover shortfall from `aux`; if denied, `!Cond::assisted` fires diesel!
+    //      if partially satisfied, consumer-side `-f(obs)` dynamically draws the exact
+    //      leftover shortfall from `aux`; if denied, `!Cond::bound` fires local diesel!
     sys.add_promise(Promise::accept(
         "hosp:draw",
         "hospital",
@@ -320,29 +323,23 @@ fn add_consumers(sys: &mut MicrogridSystem, clinic_min_watts: u32) {
         )
         .with_scope(AgentSet::All),
     );
-    sys.add_promise(
-        Promise::offer(
-            "clinic:diesel",
-            "clinic",
-            AgentSet::single("clinic"),
-            GridOffer::LocalDiesel { watts: 800 },
-        )
-        .when(!Cond::assisted("clinic:draw")),
-    );
-    // Consumer-side `-f(obs) | C`: only draws the exact deficit from `aux` when partially served.
-    sys.add_promise(
-        Promise::derive_use(
-            "clinic:draw_aux",
-            "clinic",
-            AgentSet::single("aux"),
-            [Obs::assisted("clinic:draw")],
-            GridRule::ResidualDraw {
-                primary_use: "clinic:draw",
-                total_wanted: 800,
-            },
-        )
-        .when(Cond::assisted("clinic:draw")),
-    );
+    sys.add_promise(Promise::offer_when(
+        "clinic:diesel",
+        "clinic",
+        AgentSet::single("clinic"),
+        GridOffer::LocalDiesel { watts: 800 },
+        !Cond::bound("clinic:draw"),
+    ));
+    sys.add_promise(Promise::derive_use(
+        "clinic:draw_aux",
+        "clinic",
+        AgentSet::single("aux"),
+        [Obs::bindings("clinic:draw")],
+        GridRule::ResidualDraw {
+            primary_use: "clinic:draw",
+            total_wanted: 800,
+        },
+    ));
 }
 
 fn build_microgrid(clinic_min_watts: u32) -> Result<MicrogridSystem, HierarchyError<&'static str>> {
@@ -353,8 +350,6 @@ fn build_microgrid(clinic_min_watts: u32) -> Result<MicrogridSystem, HierarchyEr
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Mode A: Partial clinic (`min_watts = 1`) binds `bank`'s 600W leftover and derives a
-    // `-f(obs)` residual draw (`200W`) from `aux`, reaching its full 800W without overdraw!
     let partial_sys = build_microgrid(1)?;
     let warnings = partial_sys.lint();
     if !warnings.is_empty() {
@@ -368,9 +363,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pierce_blocked = !partial.bindings.iter().any(|b| b.use_id == "hosp:pierce");
 
     // Mode B: Strict all-or-nothing clinic (`min_watts = 800`):
-    // - With hospital active, clinic's 600W grant < 800W -> rejected -> local diesel activates!
-    // - With hospital offline, bank offers clinic the full 800W -> clinic binds, `draw_aux` stays
-    //   `None` (0W deficit), and diesel stays idle!
     let strict_sys = build_microgrid(800)?;
     let strict_shared = strict_sys.resolve(blackout)?;
     let strict_solo =

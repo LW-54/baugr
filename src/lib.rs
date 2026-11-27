@@ -16,7 +16,7 @@
 //! sys.add_promise(Promise::accept("bat:sense", "battery", AgentSet::single("grid"), 230));
 //! sys.add_promise(
 //!     Promise::offer("bat:backup", "battery", AgentSet::All, 230)
-//!         .when(!Cond::assisted("bat:sense")),
+//!         .when(!Cond::bound("bat:sense")),
 //! );
 //!
 //! // Mains healthy -> backup stays inactive.
@@ -29,19 +29,20 @@
 //! ```
 //!
 //! ## Modules
-//! - [`promise`]: Autonomous agents, unified polarity & static/derived specifications
-//!   (`Body<Spec<P, O, R>, Spec<P, U, R>>`), mutual-information overlap (`b₁ ∩ b₂`),
-//!   boolean and value-dependent conditional quenching (`±b | C`, `±f(obs) | C`) over
-//!   canonical deduplicated observations, observer-local assessments `α(a, π)`, and
-//!   recursively sealed opaque/transparent superagents.
+//! - [`promise`]: Autonomous agents, exact Bergstra–Burgess 4-tuple promises
+//!   (`⟨promiser, target, body|C, σ⟩` + `id`), 2 irreducible local observations
+//!   (`Obs::Promise`, `Obs::Bindings`), flat counting/threshold conditions (`Cond`),
+//!   unified 3-variant specifications (`Spec::Fixed`, `Spec::Conditional`, `Spec::Derived`),
+//!   mutual-information overlap (`b₁ ∩ b₂`), observer-local assessments `α(a, π)`, and
+//!   O(1) Opaque-Chamber dressed superagents.
 //! - [`spacetime`]: Strict typed Semantic Spacetime γ(3,4) with 3 node
 //!   meta-types (`Event`, `Thing`, `Concept`), 4 signed link meta-types
 //!   (`Near`, `±LeadsTo`, `±Contains`, `±Expresses`), dual-link normalized
 //!   causal light cones, kind-filtered sources/sinks/appointed hubs, and quotient
 //!   coarse-graining `G`.
 //! - [`projection`]: Canonical well-formed functor `Φ : PromiseSystem -> γ(3,4)`
-//!   (with event-horizon vertex-cut separation across opaque walls) and superagent
-//!   coarse-graining directories.
+//!   (with event-horizon vertex-cut separation across opaque walls and zero phantom
+//!   causal edges on trivial thresholds) and superagent coarse-graining directories.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -55,7 +56,8 @@ pub mod spacetime;
 pub use projection::{CoarseGrainingDirectory, SstNode, directory_of, project_sst};
 pub use promise::{
     AgentSet, AlgebraBody, AlgebraPromise, Binding, Body, BodyAlgebra, Cond, ConditionWarning,
-    DeriveAlgebra, EvalError, HierarchyError, IncompleteInfoWarning, LocalView, Obs, ObservedOffer,
-    ObservedUse, Promise, PromiseMap, PromiseSystem, Resolved, Spec, SpecRef, SymmetricMeet,
+    DeriveAlgebra, EvalError, HierarchyError, IncompleteInfoWarning, LocalView, Obs,
+    ObservedBinding, Promise, PromiseMap, PromiseSystem, Resolved, Scope, Spec, SpecRef,
+    SymmetricMeet,
 };
 pub use spacetime::{CoarseGrainError, LinkKind, NodeKind, SstEdge, SstError, SstGraph};

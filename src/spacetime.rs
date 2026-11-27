@@ -34,6 +34,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 use core::fmt;
 
 /// The 3 node meta-types of Semantic Spacetime γ(3,4) (`arXiv:2506.07756v2` §3.2).
@@ -277,7 +278,10 @@ impl<N: Ord + Clone> SstGraph<N> {
 
     /// Looks up the [`NodeKind`] of `id`, if present.
     #[must_use]
-    pub fn kind_of(&self, id: &N) -> Option<NodeKind> {
+    pub fn kind_of<Q: ?Sized + Ord>(&self, id: &Q) -> Option<NodeKind>
+    where
+        N: Borrow<Q>,
+    {
         self.nodes.get(id).copied()
     }
 
@@ -327,23 +331,37 @@ impl<N: Ord + Clone> SstGraph<N> {
 
     /// Forward causal light cone `J⁺(origin)` along [`LinkKind::LeadsTo`] (and dual [`LinkKind::Follows`]).
     #[must_use]
-    pub fn forward_causal_cone(&self, origin: &N) -> BTreeSet<N> {
+    pub fn forward_causal_cone<Q: ?Sized + Ord>(&self, origin: &Q) -> BTreeSet<N>
+    where
+        N: Borrow<Q>,
+    {
         self.reachable_along(origin, LinkKind::LeadsTo, false)
     }
 
     /// Reverse causal light cone `J⁻(target)` along [`LinkKind::LeadsTo`] backwards (and dual [`LinkKind::Follows`]).
     #[must_use]
-    pub fn reverse_causal_cone(&self, target: &N) -> BTreeSet<N> {
+    pub fn reverse_causal_cone<Q: ?Sized + Ord>(&self, target: &Q) -> BTreeSet<N>
+    where
+        N: Borrow<Q>,
+    {
         self.reachable_along(target, LinkKind::LeadsTo, true)
     }
 
     /// Computes reflexive reachability from `start` along `axis` in `O(V + E)` time,
     /// honoring dual inverse links. Returns an empty set if `start` is not registered.
     #[must_use]
-    pub fn reachable_along(&self, start: &N, axis: LinkKind, reverse: bool) -> BTreeSet<N> {
-        if !self.nodes.contains_key(start) {
+    pub fn reachable_along<Q: ?Sized + Ord>(
+        &self,
+        start: &Q,
+        axis: LinkKind,
+        reverse: bool,
+    ) -> BTreeSet<N>
+    where
+        N: Borrow<Q>,
+    {
+        let Some((start_ref, _)) = self.nodes.get_key_value(start) else {
             return BTreeSet::new();
-        }
+        };
         let mut adj: BTreeMap<&N, Vec<&N>> = BTreeMap::new();
         for (u, v) in self.axis_edges(axis) {
             if reverse {
@@ -353,21 +371,21 @@ impl<N: Ord + Clone> SstGraph<N> {
             }
         }
 
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(start.clone());
-        queue.push_back(start.clone());
+        let mut visited: BTreeSet<&N> = BTreeSet::new();
+        let mut queue: VecDeque<&N> = VecDeque::new();
+        visited.insert(start_ref);
+        queue.push_back(start_ref);
 
         while let Some(cur) = queue.pop_front() {
-            if let Some(neighbors) = adj.get(&cur) {
+            if let Some(neighbors) = adj.get(cur) {
                 for &next in neighbors {
-                    if visited.insert(next.clone()) {
-                        queue.push_back(next.clone());
+                    if visited.insert(next) {
+                        queue.push_back(next);
                     }
                 }
             }
         }
-        visited
+        visited.into_iter().cloned().collect()
     }
 
     /// Source nodes on a directed axis (in-degree `0` among nodes whose [`NodeKind`] can

@@ -1,5 +1,5 @@
 /-
-  Baugr.Audit — Mechanical Axiom Verification Gate (Zero sorryAx!)
+  Baugr.Audit — Mechanical Axiom Verification Gate (31 Audited Theorems, Zero sorryAx!)
 -/
 import Baugr
 
@@ -30,11 +30,12 @@ import Baugr
 -- T4: Axiom of Autonomy (Unconditional External Offer/Imposition Inertness)
 #print axioms Baugr.autonomy_unaccepted_offer_inert
 
--- T5d & T6: Canonical Functor Φ & Reverse Light Cone Perturbation Containment (Value Bodies)
+-- T5d & T6: Canonical Functor Φ & Tight Reverse Light Cone Perturbation Containment (Zero Phantom Edges)
 #print axioms Baugr.projectSst_wellFormed
 #print axioms Baugr.perturbation_in_reverse_cone
 
--- T7: Opaque Superagent Encapsulation & Topological Event-Horizon Vertex-Cut Theorem
+-- T0 & T7: O(1) Opaque-Chamber Theorem, Non-Piercing Encapsulation & Event-Horizon Vertex Cut
+#print axioms Baugr.noOpaqueWall_iff_sameChamberOrBorder
 #print axioms Baugr.noOpaqueWall_refl
 #print axioms Baugr.noOpaqueWall_symm
 #print axioms Baugr.opaque_non_piercing

@@ -13,7 +13,7 @@
 //! let mut sys = PromiseSystem::new(SymmetricMeet::new(|a: &u8, b: &u8| (a == b).then_some(*a)));
 //! sys.add_promise(Promise::offer("p1", "a", AgentSet::single("b"), 1));
 //! sys.add_promise(Promise::accept("u1", "b", AgentSet::single("a"), 1));
-//! sys.add_promise(Promise::offer("p2", "b", AgentSet::All, 2).when(Cond::assisted("u1")));
+//! sys.add_promise(Promise::offer("p2", "b", AgentSet::All, 2).when(Cond::bound("u1")));
 //!
 //! let sst = project_sst(&sys);
 //! assert!(sst.reverse_causal_cone(&SstNode::Promise("p2")).contains(&SstNode::Promise("p1")));
@@ -21,6 +21,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 
 use crate::promise::{BodyAlgebra, DeriveAlgebra, PromiseSystem};
 use crate::spacetime::{LinkKind, NodeKind, SstGraph};
@@ -128,18 +129,19 @@ where
 
 /// Extracts the [`CoarseGrainingDirectory`] of `superagent`.
 #[must_use]
-pub fn directory_of<A, P, D, R>(
+pub fn directory_of<A, P, D, R, Q>(
     sys: &PromiseSystem<A, P, D, R>,
-    superagent: &A,
+    superagent: &Q,
 ) -> CoarseGrainingDirectory<A, P>
 where
-    A: Ord + Clone,
+    A: Ord + Clone + Borrow<Q>,
     P: Ord + Clone,
     D: BodyAlgebra,
+    Q: ?Sized + Ord + alloc::borrow::ToOwned<Owned = A>,
 {
     let mut interior_agents = BTreeSet::new();
     for a in sys.agents() {
-        if sys.is_strict_ancestor(superagent, a) {
+        if sys.is_strict_ancestor(superagent, a.borrow()) {
             interior_agents.insert(a.clone());
         }
     }
@@ -147,15 +149,15 @@ where
     let mut interior_promises = BTreeSet::new();
     let mut surface_promises = BTreeSet::new();
     for pr in sys.promises().values() {
-        if &pr.promiser == superagent {
+        if pr.promiser.borrow() == superagent {
             surface_promises.insert(pr.id.clone());
-        } else if interior_agents.contains(&pr.promiser) {
+        } else if interior_agents.contains(pr.promiser.borrow()) {
             interior_promises.insert(pr.id.clone());
         }
     }
 
     CoarseGrainingDirectory {
-        superagent: superagent.clone(),
+        superagent: superagent.to_owned(),
         is_opaque: sys.opaque_superagents().contains(superagent),
         interior_agents,
         interior_promises,

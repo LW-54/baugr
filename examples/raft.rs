@@ -1,10 +1,10 @@
 //! Opaque Raft consensus superagent with irreducible 2-of-3 quorum emergence
-//! and Semantic Spacetime reverse light cone analysis.
+//! (single flat `Cond::count` leaf!) and Semantic Spacetime reverse light cone analysis.
 //!
 //! Run with: `cargo run --example raft`
 
 use baugr::{
-    AgentSet, Cond, Promise, PromiseSystem, SstNode, SymmetricMeet, directory_of, project_sst,
+    AgentSet, Cond, Obs, Promise, PromiseSystem, SstNode, SymmetricMeet, directory_of, project_sst,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,15 +24,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sys.add_promise(Promise::offer(replica, replica, AgentSet::All, Cap::Vote));
     }
 
-    // Irreducible emergent superagent promise: requires >= 2 of 3 interior replicas.
+    // Irreducible emergent superagent promise: single flat 2-of-3 `Cond::count` leaf!
     sys.add_promise(
-        Promise::offer("raft:kv", "raft", AgentSet::All, Cap::LinearizableKv).when(Cond::at_least(
+        Promise::offer("raft:kv", "raft", AgentSet::All, Cap::LinearizableKv).when(Cond::count(
             2,
-            vec![
-                Cond::interior("n1"),
-                Cond::interior("n2"),
-                Cond::interior("n3"),
-            ],
+            [Obs::promise("n1"), Obs::promise("n2"), Obs::promise("n3")],
         )),
     );
     sys.add_promise(Promise::accept(
@@ -43,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     sys.add_promise(
         Promise::offer("client:app", "client", AgentSet::All, Cap::AppReady)
-            .when(Cond::assisted("client:use_kv")),
+            .when(Cond::bound("client:use_kv")),
     );
 
     let healthy = sys.resolve(|_, p| *p != "n3")?;

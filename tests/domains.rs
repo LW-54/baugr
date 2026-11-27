@@ -1,6 +1,7 @@
-//! Domain-agnostic integration tests, symmetric value-derived conditional promise
-//! proofs (`±f(obs) | C`), recursive opaque event-horizon tests, channel-sharp
-//! `may_overlap` tests, and L0 purity guards for `baugr` v0.4.
+//! Domain-agnostic integration tests, symmetric value-derived promises (`±f(obs)`),
+//! flat counting thresholds & multi-channel additive quorums, cyclic positive routing
+//! rings, zero-phantom-edge cones, O(1) Opaque-Chamber encapsulation, recursive
+//! event-horizon tests, channel-sharp `may_overlap`, and L0 purity guards for `baugr` v0.5.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,7 +10,7 @@ use std::path::Path;
 use baugr::{
     AgentSet, Body, BodyAlgebra, CoarseGrainError, Cond, ConditionWarning, DeriveAlgebra,
     EvalError, HierarchyError, LinkKind, LocalView, NodeKind, Obs, Promise, PromiseSystem, SpecRef,
-    SstError, SstGraph, SstNode, directory_of, project_sst,
+    SstError, SstGraph, SstNode, SymmetricMeet, directory_of, project_sst,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +68,7 @@ impl DeriveAlgebra<&'static str, &'static str, GridCheckRule> for GridAlgebra {
             offer_id,
             max_watts,
         } = rule;
-        let used: u32 = obs.accepted(*offer_id).map(|e| e.overlap).sum();
+        let used: u32 = obs.bindings_of(*offer_id).map(|e| e.overlap).sum();
         (used <= *max_watts).then_some(PowerOffer::WithinLimit)
     }
 }
@@ -92,24 +93,22 @@ fn build_microgrid() -> PromiseSystem<&'static str, &'static str, GridAlgebra, G
             watts: 0,
         },
     ));
-    sys.add_promise(
-        Promise::offer(
-            "bat:backup",
-            "battery",
-            AgentSet::All,
-            PowerOffer::Supply {
-                voltage: 230,
-                max_watts: 1500,
-            },
-        )
-        .when(!Cond::assisted("bat:sense_grid")),
-    );
+    sys.add_promise(Promise::offer_when(
+        "bat:backup",
+        "battery",
+        AgentSet::All,
+        PowerOffer::Supply {
+            voltage: 230,
+            max_watts: 1500,
+        },
+        !Cond::bound("bat:sense_grid"),
+    ));
     // Passive capacity monitor expressed natively in Stratum 1 via `+f(obs)` (no external law!):
     sys.add_promise(Promise::derive_offer(
         "bat:within_limit",
         "battery",
         AgentSet::All,
-        [Obs::accepted("bat:backup")],
+        [Obs::bindings("bat:backup")],
         GridCheckRule::CheckAcceptedBudget {
             offer_id: "bat:backup",
             max_watts: 1500,
@@ -125,18 +124,16 @@ fn build_microgrid() -> PromiseSystem<&'static str, &'static str, GridAlgebra, G
         },
     ));
     // Unique-provider check expressed natively via pure `Cond` (exactly 1 active provider):
-    sys.add_promise(
-        Promise::offer(
-            "hosp:unique_source",
-            "hospital",
-            AgentSet::All,
-            PowerOffer::WithinLimit,
-        )
-        .when(Cond::all(vec![
-            Cond::assisted_quorum("hosp:draw", 1),
-            !Cond::assisted_quorum("hosp:draw", 2),
-        ])),
-    );
+    sys.add_promise(Promise::offer_when(
+        "hosp:unique_source",
+        "hospital",
+        AgentSet::All,
+        PowerOffer::WithinLimit,
+        Cond::all([
+            Cond::bound_at_least("hosp:draw", 1),
+            !Cond::bound_at_least("hosp:draw", 2),
+        ]),
+    ));
     sys
 }
 
@@ -155,7 +152,7 @@ fn domain_microgrid_stratified_failover_self_assessment_and_native_monitors() {
     );
 
     // Consistent self-assessment: if battery's own sensor `bat:sense_grid` fails,
-    // `Assisted("bat:sense_grid")` becomes false and failover triggers!
+    // `Cond::bound("bat:sense_grid")` becomes false and failover triggers!
     let r_sensor_fail = sys
         .resolve(|obs, p| !(*obs == "battery" && *p == "bat:sense_grid"))
         .expect("stratified");
@@ -290,7 +287,7 @@ impl DeriveAlgebra<&'static str, &'static str, AllocRule> for AllocAlg {
         obs: &LocalView<'_, &'static str, &'static str, Self>,
     ) -> Option<AllocOffer> {
         let cap: u32 = obs
-            .interior_entries()
+            .promises()
             .iter()
             .filter_map(|(_, _, b)| match b {
                 Body::Offer(AllocOffer::Cell(w)) => Some(*w),
@@ -300,9 +297,11 @@ impl DeriveAlgebra<&'static str, &'static str, AllocRule> for AllocAlg {
         match rule {
             AllocRule::PriorityGrant { recipient } => {
                 let mut reqs: Vec<(u8, &'static str, u32)> = obs
-                    .assisted("bank:recv")
-                    .filter_map(|e| match e.offer {
-                        AllocOffer::Req { watts, prio } => Some((*prio, *e.promiser, *watts)),
+                    .bindings_of("bank:recv")
+                    .filter_map(|e| match e.partner_body {
+                        Body::Offer(AllocOffer::Req { watts, prio }) => {
+                            Some((*prio, *e.partner_agent, *watts))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -319,9 +318,11 @@ impl DeriveAlgebra<&'static str, &'static str, AllocRule> for AllocAlg {
             }
             AllocRule::ProportionalGrant { recipient } => {
                 let reqs: Vec<(&'static str, u32)> = obs
-                    .assisted("bank:recv")
-                    .filter_map(|e| match e.offer {
-                        AllocOffer::Req { watts, .. } => Some((*e.promiser, *watts)),
+                    .bindings_of("bank:recv")
+                    .filter_map(|e| match e.partner_body {
+                        Body::Offer(AllocOffer::Req { watts, .. }) => {
+                            Some((*e.partner_agent, *watts))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -342,7 +343,7 @@ impl DeriveAlgebra<&'static str, &'static str, AllocRule> for AllocAlg {
                 None
             }
             AllocRule::ResidualReq { total_wanted } => {
-                let got: u32 = obs.assisted("clinic:draw").map(|e| e.overlap).sum();
+                let got: u32 = obs.bindings_of("clinic:draw").map(|e| e.overlap).sum();
                 let left = total_wanted.saturating_sub(got);
                 (left > 0).then_some(AllocOffer::Req {
                     watts: left,
@@ -350,7 +351,7 @@ impl DeriveAlgebra<&'static str, &'static str, AllocRule> for AllocAlg {
                 })
             }
             AllocRule::GrantAck { use_id } => {
-                let got: u32 = obs.assisted(*use_id).map(|e| e.overlap).sum();
+                let got: u32 = obs.bindings_of(*use_id).map(|e| e.overlap).sum();
                 (got > 0).then_some(AllocOffer::Ack(got))
             }
             AllocRule::PeerResidualUse { .. } => None,
@@ -367,7 +368,10 @@ impl DeriveAlgebra<&'static str, &'static str, AllocRule> for AllocAlg {
                 pool_cap,
                 max_wanted,
             } => {
-                let taken: u32 = obs.assisted("clinic:watch_hosp").map(|e| e.overlap).sum();
+                let taken: u32 = obs
+                    .bindings_of("clinic:watch_hosp")
+                    .map(|e| e.overlap)
+                    .sum();
                 let left = pool_cap.saturating_sub(taken).min(*max_wanted);
                 (left > 0).then_some(AllocUse::Draw { min: 1, max: left })
             }
@@ -395,14 +399,11 @@ fn add_alloc_consumers(sys: &mut PromiseSystem<&'static str, &'static str, Alloc
         )
         .with_scope(AgentSet::All),
     );
-    // Multi-protocol round-trip: clinic sends a derived `Ack` back to `bank`!
-    // Without `may_overlap`, `clinic:ack -> bank:recv -> bank:grant_clinic -> clinic:draw -> clinic:ack`
-    // would be falsely flagged as an `UnstratifiableCycle`!
     sys.add_promise(Promise::derive_offer(
         "clinic:ack",
         "clinic",
         AgentSet::single("bank"),
-        [Obs::assisted("clinic:draw")],
+        [Obs::bindings("clinic:draw")],
         AllocRule::GrantAck {
             use_id: "clinic:draw",
         },
@@ -411,18 +412,16 @@ fn add_alloc_consumers(sys: &mut PromiseSystem<&'static str, &'static str, Alloc
         "clinic:req_aux",
         "clinic",
         AgentSet::single("aux"),
-        [Obs::assisted("clinic:draw")],
+        [Obs::bindings("clinic:draw")],
         AllocRule::ResidualReq { total_wanted: 800 },
     ));
-    sys.add_promise(
-        Promise::offer(
-            "clinic:diesel",
-            "clinic",
-            AgentSet::single("clinic"),
-            AllocOffer::Diesel,
-        )
-        .when(!Cond::assisted("clinic:draw")),
-    );
+    sys.add_promise(Promise::offer_when(
+        "clinic:diesel",
+        "clinic",
+        AgentSet::single("clinic"),
+        AllocOffer::Diesel,
+        !Cond::bound("clinic:draw"),
+    ));
 }
 
 fn build_alloc_bank_system() -> Result<
@@ -468,19 +467,19 @@ fn build_alloc_bank_system() -> Result<
             prio: 2,
         },
     ));
-    // Intentionally pass duplicate `Obs::assisted("bank:recv")` to prove `BTreeSet` deduplicates!
+    // Intentionally pass duplicate `Obs::bindings("bank:recv")` to prove `BTreeSet` deduplicates!
     let bank_obs = [
-        Obs::assisted("bank:recv"),
-        Obs::assisted("bank:recv"),
-        Obs::interior("c1:p"),
-        Obs::interior("c2:p"),
-        Obs::interior("c3:p"),
+        Obs::bindings("bank:recv"),
+        Obs::bindings("bank:recv"),
+        Obs::promise("c1:p"),
+        Obs::promise("c2:p"),
+        Obs::promise("c3:p"),
     ];
     sys.add_promise(Promise::derive_offer(
         "bank:grant_hosp",
         "bank",
         AgentSet::single("hosp"),
-        bank_obs.clone(),
+        bank_obs,
         AllocRule::PriorityGrant { recipient: "hosp" },
     ));
     sys.add_promise(Promise::derive_offer(
@@ -500,8 +499,6 @@ fn build_alloc_bank_system() -> Result<
 fn domain_value_derived_provider_allocation_and_channel_sharpness() {
     let mut sys = build_alloc_bank_system().expect("acyclic");
 
-    // Round-trip `clinic:req -> bank:recv -> bank:grant_clinic -> clinic:draw -> clinic:ack -> bank:recv_ack`
-    // stratifies cleanly thanks to `may_overlap` AND never double-counts duplicate `Obs`!
     let r = sys
         .resolve(|obs, p| !(*obs == "bank" && *p == "c1:p"))
         .expect("stratified without spurious cycle");
@@ -524,7 +521,6 @@ fn domain_value_derived_provider_allocation_and_channel_sharpness() {
         .sum();
     assert_eq!(total_bank_grants, 1500);
 
-    // Strict clinic (min 800W) rejects 500W -> diesel fires; solo clinic gets 800W -> diesel off.
     sys.add_promise(
         Promise::accept(
             "clinic:draw",
@@ -547,18 +543,17 @@ fn domain_value_derived_provider_allocation_and_channel_sharpness() {
     );
     assert!(!r_solo.is_quenched("clinic:diesel"));
 
-    // Proportional allocation strategy over the exact same Request -> Grant pattern.
     let bank_obs = [
-        Obs::assisted("bank:recv"),
-        Obs::interior("c1:p"),
-        Obs::interior("c2:p"),
-        Obs::interior("c3:p"),
+        Obs::bindings("bank:recv"),
+        Obs::promise("c1:p"),
+        Obs::promise("c2:p"),
+        Obs::promise("c3:p"),
     ];
     sys.add_promise(Promise::derive_offer(
         "bank:grant_hosp",
         "bank",
         AgentSet::single("hosp"),
-        bank_obs.clone(),
+        bank_obs,
         AllocRule::ProportionalGrant { recipient: "hosp" },
     ));
     sys.add_promise(Promise::derive_offer(
@@ -608,7 +603,7 @@ fn domain_value_derived_peer_residual_and_cycle_rejection() {
         "clinic:draw_leftover",
         "clinic",
         AgentSet::single("grid"),
-        [Obs::assisted("clinic:watch_hosp")],
+        [Obs::bindings("clinic:watch_hosp")],
         AllocRule::PeerResidualUse {
             pool_cap: 1500,
             max_wanted: 800,
@@ -631,14 +626,14 @@ fn domain_value_derived_peer_residual_and_cycle_rejection() {
         "a",
         "x",
         AgentSet::All,
-        [Obs::self_promise("b")],
+        [Obs::promise("b")],
         AllocRule::ResidualReq { total_wanted: 10 },
     ));
     cyc.add_promise(Promise::derive_offer(
         "b",
         "x",
         AgentSet::All,
-        [Obs::self_promise("a")],
+        [Obs::promise("a")],
         AllocRule::ResidualReq { total_wanted: 10 },
     ));
     assert!(matches!(
@@ -678,23 +673,19 @@ fn build_nested_raft_system()
     }
     sys.add_promise(
         Promise::offer("raft:kv", "raft", AgentSet::All, RaftCap::LinearizableKv).when(
-            Cond::at_least(
+            Cond::count(
                 2,
-                vec![
-                    Cond::interior("n1"),
-                    Cond::interior("n2"),
-                    Cond::interior("n3"),
-                ],
+                [Obs::promise("n1"), Obs::promise("n2"), Obs::promise("n3")],
             ),
         ),
     );
     sys.add_promise(
         Promise::offer("dc:surface_ok", "dc", AgentSet::All, RaftCap::AppReady)
-            .when(Cond::interior("raft:kv")),
+            .when(Cond::promise("raft:kv")),
     );
     sys.add_promise(
         Promise::offer("dc:pierce_inner", "dc", AgentSet::All, RaftCap::AppReady)
-            .when(Cond::interior("n1")),
+            .when(Cond::promise("n1")),
     );
     sys.add_promise(Promise::offer(
         "client:local_clock",
@@ -716,14 +707,19 @@ fn build_nested_raft_system()
     ));
     sys.add_promise(
         Promise::offer("client:app", "client", AgentSet::All, RaftCap::AppReady)
-            .when(Cond::assisted("client:use_kv")),
+            .when(Cond::bound("client:use_kv")),
     );
     Ok(sys)
 }
 
 #[test]
-fn domain_raft_opaque_superagent_nested_event_horizon_and_reparent_guard() {
+fn domain_raft_opaque_superagent_nested_event_horizon_and_chamber_queries() {
     let mut sys = build_nested_raft_system().expect("acyclic");
+
+    // Verify O(1) chamber queries!
+    assert_eq!(sys.chamber_of(&"n1"), Some(&"raft"));
+    assert_eq!(sys.chamber_of(&"raft"), None);
+    assert_eq!(sys.chamber_of(&"dc"), None);
 
     // Idempotent contain succeeds; silent reparenting & cycles are rejected by construction!
     assert!(sys.contain("raft", "n1").is_ok());
@@ -779,8 +775,6 @@ fn domain_raft_opaque_superagent_nested_event_horizon_and_reparent_guard() {
     assert_eq!(dir.interior_agents, BTreeSet::from(["n1", "n2", "n3"]));
     assert_eq!(dir.surface_promises, BTreeSet::from(["raft:kv"]));
 
-    // Event-Horizon Vertex-Cut: `n1` has NO direct `+LeadsTo` edge into `dc:pierce_inner`,
-    // and every path from `n1` to `client:app` passes through `raft:kv`.
     let sst = project_sst(&sys);
     let pierce_cone = sst.reverse_causal_cone(&SstNode::Promise("dc:pierce_inner"));
     assert!(!pierce_cone.contains(&SstNode::Promise("n1")));
@@ -856,10 +850,11 @@ impl DeriveAlgebra<&'static str, &'static str, CloudRule> for CloudAlg {
     ) -> Option<CloudSvc> {
         match rule {
             CloudRule::ExclusiveLease { tenant, port } => {
+                obs.bindings_of("h1:accept_terms").next()?;
                 let mut winners: Vec<(&'static str, u8)> = obs
-                    .assisted("h1:recv_reqs")
+                    .bindings_of("h1:recv_reqs")
                     .filter_map(|e| match e.overlap {
-                        (Some(p), Some(ver)) if p == *port => Some((*e.promiser, ver)),
+                        (Some(p), Some(ver)) if p == *port => Some((*e.partner_agent, ver)),
                         _ => None,
                     })
                     .collect();
@@ -871,20 +866,22 @@ impl DeriveAlgebra<&'static str, &'static str, CloudRule> for CloudAlg {
                 })
             }
             CloudRule::InteriorUseCount { use_id } => {
-                // Exercises symmetric `LocalView::interior_use`!
-                obs.interior_use(*use_id).map(|_| CloudSvc::Power)
+                // Exercises unified `LocalView::use_body` on interior sub-agent promise!
+                obs.use_body(*use_id).map(|_| CloudSvc::Power)
             }
         }
     }
 }
 
-#[test]
-fn domain_tenancy_exclusive_port_leasing_protocol_alignment_and_interior_use() {
+fn build_tenancy_system() -> Result<
+    PromiseSystem<&'static str, &'static str, CloudAlg, CloudRule>,
+    HierarchyError<&'static str>,
+> {
     let mut sys = PromiseSystem::with_rules(CloudAlg);
     sys.add_superagent("host1", false);
-    sys.contain("host1", "tenant1").expect("acyclic");
-    sys.contain("host1", "tenant2").expect("acyclic");
-    sys.contain("host1", "tenant_v3").expect("acyclic");
+    sys.contain("host1", "tenant1")?;
+    sys.contain("host1", "tenant2")?;
+    sys.contain("host1", "tenant_v3")?;
 
     sys.add_promise(
         Promise::accept("h1:accept_terms", "host1", AgentSet::All, CloudSvc::Terms)
@@ -924,21 +921,20 @@ fn domain_tenancy_exclusive_port_leasing_protocol_alignment_and_interior_use() {
                 proto_ver: 2,
             },
         ));
-        sys.add_promise(
-            Promise::derive_offer(
-                lease,
-                "host1",
-                AgentSet::single(t),
-                [Obs::assisted("h1:recv_reqs")],
-                CloudRule::ExclusiveLease {
-                    tenant: t,
-                    port: 80,
-                },
-            )
-            .when(Cond::assisted("h1:accept_terms")),
-        );
+        sys.add_promise(Promise::derive_offer(
+            lease,
+            "host1",
+            AgentSet::single(t),
+            [
+                Obs::bindings("h1:accept_terms"),
+                Obs::bindings("h1:recv_reqs"),
+            ],
+            CloudRule::ExclusiveLease {
+                tenant: t,
+                port: 80,
+            },
+        ));
     }
-    // Protocol version mismatch (`proto_ver: 3`) is rejected directly by `BodyAlgebra::overlap`.
     sys.add_promise(Promise::offer(
         "t3:req",
         "tenant_v3",
@@ -954,17 +950,26 @@ fn domain_tenancy_exclusive_port_leasing_protocol_alignment_and_interior_use() {
         AgentSet::single("host1"),
         CloudSvc::Terms,
     ));
-    sys.add_promise(
-        Promise::offer("h1:power", "host1", AgentSet::All, CloudSvc::Power)
-            .when(Cond::accepted("h1:lease_t1")),
-    );
+    sys.add_promise(Promise::offer_when(
+        "h1:power",
+        "host1",
+        AgentSet::All,
+        CloudSvc::Power,
+        Cond::bound("h1:lease_t1"),
+    ));
     sys.add_promise(Promise::derive_offer(
         "h1:sees_t1_use",
         "host1",
         AgentSet::All,
-        [Obs::interior("t1:use")],
+        [Obs::promise("t1:use")],
         CloudRule::InteriorUseCount { use_id: "t1:use" },
     ));
+    Ok(sys)
+}
+
+#[test]
+fn domain_tenancy_exclusive_port_leasing_protocol_alignment_and_silent_listener() {
+    let mut sys = build_tenancy_system().expect("acyclic");
 
     let r = sys.resolve_optimistic().expect("stratified");
     assert_eq!(
@@ -979,6 +984,139 @@ fn domain_tenancy_exclusive_port_leasing_protocol_alignment_and_interior_use() {
     assert!(r.body("h1:power").is_some());
     assert_eq!(r.offer("h1:sees_t1_use"), Some(&CloudSvc::Power));
     assert!(!r.bindings.iter().any(|b| b.offer_id == "t3:req"));
+
+    // Silent listener (`Scope::Explicit` excluding `host1`): `t1:use` still binds to `h1:lease_t1`,
+    // yet `host1` cannot observe `t1:use` via `Cond::bound("h1:lease_t1")`, so `h1:power` stays off!
+    sys.add_promise(
+        Promise::accept(
+            "t1:use",
+            "tenant1",
+            AgentSet::single("host1"),
+            CloudSvc::Slot {
+                port: 80,
+                proto_ver: 2,
+            },
+        )
+        .with_scope(AgentSet::single("tenant1")),
+    );
+    let r_silent = sys.resolve_optimistic().expect("stratified");
+    assert!(
+        r_silent
+            .bindings
+            .iter()
+            .any(|b| b.offer_id == "h1:lease_t1" && b.use_id == "t1:use")
+    );
+    assert!(!r_silent.is_quenched("h1:power"));
+}
+
+#[test]
+fn domain_multichannel_quorum_cyclic_routing_and_zero_phantom_edges() {
+    let alg = SymmetricMeet::new(|a: &&'static str, b: &&'static str| (a == b).then_some(*a));
+
+    // 1. Multi-channel additive quorum (`|Bindings(u_grid)| + |Bindings(u_solar)| >= 3`)
+    //    AND zero phantom causal edges on `Count(0, ...)` and `Count(99, ...)`!
+    let mut hub = PromiseSystem::new(alg);
+    for g in ["g1", "g2"] {
+        hub.add_promise(Promise::offer(g, g, AgentSet::single("hub"), "grid"));
+    }
+    for s in ["s1", "s2"] {
+        hub.add_promise(Promise::offer(s, s, AgentSet::single("hub"), "solar"));
+    }
+    hub.add_promise(Promise::accept(
+        "hub:u_grid",
+        "hub",
+        AgentSet::of(["g1", "g2"]),
+        "grid",
+    ));
+    hub.add_promise(Promise::accept(
+        "hub:u_solar",
+        "hub",
+        AgentSet::of(["s1", "s2"]),
+        "solar",
+    ));
+    hub.add_promise(
+        Promise::offer("hub:ready", "hub", AgentSet::All, "ready").when(Cond::count(
+            3,
+            [Obs::bindings("hub:u_grid"), Obs::bindings("hub:u_solar")],
+        )),
+    );
+    // Trivial tautology (`k = 0`) and impossible quorum (`k = 99`) must emit ZERO `+LeadsTo` edges!
+    hub.add_promise(
+        Promise::offer("hub:taut", "hub", AgentSet::All, "x")
+            .when(Cond::count(0, [Obs::bindings("hub:u_grid")])),
+    );
+    hub.add_promise(
+        Promise::offer("hub:impossible", "hub", AgentSet::All, "y")
+            .when(Cond::count(99, [Obs::bindings("hub:u_grid")])),
+    );
+
+    let r3 = hub.resolve(|_, p| *p != "s2").expect("stratified");
+    assert!(r3.is_quenched("hub:ready"));
+    assert!(r3.is_quenched("hub:taut"));
+    assert!(!r3.is_quenched("hub:impossible"));
+
+    let r2 = hub
+        .resolve(|_, p| *p != "g2" && *p != "s2")
+        .expect("stratified");
+    assert!(!r2.is_quenched("hub:ready"));
+
+    let sst = project_sst(&hub);
+    assert_eq!(
+        sst.reverse_causal_cone(&SstNode::Promise("hub:taut")),
+        BTreeSet::from([SstNode::Promise("hub:taut")])
+    );
+    assert_eq!(
+        sst.reverse_causal_cone(&SstNode::Promise("hub:impossible")),
+        BTreeSet::from([SstNode::Promise("hub:impossible")])
+    );
+
+    // 2. Cyclic redundant routing ring `A <-> B` (same-stratum monotone positive cycle!):
+    //    ISP up -> both route monotonically; ISP down -> least fixed point leaves both unquenched!
+    let mut ring = PromiseSystem::new(alg);
+    ring.add_promise(Promise::offer(
+        "isp:net",
+        "isp",
+        AgentSet::single("A"),
+        "route",
+    ));
+    ring.add_promise(Promise::accept(
+        "A:from_isp",
+        "A",
+        AgentSet::single("isp"),
+        "route",
+    ));
+    ring.add_promise(Promise::accept(
+        "A:from_B",
+        "A",
+        AgentSet::single("B"),
+        "route",
+    ));
+    ring.add_promise(Promise::accept(
+        "B:from_A",
+        "B",
+        AgentSet::single("A"),
+        "route",
+    ));
+    ring.add_promise(
+        Promise::offer("A:route", "A", AgentSet::single("B"), "route").when(Cond::any([
+            Cond::bound("A:from_isp"),
+            Cond::bound("A:from_B"),
+        ])),
+    );
+    ring.add_promise(
+        Promise::offer("B:route", "B", AgentSet::single("A"), "route")
+            .when(Cond::bound("B:from_A")),
+    );
+
+    let ring_up = ring
+        .resolve_optimistic()
+        .expect("positive cycle stratifies");
+    assert!(ring_up.is_quenched("A:route") && ring_up.is_quenched("B:route"));
+
+    let ring_down = ring
+        .resolve(|_, p| *p != "isp:net")
+        .expect("positive cycle stratifies");
+    assert!(!ring_down.is_quenched("A:route") && !ring_down.is_quenched("B:route"));
 }
 
 #[test]
@@ -996,7 +1134,7 @@ fn domain_bidirectional_protocol_complete_info_and_cycles() {
     );
     sys.add_promise(
         Promise::offer("B:dns", "B", AgentSet::single("A"), CloudSvc::Dns)
-            .when(Cond::assisted("B:use_net")),
+            .when(Cond::bound("B:use_net")),
     );
     sys.add_promise(
         Promise::accept("A:use_dns", "A", AgentSet::single("B"), CloudSvc::Dns)
@@ -1004,7 +1142,7 @@ fn domain_bidirectional_protocol_complete_info_and_cycles() {
     );
     sys.add_promise(
         Promise::offer("A:tls", "A", AgentSet::single("B"), CloudSvc::Tls)
-            .when(Cond::assisted("A:use_dns")),
+            .when(Cond::bound("A:use_dns")),
     );
     sys.add_promise(
         Promise::offer("A:private_flag", "A", AgentSet::single("A"), CloudSvc::Net)
@@ -1012,16 +1150,14 @@ fn domain_bidirectional_protocol_complete_info_and_cycles() {
     );
     sys.add_promise(
         Promise::offer("A:gated", "A", AgentSet::single("B"), CloudSvc::Dns)
-            .when(Cond::self_promise("A:private_flag")),
+            .when(Cond::promise("A:private_flag")),
     );
 
     sys.add_promise(
-        Promise::offer("X:loop1", "X", AgentSet::All, CloudSvc::Net)
-            .when(Cond::self_promise("X:loop2")),
+        Promise::offer("X:loop1", "X", AgentSet::All, CloudSvc::Net).when(Cond::promise("X:loop2")),
     );
     sys.add_promise(
-        Promise::offer("X:loop2", "X", AgentSet::All, CloudSvc::Net)
-            .when(Cond::self_promise("X:loop1")),
+        Promise::offer("X:loop2", "X", AgentSet::All, CloudSvc::Net).when(Cond::promise("X:loop1")),
     );
 
     let r = sys.resolve_optimistic().expect("stratified");
@@ -1039,10 +1175,10 @@ fn domain_bidirectional_protocol_complete_info_and_cycles() {
 
     let mut bad = PromiseSystem::<&str, &str, _>::new(CloudAlg);
     bad.add_promise(
-        Promise::offer("p", "z", AgentSet::All, CloudSvc::Net).when(!Cond::self_promise("q")),
+        Promise::offer("p", "z", AgentSet::All, CloudSvc::Net).when(!Cond::promise("q")),
     );
     bad.add_promise(
-        Promise::offer("q", "z", AgentSet::All, CloudSvc::Net).when(!Cond::self_promise("p")),
+        Promise::offer("q", "z", AgentSet::All, CloudSvc::Net).when(!Cond::promise("p")),
     );
     assert!(matches!(
         bad.resolve_optimistic(),
@@ -1062,7 +1198,7 @@ fn static_lint_overwrites_null_potent_unknown_targets_and_nested_negation() {
             .is_some()
     );
     dbl.add_promise(
-        Promise::offer("b", "z", AgentSet::All, CloudSvc::Dns).when(!!Cond::self_promise("a")),
+        Promise::offer("b", "z", AgentSet::All, CloudSvc::Dns).when(!!Cond::promise("a")),
     );
     let r_dbl = dbl
         .resolve_optimistic()
@@ -1079,12 +1215,12 @@ fn static_lint_overwrites_null_potent_unknown_targets_and_nested_negation() {
         CloudSvc::Net,
     ));
     lint_sys.add_promise(
-        Promise::offer("y:bad", "y", AgentSet::All, CloudSvc::Dns).when(Cond::all(vec![
-            Cond::self_promise("missing"),
-            Cond::assisted("x:off"),
-            Cond::assisted("y:lonely"),
-            Cond::interior("x:off"),
-            Cond::at_least(3, vec![Cond::self_promise("y:lonely")]),
+        Promise::offer("y:bad", "y", AgentSet::All, CloudSvc::Dns).when(Cond::all([
+            Cond::promise("missing"),
+            Cond::bound("x:off"),
+            Cond::bound("y:lonely"),
+            Cond::promise("x:off"),
+            Cond::at_least(3, [Cond::promise("y:lonely")]),
         ])),
     );
     let diagnostics = lint_sys.lint();
@@ -1104,21 +1240,14 @@ fn static_lint_overwrites_null_potent_unknown_targets_and_nested_negation() {
     )));
     assert!(diagnostics.iter().any(|w| matches!(
         w,
-        ConditionWarning::WrongPromiser {
+        ConditionWarning::NotOwnPromise {
             referenced: "x:off",
             ..
         }
     )));
     assert!(diagnostics.iter().any(|w| matches!(
         w,
-        ConditionWarning::WrongPolarity {
-            expected_offer: false,
-            ..
-        }
-    )));
-    assert!(diagnostics.iter().any(|w| matches!(
-        w,
-        ConditionWarning::NonInteriorRef {
+        ConditionWarning::OutsideBoundary {
             referenced: "x:off",
             ..
         }
@@ -1126,7 +1255,6 @@ fn static_lint_overwrites_null_potent_unknown_targets_and_nested_negation() {
     assert!(diagnostics.iter().any(|w| matches!(
         w,
         ConditionWarning::UnsatisfiableMinCount {
-            referenced: Some("y:lonely"),
             required: 1,
             max_possible: 0,
             ..
@@ -1135,11 +1263,15 @@ fn static_lint_overwrites_null_potent_unknown_targets_and_nested_negation() {
     assert!(diagnostics.iter().any(|w| matches!(
         w,
         ConditionWarning::UnsatisfiableMinCount {
-            referenced: None,
             required: 3,
             max_possible: 1,
             ..
         }
+    )));
+    // Zero cascading `IncompleteInformation` on foreign ref `x:off`!
+    assert!(!diagnostics.iter().any(|w| matches!(
+        w,
+        ConditionWarning::IncompleteInformation(inc) if inc.dependency == "x:off"
     )));
 }
 
@@ -1199,10 +1331,8 @@ fn strict_gamma_3_4_invariants_dual_links_kind_filtered_sources_and_coarse_grain
         g.forward_causal_cone(&"flight"),
         BTreeSet::from(["flight", "landing"])
     );
-    // Unregistered start nodes return an empty cone (never hallucinate `{unknown}`).
     assert!(g.forward_causal_cone(&"typo_node").is_empty());
 
-    // Strict γ(3,4) kind filtering: `LeadsTo` sources/sinks include ONLY `Event` nodes!
     assert_eq!(g.sources(LinkKind::LeadsTo), BTreeSet::from(["flight"]));
     assert_eq!(g.sinks(LinkKind::LeadsTo), BTreeSet::from(["landing"]));
     assert!(

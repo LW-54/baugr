@@ -1,7 +1,7 @@
 /-
   Baugr.Thm.LightCone — Canonical Functor Φ Well-Formedness (T5d) &
   Crown-Jewel SST Reverse Causal Light Cone Perturbation Containment Theorem (T6)
-  Generalized to full value-carrying resolved promise bodies `Option (Body O U)`.
+  Over unified 3-variant `Spec` and tight zero-phantom-edge causal cones!
 -/
 import Baugr.Projection
 import Baugr.Thm.Quenching
@@ -36,7 +36,7 @@ theorem projectSst_wellFormed {A P O U M : Type} [DecidableEq A] [DecidableEq P]
       simp only [hfd, Option.some.injEq] at hsome
       subst hsome; rfl
 
-/-- Every syntactic dependency (`condDeps` or `obsDeps`) of a promise projects to a `+LeadsTo` SST edge. -/
+/-- Every syntactic dependency of a promise projects to a `+LeadsTo` SST edge. -/
 theorem dep_gives_leadsTo {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (pr : Promise A P O U M)
     (hmem : pr ∈ sys.promises) (dep : P) (strict : Bool)
@@ -76,8 +76,7 @@ theorem leadsTo_gives_dep {A P O U M : Type} [DecidableEq A] [DecidableEq P]
         simp only [hfd, Option.some.injEq] at hsome
         cases hsome
         exact ⟨pr, dep, strict, hmem, rfl, rfl, hdep⟩
-  · -- `projectSst` never emits negative `.follows` edges.
-    simp only [LinkKind.inv, projectSst, List.mem_append] at hb
+  · simp only [LinkKind.inv, projectSst, List.mem_append] at hb
     rcases hb with ((hc | hp) | hexp) | hcas
     · simp only [List.mem_filterMap] at hc
       obtain ⟨a, _, hsome⟩ := hc
@@ -94,9 +93,9 @@ theorem leadsTo_gives_dep {A P O U M : Type} [DecidableEq A] [DecidableEq P]
 
 /-- T6 (CROWN-JEWEL UNIFICATION THEOREM):
     Perturbation Containment in the Semantic Spacetime Reverse Light Cone!
-    Changing observer-local assessments outside the SST reverse causal cone `J⁻_Φ(target)`
-    can NEVER change the resolved body `Option (Body O U)` of `target`
-    (even with stratified `Not` fallbacks and value-derived promises `+f(obs) | C`!). -/
+    Changing observer-local assessments outside the tight SST reverse causal cone `J⁻_Φ(target)`
+    can NEVER change the resolved body `Option (Body O U)` of `target` — even across
+    multi-channel counts, stratified `Not`, and symmetric `±f(obs)` derivations! -/
 theorem perturbation_in_reverse_cone {A P O U M : Type} [DecidableEq A] [DecidableEq P]
     (sys : PromiseSystem A P O U M) (α₁ α₂ : Assessment A P)
     (rank : P → Nat) (steps : Nat) (maxS : Nat) (target : P)
@@ -122,27 +121,19 @@ theorem perturbation_in_reverse_cone {A P O U M : Type} [DecidableEq A] [Decidab
       split
       · exact hb p hp
       · split
-        · simp only [quenchStep]
-          cases hfp : sys.find? p with
-          | none => rfl
+        · cases hfp : sys.find? p with
+          | none => simp [quenchStep, hfp]
           | some pr =>
             have hmem : pr ∈ sys.promises := List.mem_of_find?_eq_some hfp
             have hid : pr.id = p := find?_id_eq hfp
-            have hdep_agree : ∀ d strict, (d, strict) ∈ promiseDeps sys pr →
-                (∃ x, sys.find? d = some x) →
-                stratumIter sys α₁ rank s b₁ k d = stratumIter sys α₂ rank s b₂ k d ∧
-                α₁ pr.promiser d = α₂ pr.promiser d := by
-              intro d strict hdep hex
-              have hedge : SstEdge.mk (.promise d) .leadsTo (.promise p) ∈ (projectSst sys).edges := by
-                rw [← hid]; exact dep_gives_leadsTo sys pr hmem d strict hdep hex
-              have hd_reach : CausalReach (projectSst sys) (.promise d) (.promise target) :=
-                .step (Or.inl hedge) hp
-              exact ⟨ih d hd_reach, hcone d hd_reach pr.promiser⟩
-            have hc := evalCond_local sys α₁ α₂ _ _ pr.promiser pr.cond
-              (fun d n hdn hex => hdep_agree d n (List.mem_append_left _ hdn) hex)
-            have hr := evalRule_local sys α₁ α₂ _ _ pr
-              (fun d n hdn hex => hdep_agree d n (List.mem_append_right _ hdn) hex)
-            simp only [hc, hr]
+            rw [← hid]
+            apply quenchStep_local sys α₁ α₂ _ _ pr (by rw [hid]; exact hfp)
+            intro d strict hdep hex
+            have hedge : SstEdge.mk (.promise d) .leadsTo (.promise p) ∈ (projectSst sys).edges := by
+              rw [← hid]; exact dep_gives_leadsTo sys pr hmem d strict hdep hex
+            have hd_reach : CausalReach (projectSst sys) (.promise d) (.promise target) :=
+              .step (Or.inl hedge) hp
+            exact ⟨ih d hd_reach, hcone d hd_reach pr.promiser⟩
         · rfl
   intro s
   induction s with
