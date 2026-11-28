@@ -8,7 +8,6 @@
 //!
 //! ## Quick Start (Conditional Promise Law `+b | -c`)
 //! ```
-//! use std::collections::BTreeSet;
 //! use baugr::{Polarity, Promise, PromiseGraph};
 //!
 //! #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,7 +21,7 @@
 //! let mains = g.add_promise(Promise::fixed(
 //!     "grid",
 //!     Polarity::Plus,
-//!     BTreeSet::from(["battery", "load"]),
+//!     ["battery", "load"],
 //!     AcPower { voltage: 230, watts: 5000 },
 //! ));
 //! // 2. Conditional Promise Law: battery explicitly declares `-MainsSense` targeting `grid`
@@ -31,18 +30,18 @@
 //!     Promise::new(
 //!         "battery",
 //!         Polarity::Minus,
-//!         BTreeSet::from(["grid"]),
+//!         ["grid"],
 //!         |other| *other.promiser() == "grid" && other.body_is::<AcPower>(),
 //!         |obs| obs.iter().any(|o| o.assessment && o.body::<AcPower>().is_some()).then_some(MainsSense),
 //!     )
-//!     .with_scope(BTreeSet::from(["grid", "load"])),
+//!     .with_scope(["grid", "load"]),
 //! );
 //! // 3. Battery offers `+AcPower` backup to `load`, conditioned on its OWN `-MainsSense`.
 //! let backup = g.add_promise(Promise::new(
 //!     "battery",
 //!     Polarity::Plus,
-//!     BTreeSet::from(["load"]),
-//!     move |other| other.is(&sense),
+//!     ["load"],
+//!     move |other| other.is(sense),
 //!     |obs| {
 //!         let mains_live = obs.iter().any(|o| o.assessment && o.is_active());
 //!         (!mains_live).then_some(AcPower { voltage: 230, watts: 1500 })
@@ -54,8 +53,8 @@
 //! assert!(!g.resolve_optimistic().unwrap().is_active(backup));
 //!
 //! // Mains broken at battery -> `-MainsSense` drops -> `+backup` activates with 1500 W!
-//! let outage = g.resolve(|obs, p| !(*obs == "battery" && p.is(&mains))).unwrap();
-//! assert_eq!(outage.get(&backup), Some(&AcPower { voltage: 230, watts: 1500 }));
+//! let outage = g.resolve(|obs, p| !(*obs == "battery" && p.is(mains))).unwrap();
+//! assert_eq!(outage.get(backup), Some(&AcPower { voltage: 230, watts: 1500 }));
 //! ```
 //!
 //! ## Modules

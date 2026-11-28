@@ -407,7 +407,7 @@ fn check_theorem_invariants(
             perturbed.get(&(*obs, idx)).copied().unwrap_or(2)
         })
         .map_err(|e| format!("perturbed resolve failed: {e}"))?;
-    if resolved.get(&target_meta.handle) != resolved_perturbed.get(&target_meta.handle) {
+    if resolved.get(target_meta.handle) != resolved_perturbed.get(target_meta.handle) {
         return Err(
             "T6 violation: perturbation outside reverse light cone altered target body!"
                 .to_string(),
@@ -459,7 +459,7 @@ fn verify_against_lean_oracle(
 
         let mut rust_bodies: BTreeSet<String> = BTreeSet::new();
         for m in &checked.metas {
-            if let Some(v) = checked.resolved.get(&m.handle) {
+            if let Some(v) = checked.resolved.get(m.handle) {
                 rust_bodies.insert(format!("{}:{v}", m.idx));
             }
         }

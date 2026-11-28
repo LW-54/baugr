@@ -446,7 +446,7 @@ pub fn evaluate_world(
     let hospital_req_watts = reg
         .req
         .get(&PromiseKey::HospitalReq)
-        .and_then(|h| resolved.get(h))
+        .and_then(|&h| resolved.get(h))
         .map_or(0, |r| r.watts);
     let east_mains_sensed_live = reg
         .sense

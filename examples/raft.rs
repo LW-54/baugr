@@ -5,8 +5,6 @@
 //!
 //! Run with: `cargo run --example raft`
 
-use std::collections::BTreeSet;
-
 use baugr::{Observed, Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,12 +22,7 @@ fn replica_vote_promise(
     replica: &'static str,
     cluster: &'static str,
 ) -> Promise<&'static str, ReplicaVote, bool> {
-    Promise::fixed(
-        replica,
-        Polarity::Plus,
-        BTreeSet::from([cluster]),
-        ReplicaVote,
-    )
+    Promise::fixed(replica, Polarity::Plus, [cluster], ReplicaVote)
 }
 
 fn cluster_durable_promise(
@@ -41,7 +34,7 @@ fn cluster_durable_promise(
     Promise::new(
         cluster,
         Polarity::Plus,
-        BTreeSet::from([client]),
+        [client],
         |other| other.body_is::<ReplicaVote>(),
         move |observed: &[Observed<'_, _, bool>]| {
             let healthy = observed
@@ -63,7 +56,7 @@ fn app_ready_promise(
     Promise::new(
         app,
         Polarity::Minus,
-        BTreeSet::from([target]),
+        [target],
         |other| other.body_is::<DurableWrites>() || other.body_is::<ReplicaVote>(),
         |observed: &[Observed<'_, _, bool>]| {
             observed
@@ -89,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1 replica down (2/3 alive) -> quorum survives, app ready, piercing blocked!
     let one_down = g.resolve(|obs, p| !(*obs == "raft" && *p.promiser() == "n1"))?;
-    if one_down.get(&app_ready) != Some(&AppReady) || one_down.is_active(app_pierce) {
+    if one_down.get(app_ready) != Some(&AppReady) || one_down.is_active(app_pierce) {
         return Err("expected 2/3 quorum to hold and piercing to stay blocked".into());
     }
 

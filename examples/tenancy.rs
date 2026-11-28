@@ -4,8 +4,6 @@
 //!
 //! Run with: `cargo run --example tenancy`
 
-use std::collections::BTreeSet;
-
 use baugr::{Observed, Polarity, Promise, PromiseGraph, PromiseHandle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +43,7 @@ fn port_request_promise(
     Promise::fixed(
         tenant,
         Polarity::Plus,
-        BTreeSet::from([host]),
+        [host],
         PortRequest {
             port,
             proto_ver,
@@ -62,11 +60,10 @@ fn accept_requests_promise(
     min_proto: u8,
     min_trust: f32,
 ) -> Promise<&'static str, SelectedWinner, f32> {
-    let target: BTreeSet<&'static str> = tenants.iter().copied().collect();
     Promise::new(
         host,
         Polarity::Minus,
-        target,
+        tenants.iter().copied(),
         |other| other.body_is::<PortRequest>(),
         move |observed: &[Observed<'_, _, f32>]| {
             let mut candidates: Vec<(u8, &'static str, u8)> = observed
@@ -104,8 +101,8 @@ fn exclusive_grant_promise(
     Promise::new(
         host,
         Polarity::Plus,
-        BTreeSet::from([recipient]),
-        move |other| other.is(&selection),
+        [recipient],
+        move |other| other.is(selection),
         move |observed: &[Observed<'_, _, f32>]| {
             let sel = observed
                 .iter()
@@ -118,7 +115,7 @@ fn exclusive_grant_promise(
         },
     )
     // Silent listener `auditor` is in `scope` (can observe) but NOT in `target` (cannot bind)!
-    .with_scope(BTreeSet::from([recipient, auditor]))
+    .with_scope([recipient, auditor])
 }
 
 /// Tenant's `-` voluntary acceptance of a `+PortLease` addressed to it.
@@ -131,7 +128,7 @@ fn accept_lease_promise(
     Promise::new(
         tenant,
         Polarity::Minus,
-        BTreeSet::from([host]),
+        [host],
         |other| other.body_is::<PortLease>(),
         move |observed: &[Observed<'_, _, f32>]| {
             observed.iter().find_map(|o| {
@@ -208,10 +205,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_ver: 2,
     };
 
-    if r.get(&grant_t0).is_some()
-        || r.get(&grant_t1) != Some(&expected_lease)
-        || r.get(&grant_t2).is_some()
-        || r.get(&accept_t1) != Some(&expected_accept)
+    if r.get(grant_t0).is_some()
+        || r.get(grant_t1) != Some(&expected_lease)
+        || r.get(grant_t2).is_some()
+        || r.get(accept_t1) != Some(&expected_accept)
         || r.is_active(audit_hijack)
         || !g.can_observe(&"sec-audit", grant_t1)
     {
@@ -220,10 +217,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "Exclusive tenancy (trust α ∈ [0,1]): t0={:?}, t1={:?}, t2={:?}, t1_accept={:?}, auditor_observes={}, hijack_blocked={}",
-        r.get(&grant_t0),
-        r.get(&grant_t1),
-        r.get(&grant_t2),
-        r.get(&accept_t1),
+        r.get(grant_t0),
+        r.get(grant_t1),
+        r.get(grant_t2),
+        r.get(accept_t1),
         g.can_observe(&"sec-audit", grant_t1),
         !r.is_active(audit_hijack),
     );

@@ -17,10 +17,6 @@ use baugr::{
     PromiseHandle, PromiseId, SstGraph, SstNode, directory_of, project_sst,
 };
 
-fn set(items: &[&'static str]) -> BTreeSet<&'static str> {
-    items.iter().copied().collect()
-}
-
 fn when_all<B: Clone + Send + Sync + 'static>(
     promiser: &'static str,
     polarity: Polarity,
@@ -34,14 +30,14 @@ fn when_all<B: Clone + Send + Sync + 'static>(
     Promise::new(
         promiser,
         polarity,
-        set(target),
+        target.iter().copied(),
         move |other| dep_set.contains(&other.id()),
         move |obs: &[Observed<'_, _, bool>]| {
             (obs.len() == expected && obs.iter().all(|o| o.assessment && o.is_active()))
                 .then(|| body.clone())
         },
     )
-    .with_scope(set(scope))
+    .with_scope(scope.iter().copied())
 }
 
 #[test]
@@ -53,18 +49,17 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
 
     let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     // 1. External `+` offer from B targeting A:
-    let b_offer_a = g.add_promise(Promise::fixed("B", Polarity::Plus, set(&["A"]), Offer));
+    let b_offer_a = g.add_promise(Promise::fixed("B", Polarity::Plus, ["A"], Offer));
     // 2. External `+` offer from B targeting C ONLY, with A as silent listener in `scope`:
-    let b_gift_c = g.add_promise(
-        Promise::fixed("B", Polarity::Plus, set(&["C"]), Offer).with_scope(set(&["C", "A"])),
-    );
+    let b_gift_c =
+        g.add_promise(Promise::fixed("B", Polarity::Plus, ["C"], Offer).with_scope(["C", "A"]));
 
     // Law I-c (Polarity / Conditional Promise Law):
     // A's `+` promise trying to observe EVERY promise from B CANNOT depend directly on B's `+` offer!
     let a_plus_greedy = g.add_promise(Promise::new(
         "A",
         Polarity::Plus,
-        set(&["B"]),
+        ["B"],
         |other| *other.promiser() == "B",
         |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
     ));
@@ -75,7 +70,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
     let a_minus_targets_c = g.add_promise(Promise::new(
         "A",
         Polarity::Minus,
-        set(&["C"]),
+        ["C"],
         |other| *other.promiser() == "B",
         |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
     ));
@@ -86,8 +81,8 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
     let a_hijack_gift = g.add_promise(Promise::new(
         "A",
         Polarity::Minus,
-        set(&["B"]),
-        move |other| other.is(&b_gift_c),
+        ["B"],
+        move |other| other.is(b_gift_c),
         |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
     ));
 
@@ -95,8 +90,8 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
     let a_accept_b = g.add_promise(Promise::new(
         "A",
         Polarity::Minus,
-        set(&["B"]),
-        move |other| other.is(&b_offer_a),
+        ["B"],
+        move |other| other.is(b_offer_a),
         |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
     ));
 
@@ -110,7 +105,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
     assert!(!res.is_active(a_plus_greedy));
     assert!(!res.is_active(a_minus_targets_c));
     assert!(!res.is_active(a_hijack_gift));
-    assert_eq!(res.get(&a_accept_b), Some(&Triggered));
+    assert_eq!(res.get(a_accept_b), Some(&Triggered));
 }
 
 #[test]
@@ -131,7 +126,7 @@ fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
     // Agent A <-> Agent B bidirectional protocol obeying the Conditional Promise Law:
     // `A:+net -> B:-use_net -> B:+dns -> A:-use_dns -> A:+tls` is a strict DAG (strata 0..4)!
     let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
-    let a_net = g.add_promise(Promise::fixed("A", Polarity::Plus, set(&["B"]), NetLink));
+    let a_net = g.add_promise(Promise::fixed("A", Polarity::Plus, ["B"], NetLink));
     let b_use_net = g.add_promise(when_all(
         "B",
         Polarity::Minus,
@@ -171,13 +166,13 @@ fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
     assert_eq!(res.strata.get(&b_dns.id()), Some(&2));
     assert_eq!(res.strata.get(&a_use_dns.id()), Some(&3));
     assert_eq!(res.strata.get(&a_tls.id()), Some(&4));
-    assert_eq!(res.get(&a_tls), Some(&TlsSession));
+    assert_eq!(res.get(a_tls), Some(&TlsSession));
 
     // Perturbing A:+net breaks A:+tls; reverse cone of A:+tls contains A:+net!
     let sst = project_sst(&g);
     let cone = sst.reverse_causal_cone(&SstNode::Promise(a_tls.id()));
     assert!(cone.contains(&SstNode::Promise(a_net.id())));
-    let broken = g.resolve(|_, p| !p.is(&a_net)).expect("resolve");
+    let broken = g.resolve(|_, p| !p.is(a_net)).expect("resolve");
     assert!(!broken.is_active(a_tls));
 
     // Genuine bilateral 2-promise cycle (`A:+x <-> B:-y` both observing each other) is rejected!
@@ -185,14 +180,14 @@ fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
     let x = cyc.add_promise(Promise::new(
         "A",
         Polarity::Plus,
-        set(&["B"]),
+        ["B"],
         |other| other.body_is::<CyclePayload>(),
         |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(CyclePayload),
     ));
     let y = cyc.add_promise(Promise::new(
         "B",
         Polarity::Minus,
-        set(&["A"]),
+        ["A"],
         |other| other.body_is::<CyclePayload>(),
         |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(CyclePayload),
     ));
@@ -234,7 +229,7 @@ fn nested_opaque_chambers_block_piercing_and_enforce_containment_invariants() {
     let n1_rep = g.add_promise(Promise::fixed(
         "n1",
         Polarity::Plus,
-        set(&["raft", "dc"]),
+        ["raft", "dc"],
         "n1:rep",
     ));
     let raft_surf = g.add_promise(when_all(
@@ -293,18 +288,13 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
     let mut g: PromiseGraph<&'static str, Health> = PromiseGraph::new();
     g.add_agent("auditor");
     let offer = g.add_promise(
-        Promise::fixed(
-            "svc",
-            Polarity::Plus,
-            set(&["app"]),
-            ServiceOffer("service-v2"),
-        )
-        .with_scope(set(&["app", "auditor"])),
+        Promise::fixed("svc", Polarity::Plus, ["app"], ServiceOffer("service-v2"))
+            .with_scope(["app", "auditor"]),
     );
     let consumer: PromiseHandle<ClientBinding> = g.add_promise(Promise::new(
         "app",
         Polarity::Minus,
-        set(&["svc"]),
+        ["svc"],
         |other| other.body_is::<ServiceOffer>(),
         |obs: &[Observed<'_, _, Health>]| {
             obs.iter()
@@ -316,7 +306,7 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
     let auditor_bind: PromiseHandle<ClientBinding> = g.add_promise(Promise::new(
         "auditor",
         Polarity::Minus,
-        set(&["svc"]),
+        ["svc"],
         |other| other.body_is::<ServiceOffer>(),
         |obs: &[Observed<'_, _, Health>]| (!obs.is_empty()).then_some(ClientBinding),
     ));
@@ -334,9 +324,9 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
             }
         })
         .expect("resolve");
-    assert_eq!(r.get(&offer), Some(&ServiceOffer("service-v2")));
-    assert_eq!(r.get(&consumer), None);
-    assert_eq!(r.get(&auditor_bind), None);
+    assert_eq!(r.get(offer), Some(&ServiceOffer("service-v2")));
+    assert_eq!(r.get(consumer), None);
+    assert_eq!(r.get(auditor_bind), None);
 }
 
 #[test]
@@ -346,23 +336,21 @@ fn static_lint_catches_scope_wall_unknown_agent_and_incomplete_info() {
     g.contain("vault", "secret_worker").expect("contain");
 
     // 1. Target outside scope + unknown agent
-    g.add_promise(
-        Promise::fixed("a", Polarity::Plus, set(&["b", "ghost"]), "p_bad").with_scope(set(&["a"])),
-    );
+    g.add_promise(Promise::fixed("a", Polarity::Plus, ["b", "ghost"], "p_bad").with_scope(["a"]));
     // 2. Target behind opaque wall
     g.add_promise(Promise::fixed(
         "a",
         Polarity::Minus,
-        set(&["secret_worker"]),
+        ["secret_worker"],
         "p_wall",
     ));
     // 3. Complete information: `b:dep` is private to `b`, while `b:surf` depends on `b:dep` and targets `a`!
-    let b_dep = g.add_promise(Promise::fixed("b", Polarity::Minus, set(&["b"]), "b:dep"));
+    let b_dep = g.add_promise(Promise::fixed("b", Polarity::Minus, ["b"], "b:dep"));
     g.add_promise(Promise::new(
         "b",
         Polarity::Plus,
-        set(&["a"]),
-        move |other| other.is(&b_dep),
+        ["a"],
+        move |other| other.is(b_dep),
         |obs: &[Observed<'_, _, bool>]| {
             (!obs.iter().any(|o| o.assessment && o.is_active())).then_some("b:surf")
         },
@@ -408,7 +396,7 @@ fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
     let h_cell = g1.add_promise(Promise::fixed(
         "c1",
         Polarity::Plus,
-        set(&["bank"]),
+        ["bank"],
         CellCharge(800),
     ));
 
@@ -416,7 +404,7 @@ fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
     let h_bank = g2.add_promise(Promise::new(
         "bank",
         Polarity::Plus,
-        set(&["load"]),
+        ["load"],
         |other| other.body_is::<CellCharge>(),
         |obs: &[Observed<'_, _, bool>]| {
             let sum: u32 = obs
@@ -430,8 +418,8 @@ fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
 
     g1.merge(g2).expect("merge subgraphs");
     let res = g1.resolve_optimistic().expect("resolve merged");
-    assert_eq!(res.get(&h_cell), Some(&CellCharge(800)));
-    assert_eq!(res.get(&h_bank), Some(&BankOutput(800)));
+    assert_eq!(res.get(h_cell), Some(&CellCharge(800)));
+    assert_eq!(res.get(h_bank), Some(&BankOutput(800)));
     assert_eq!(res.by_agent(&"bank").count(), 1);
 }
 

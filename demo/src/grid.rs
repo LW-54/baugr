@@ -477,40 +477,40 @@ impl PromiseRegistry {
     /// Formats the resolved body of `key` as a concise human-readable badge string.
     #[must_use]
     pub fn format_resolved(&self, key: PromiseKey, resolved: &Resolved<Agent>) -> Option<String> {
-        if let Some(h) = self.ac.get(&key) {
+        if let Some(&h) = self.ac.get(&key) {
             return resolved
                 .get(h)
                 .map(|p| format!("{}W @ {}V AC", p.watts, p.voltage));
         }
-        if let Some(h) = self.dc.get(&key) {
+        if let Some(&h) = self.dc.get(&key) {
             return resolved
                 .get(h)
                 .map(|p| format!("{}W @ {}V DC", p.watts, p.voltage));
         }
-        if let Some(h) = self.req.get(&key) {
+        if let Some(&h) = self.req.get(&key) {
             return resolved
                 .get(h)
                 .map(|r| format!("{}W @ {}V (P{})", r.watts, r.voltage, r.priority));
         }
-        if let Some(h) = self.sense.get(&key) {
+        if let Some(&h) = self.sense.get(&key) {
             return resolved.get(h).map(|_| String::from("MAINS LIVE"));
         }
-        if let Some(h) = self.accepted_reqs.get(&key) {
+        if let Some(&h) = self.accepted_reqs.get(&key) {
             return resolved
                 .get(h)
                 .map(|a| format!("{} compat reqs", a.0.len()));
         }
-        if let Some(h) = self.drawn.get(&key) {
+        if let Some(&h) = self.drawn.get(&key) {
             return resolved
                 .get(h)
                 .map(|d| format!("DRAWN {}W @ {}V", d.watts, d.voltage));
         }
-        if let Some(h) = self.residual.get(&key) {
+        if let Some(&h) = self.residual.get(&key) {
             return resolved
                 .get(h)
                 .map(|r| format!("AUX +{}W @ {}V", r.watts, r.voltage));
         }
-        if let Some(h) = self.diesel.get(&key) {
+        if let Some(&h) = self.diesel.get(&key) {
             return resolved
                 .get(h)
                 .map(|d| format!("DIESEL {}W @ {}V", d.watts, d.voltage));
@@ -519,37 +519,37 @@ impl PromiseRegistry {
             && let Some(h) = self.ui_shed
         {
             return resolved
-                .get(&h)
+                .get(h)
                 .map(|p| format!("PROPOSE <= {}W", p.target_watts));
         }
         if key == PromiseKey::UiClinicStrict
             && let Some(h) = self.ui_strict
         {
             return resolved
-                .get(&h)
+                .get(h)
                 .map(|_| String::from("PROPOSE STRICT 800W"));
         }
         if key == PromiseKey::UiBankReserve
             && let Some(h) = self.ui_reserve
         {
             return resolved
-                .get(&h)
+                .get(h)
                 .map(|p| format!("PROPOSE min {} cells", p.min_cells));
         }
         if key == PromiseKey::HospitalAcceptUi
             && let Some(h) = self.acc_shed
         {
-            return resolved.get(&h).map(|a| format!("ACCEPTED {}W", a.0));
+            return resolved.get(h).map(|a| format!("ACCEPTED {}W", a.0));
         }
         if key == PromiseKey::ClinicAcceptUi
             && let Some(h) = self.acc_strict
         {
-            return resolved.get(&h).map(|_| String::from("ACCEPTED STRICT"));
+            return resolved.get(h).map(|_| String::from("ACCEPTED STRICT"));
         }
         if key == PromiseKey::EastAcceptUi
             && let Some(h) = self.acc_reserve
         {
-            return resolved.get(&h).map(|a| format!("ACCEPTED min {}", a.0));
+            return resolved.get(h).map(|a| format!("ACCEPTED min {}", a.0));
         }
         None
     }
@@ -559,7 +559,7 @@ impl PromiseRegistry {
     pub fn ac_watts(&self, key: PromiseKey, resolved: &Resolved<Agent>) -> u32 {
         self.ac
             .get(&key)
-            .and_then(|h| resolved.get(h))
+            .and_then(|&h| resolved.get(h))
             .map_or(0, |p| p.watts)
     }
 
@@ -568,7 +568,7 @@ impl PromiseRegistry {
     pub fn drawn_watts(&self, key: PromiseKey, resolved: &Resolved<Agent>) -> u32 {
         self.drawn
             .get(&key)
-            .and_then(|h| resolved.get(h))
+            .and_then(|&h| resolved.get(h))
             .map_or(0, |d| d.watts)
     }
 
@@ -577,7 +577,7 @@ impl PromiseRegistry {
     pub fn residual_watts(&self, key: PromiseKey, resolved: &Resolved<Agent>) -> u32 {
         self.residual
             .get(&key)
-            .and_then(|h| resolved.get(h))
+            .and_then(|&h| resolved.get(h))
             .map_or(0, |r| r.watts)
     }
 
@@ -586,7 +586,7 @@ impl PromiseRegistry {
     pub fn diesel_watts(&self, key: PromiseKey, resolved: &Resolved<Agent>) -> u32 {
         self.diesel
             .get(&key)
-            .and_then(|h| resolved.get(h))
+            .and_then(|&h| resolved.get(h))
             .map_or(0, |d| d.watts)
     }
 }
@@ -746,9 +746,9 @@ fn priority_grant_promise(
         Polarity::Plus,
         BTreeSet::from([recipient]),
         move |other| {
-            other.is(&sense_mains)
-                || other.is(&recv_reqs)
-                || accept_ui.is_some_and(|h| other.is(&h))
+            other.is(sense_mains)
+                || other.is(recv_reqs)
+                || accept_ui.is_some_and(|h| other.is(h))
                 || other.body_is::<DcPower>()
         },
         move |observed: &[Observed<'_, Agent, bool>]| {
@@ -837,7 +837,7 @@ fn hospital_request_promise(
         move |other| {
             // Intentionally also matches raw `UiShedHospital` to prove Baugr's kernel
             // blocks `+`/`+` cross-agent binding (Law I-c) unless mediated by own `-` promise!
-            accept_ui.is_some_and(|h| other.is(&h)) || other.body_is::<UiShedHospital>()
+            accept_ui.is_some_and(|h| other.is(h)) || other.body_is::<UiShedHospital>()
         },
         |observed: &[Observed<'_, Agent, bool>]| {
             let watts = observed
@@ -928,7 +928,7 @@ fn draw_power_promise(
         move |other| {
             other.body_is::<AcPower>()
                 || other.body_is::<DcPower>()
-                || strict_handle.is_some_and(|h| other.is(&h))
+                || strict_handle.is_some_and(|h| other.is(h))
         },
         move |observed: &[Observed<'_, Agent, bool>]| {
             let strict_active = observed
@@ -964,7 +964,7 @@ fn residual_draw_promise(
         Agent::Clinic,
         Polarity::Minus,
         BTreeSet::from([Agent::Aux]),
-        move |other| other.is(&primary_draw) || other.body_is::<AcPower>(),
+        move |other| other.is(primary_draw) || other.body_is::<AcPower>(),
         |observed: &[Observed<'_, Agent, bool>]| {
             let mut received = 0u32;
             let mut aux_avail = 0u32;
@@ -1007,7 +1007,7 @@ fn failover_diesel_promise(
         Agent::Clinic,
         Polarity::Plus,
         BTreeSet::from([Agent::Clinic]),
-        move |other| other.is(&primary_draw),
+        move |other| other.is(primary_draw),
         |observed: &[Observed<'_, Agent, bool>]| {
             let primary_active = observed.iter().any(|o| o.assessment && o.is_active());
             (!primary_active).then_some(LocalDiesel {

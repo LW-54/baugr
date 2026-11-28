@@ -173,8 +173,8 @@ impl<'a, A> PromiseRef<'a, A> {
 
     /// Returns `true` if this reference points to the exact promise identified by `handle`.
     #[must_use]
-    pub fn is<B>(&self, handle: &PromiseHandle<B>) -> bool {
-        self.id == handle.id
+    pub const fn is<B>(&self, handle: PromiseHandle<B>) -> bool {
+        self.id.0 == handle.id.0
     }
 
     /// Returns the autonomous agent making this promise.
@@ -367,11 +367,13 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// when visibility differs from `target`, e.g. for silent-listener auditors or
     /// Complete Information surface visibility).
     #[must_use]
-    pub fn fixed(promiser: A, polarity: Polarity, target: BTreeSet<A>, body: B) -> Self
+    pub fn fixed<I>(promiser: A, polarity: Polarity, target: I, body: B) -> Self
     where
-        A: Clone,
+        A: Ord + Clone,
         B: Clone,
+        I: IntoIterator<Item = A>,
     {
+        let target: BTreeSet<A> = target.into_iter().collect();
         let scope = target.clone();
         Self {
             inner: ErasedPromise {
@@ -394,18 +396,14 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// `observes` is invoked only for promises admissible under the Bilateral Promise Law
     /// ([`PromiseGraph::can_depend`]).
     #[must_use]
-    pub fn new<O, E>(
-        promiser: A,
-        polarity: Polarity,
-        target: BTreeSet<A>,
-        observes: O,
-        eval: E,
-    ) -> Self
+    pub fn new<I, O, E>(promiser: A, polarity: Polarity, target: I, observes: O, eval: E) -> Self
     where
-        A: Clone,
+        A: Ord + Clone,
+        I: IntoIterator<Item = A>,
         O: Fn(PromiseRef<'_, A>) -> bool + Send + Sync + 'static,
         E: Fn(&[Observed<'_, A, V>]) -> Option<B> + Send + Sync + 'static,
     {
+        let target: BTreeSet<A> = target.into_iter().collect();
         let scope = target.clone();
         Self {
             inner: ErasedPromise {
@@ -429,8 +427,11 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// Overrides the visibility `scope` (`σ`) with an explicit set of observing agents
     /// (`promiser` always observes its own promises automatically).
     #[must_use]
-    pub fn with_scope(mut self, scope: BTreeSet<A>) -> Self {
-        self.inner.scope = scope;
+    pub fn with_scope(mut self, scope: impl IntoIterator<Item = A>) -> Self
+    where
+        A: Ord,
+    {
+        self.inner.scope = scope.into_iter().collect();
         self
     }
 
@@ -552,7 +553,7 @@ impl<A: fmt::Debug> fmt::Debug for Resolved<A> {
 impl<A: Eq> Resolved<A> {
     /// Returns the strongly typed resolved body of `handle` if it evaluated to `Some(body)`.
     #[must_use]
-    pub fn get<B: 'static>(&self, handle: &PromiseHandle<B>) -> Option<&B> {
+    pub fn get<B: 'static>(&self, handle: PromiseHandle<B>) -> Option<&B> {
         self.get_by_id(handle.id)
     }
 

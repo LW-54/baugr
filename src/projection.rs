@@ -8,21 +8,15 @@
 //!
 //! # Example
 //! ```
-//! use std::collections::BTreeSet;
 //! use baugr::{Polarity, Promise, PromiseGraph, SstNode, project_sst};
 //!
 //! let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
-//! let p1 = g.add_promise(Promise::fixed(
-//!     "a",
-//!     Polarity::Plus,
-//!     BTreeSet::from(["b"]),
-//!     "p1",
-//! ));
+//! let p1 = g.add_promise(Promise::fixed("a", Polarity::Plus, ["b"], "p1"));
 //! let p2 = g.add_promise(Promise::new(
 //!     "b",
 //!     Polarity::Minus,
-//!     BTreeSet::from(["a"]),
-//!     move |other| other.is(&p1),
+//!     ["a"],
+//!     move |other| other.is(p1),
 //!     |obs| obs.iter().any(|o| o.assessment && o.is_active()).then_some("p2"),
 //! ));
 //!
