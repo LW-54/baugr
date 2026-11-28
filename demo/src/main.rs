@@ -1,23 +1,56 @@
-//! Baugr Interactive Microgrid Studio & Philosophical Tutorial (GPUI 0.2.2).
+//! Baugr Interactive Microgrid Studio & Philosophical Tutorial (GPUI native + WebAssembly).
 //!
-//! Run with: `just demo` (or `nix develop .#ui -c cargo run --manifest-path demo/Cargo.toml --release`).
+//! - Native desktop: `just demo`
+//! - WebAssembly (`gpui_web`): `just demo-web` (or automatically deployed to GitHub Pages)
+
+#![cfg_attr(target_family = "wasm", no_main)]
 
 mod app;
 mod grid;
 mod tutorial;
 mod ui_agent;
 
+#[cfg(target_family = "wasm")]
+use std::borrow::Cow;
+
 use app::{
     ClearSelection, CloseWindow, MicrogridStudio, NextChapter, PrevChapter, ResetChapter,
     ToggleXray,
 };
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
-    px, size,
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 
-fn main() {
-    Application::new().run(|cx: &mut App| {
+#[cfg(target_family = "wasm")]
+fn load_web_fonts(cx: &App) -> bool {
+    let fonts = vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf").as_slice()),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        web_sys::console::error_1(&format!("failed to load Baugr studio fonts: {err:#}").into());
+        return false;
+    }
+    true
+}
+
+#[cfg(not(target_family = "wasm"))]
+const fn load_web_fonts(_cx: &App) -> bool {
+    true
+}
+
+fn run_studio() {
+    #[cfg(target_family = "wasm")]
+    let app = gpui_platform::single_threaded_web();
+    #[cfg(not(target_family = "wasm"))]
+    let app = gpui_platform::application();
+
+    app.run(|cx: &mut App| {
+        if !load_web_fonts(cx) {
+            return;
+        }
+
         let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
 
         cx.bind_keys([
@@ -30,7 +63,7 @@ fn main() {
             KeyBinding::new("cmd-w", CloseWindow, None),
         ]);
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -54,10 +87,27 @@ fn main() {
         );
 
         if let Err(err) = opened {
-            eprintln!("failed to open Baugr Microgrid Studio window: {err}");
+            #[cfg(target_family = "wasm")]
+            web_sys::console::error_1(
+                &format!("failed to open Baugr Microgrid Studio window: {err:#}").into(),
+            );
+            #[cfg(not(target_family = "wasm"))]
+            eprintln!("failed to open Baugr Microgrid Studio window: {err:#}");
             cx.quit();
             return;
         }
         cx.activate(true);
     });
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn main() {
+    run_studio();
+}
+
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    gpui_platform::web_init();
+    run_studio();
 }

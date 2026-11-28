@@ -1,5 +1,6 @@
 /target/
 /demo/target/
+/demo/dist/
 /lean/.lake/
 /paper/*.pdf
 /result

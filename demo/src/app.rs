@@ -71,7 +71,7 @@ impl MicrogridStudio {
     #[must_use]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window);
+        focus_handle.focus(window, cx);
         let chapter = ChapterId::AutonomyAndUiAgent;
         let (world, proposals, selected, xray_enabled) = chapter.preset();
         let (snapshot, eval_error) = Self::compute(&world, proposals, selected, xray_enabled);
@@ -323,6 +323,15 @@ impl MicrogridStudio {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let ch = this.chapter;
                                 this.load_chapter(ch, cx);
+                            })),
+                    )
+                    .child(
+                        action_button("header-paper", "Paper (PDF) ↗", false, rgb(ACCENT_EMERALD))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                #[cfg(target_family = "wasm")]
+                                cx.open_url("baugr.pdf");
+                                #[cfg(not(target_family = "wasm"))]
+                                cx.open_url("https://lw-54.github.io/baugr/baugr.pdf");
                             })),
                     ),
             )
@@ -1998,6 +2007,7 @@ impl Render for MicrogridStudio {
                 window.remove_window();
             })
             .size_full()
+            .font_family("IBM Plex Sans")
             .bg(rgb(BG_CANVAS))
             .text_color(rgb(TEXT_PRIMARY))
             .flex()

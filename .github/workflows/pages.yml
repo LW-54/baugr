@@ -3,11 +3,6 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths:
-      - "paper/**"
-      - "flake.nix"
-      - "flake.lock"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -26,24 +21,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v17
       - uses: DeterminateSystems/magic-nix-cache-action@v12
-      - name: Build paper PDF via Nix
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            demo/target
+          key: ${{ runner.os }}-baugr-pages-${{ hashFiles('demo/Cargo.lock', 'flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-baugr-pages-
+            ${{ runner.os }}-baugr-demo-
+
+      - name: Verify Baugr core (7 hermetic Nix checks)
+        run: nix flake check -L
+
+      - name: Test, lint, and build GPUI WebAssembly studio via Trunk
+        run: |
+          nix develop .#ui -c bash -c "
+            set -euo pipefail
+            cd demo
+            cargo fmt -- --check
+            cargo test
+            cargo clippy --target wasm32-unknown-unknown -- --deny warnings
+            trunk build --release
+          "
+
+      - name: Build formal Typst paper PDF and assemble GitHub Pages site
         run: |
           nix build .#paper -o result-paper
+          rm -rf _site
           mkdir -p _site
+          cp -r demo/dist/. _site/
           cp result-paper/baugr.pdf _site/baugr.pdf
-          cat > _site/index.html <<'EOF'
-          <!doctype html>
-          <html lang="en">
-          <head>
-            <meta charset="utf-8">
-            <meta http-equiv="refresh" content="0; url=baugr.pdf">
-            <title>Baugr — Paper</title>
-          </head>
-          <body>
-            <p>Redirecting to <a href="baugr.pdf">Baugr: A Formally Verified Algebra of Voluntary Coordination in Semantic Spacetime (PDF)</a>.</p>
-          </body>
-          </html>
-          EOF
+          touch _site/.nojekyll
+
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

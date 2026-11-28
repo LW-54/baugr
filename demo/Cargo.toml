@@ -3,15 +3,28 @@ name = "baugr-demo"
 version = "0.8.0"
 edition = "2024"
 license = "MIT"
-description = "Interactive GPUI microgrid showcase & philosophical tutorial for baugr (UI as an autonomous agent)"
+description = "Interactive GPUI microgrid showcase & philosophical tutorial for baugr (native desktop + WebAssembly via gpui_web)"
 publish = false
 
 [dependencies]
 baugr = { path = ".." }
-gpui = "0.2.2"
-# gpui 0.2.2 pulls zed-async-tar 0.5.0-zed -> xattr 0.2.3 which references
-# libc::ENOATTR on Linux (removed in newer libc 0.2.19x releases).
-libc = ">=0.2.155, <=0.2.177"
+gpui = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false, features = ["font-kit"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false, features = ["font-kit"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "f00a94318c059f03892e04f82343e899fbfaa844", default-features = false, features = ["windows-manifest"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3", features = ["console"] }
 
 [lints.rust]
 unsafe_code = "forbid"

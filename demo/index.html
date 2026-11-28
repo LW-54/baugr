@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0" />
+  <title>Baugr — Autonomous Microgrid Studio (GPUI Web)</title>
+  <link data-trunk rel="rust" data-bin="baugr-demo" data-bindgen-target="web" />
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b0f17;
+      color: #f1f5f9;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.75rem;
+      background: #0b0f17;
+      z-index: 10;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    #loading.hidden { opacity: 0; }
+    #loading h1 { font-size: 1.125rem; font-weight: 700; letter-spacing: 0.04em; color: #22d3ee; }
+    #loading p { font-size: 0.85rem; color: #94a3b8; }
+    #loading a { pointer-events: auto; color: #34d399; font-size: 0.85rem; }
+  </style>
+  <script>
+    const observer = new MutationObserver(() => {
+      if (document.querySelector("canvas")) {
+        const el = document.getElementById("loading");
+        if (el) { el.classList.add("hidden"); setTimeout(() => el.remove(), 300); }
+        observer.disconnect();
+      }
+    });
+    window.addEventListener("DOMContentLoaded", () => {
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      const status = document.getElementById("loading-status");
+      if (status) {
+        status.textContent = "Could not initialize WebGPU/WebGL2 (" + (event.reason || "unsupported browser") + "). Try a WebGPU/WebGL2 browser or run `just demo` natively.";
+      }
+    });
+  </script>
+</head>
+<body>
+  <div id="loading">
+    <h1>BAUGR · AUTONOMOUS MICROGRID STUDIO</h1>
+    <p id="loading-status">Starting GPUI Web (WebAssembly + WebGPU/WebGL2)…</p>
+    <p><a href="baugr.pdf">Read the Formal Specification Paper (PDF)</a></p>
+  </div>
+</body>
+</html>

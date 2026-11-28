@@ -26,9 +26,13 @@ paper:
 check:
     nix flake check -L
 
-# Launch interactive GPUI microgrid tutorial & studio (UI runs as its own Baugr agent)
+# Launch interactive GPUI microgrid tutorial & studio natively (UI = Agent::UiConsole)
 demo:
     nix develop .#ui -c cargo run --manifest-path demo/Cargo.toml --release
+
+# Serve interactive GPUI WebAssembly studio locally via Trunk
+demo-web:
+    nix develop .#ui -c bash -c "cd demo && trunk serve --open"
 
 # Format Rust and Nix sources
 fmt:

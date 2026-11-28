@@ -17,3 +17,31 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@v12
       - name: Run all 7 hermetic Baugr checks (fmt, clippy, rustdoc, tests, Lean 4 audit, 500-case DRT, Typst paper)
         run: nix flake check -L
+
+  demo-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v17
+      - uses: DeterminateSystems/magic-nix-cache-action@v12
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            demo/target
+          key: ${{ runner.os }}-baugr-demo-${{ hashFiles('demo/Cargo.lock', 'flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-baugr-demo-
+      - name: Format, test, and lint GPUI demo (native Linux + WebAssembly)
+        run: |
+          nix develop .#ui -c bash -c "
+            set -euo pipefail
+            cd demo
+            cargo fmt -- --check
+            cargo test
+            cargo clippy --all-targets -- --deny warnings
+            cargo clippy --target wasm32-unknown-unknown -- --deny warnings
+            trunk build --release
+          "
