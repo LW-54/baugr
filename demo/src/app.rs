@@ -1,13 +1,29 @@
-//! GPUI 0.2.2 interactive tutorial & microgrid presentation layer.
+//! Minimalist Zed-inspired step-by-step interactive GPUI experience for `baugr` v0.8.0.
 //!
-//! Notice the strict Promise Theory boundary: `MicrogridStudio` NEVER reads raw grid
-//! internals directly — every card in the topology renders strictly from `UiSnapshot`
-//! filtered through `graph.can_observe(&Agent::UiConsole, promise_id)`!
+//! Strictly observes Promise Theory boundaries:
+//! - Every displayed datum comes from `UiSnapshot` filtered through
+//!   `graph.can_observe(&Agent::UiConsole, id)`.
+//! - Every UI proposal is emitted as `Agent::UiConsole`'s own `+` promise and merged via
+//!   `graph.merge(...)`.
+//! - The deep formal inspector (`Promise`, `Lint & SST`, `UI Agent`) stays tucked inside an
+//!   optional collapsible right drawer (closed by default; press `i` or click `Inspect`).
 
 use baugr::Polarity;
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, Hsla, SharedString, Stateful, Window, actions, div,
-    prelude::*, px, rgb, rgba,
+    Context, Div, FocusHandle, FontWeight, Hsla, Stateful, Window, actions, div, prelude::*, px,
+    rgb,
+};
+
+use crate::diagram::{
+    Wire, ZED_AMBER, ZED_BG, ZED_BLUE, ZED_BORDER, ZED_BORDER_STRONG, ZED_CHROME, ZED_GREEN,
+    ZED_PANEL, ZED_PURPLE, ZED_RED, ZED_SURFACE, ZED_SURFACE_HOVER, ZED_TEXT, ZED_TEXT_MUTED,
+    ZED_TEXT_SUBTLE, ghost_button, power_bar, primary_button, switch_pill, tag, wire_label,
+    wires_layer,
+};
+use crate::grid::{Agent, PromiseKey, WorldConfig};
+use crate::tutorial::ChapterId;
+use crate::ui_agent::{
+    ConeRelation, EpistemicView, ProposalStatus, UiProposals, UiSnapshot, evaluate_world,
 };
 
 actions!(
@@ -15,6 +31,7 @@ actions!(
     [
         NextChapter,
         PrevChapter,
+        ToggleInspector,
         ToggleXray,
         ResetChapter,
         ClearSelection,
@@ -22,39 +39,12 @@ actions!(
     ]
 );
 
-use crate::grid::{Agent, PromiseKey, WorldConfig};
-use crate::tutorial::ChapterId;
-use crate::ui_agent::{
-    ConeRelation, EpistemicView, PromiseCardView, ProposalStatus, UiProposals, UiSnapshot,
-    evaluate_world,
-};
-
-// ============================================================================
-// Palette Constants (Calm Architectural Dark Slate)
-// ============================================================================
-
-const BG_CANVAS: u32 = 0x000b_0f17;
-const BG_PANEL: u32 = 0x0011_1827;
-const BG_CARD: u32 = 0x0016_1e2e;
-const BG_CHIP: u32 = 0x001c_263b;
-const BG_CHIP_HOVER: u32 = 0x0024_304a;
-const BORDER_SUBTLE: u32 = 0x0026_3248;
-const BORDER_STRONG: u32 = 0x003b_4d6e;
-
-const TEXT_PRIMARY: u32 = 0x00f1_f5f9;
-const TEXT_SECONDARY: u32 = 0x0094_a3b8;
-const TEXT_MUTED: u32 = 0x0064_748b;
-
-const ACCENT_CYAN: u32 = 0x0022_d3ee;
-const ACCENT_EMERALD: u32 = 0x0034_d399;
-const ACCENT_SKY: u32 = 0x0038_bdf8;
-const ACCENT_AMBER: u32 = 0x00fb_bf24;
-const ACCENT_VIOLET: u32 = 0x00c0_84fc;
-const ACCENT_ROSE: u32 = 0x00fb_7185;
-
-// ============================================================================
-// Root GPUI View Entity
-// ============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorTab {
+    Promise,
+    LintAndSst,
+    UiAgent,
+}
 
 pub struct MicrogridStudio {
     focus_handle: FocusHandle,
@@ -63,6 +53,8 @@ pub struct MicrogridStudio {
     proposals: UiProposals,
     selected: Option<PromiseKey>,
     xray_enabled: bool,
+    inspector_open: bool,
+    inspector_tab: InspectorTab,
     snapshot: UiSnapshot,
     eval_error: Option<String>,
 }
@@ -82,6 +74,8 @@ impl MicrogridStudio {
             proposals,
             selected,
             xray_enabled,
+            inspector_open: false,
+            inspector_tab: InspectorTab::Promise,
             snapshot,
             eval_error,
         }
@@ -103,7 +97,6 @@ impl MicrogridStudio {
                     Err(e2) => (
                         UiSnapshot {
                             cards: std::collections::BTreeMap::new(),
-                            by_agent: std::collections::BTreeMap::new(),
                             total_promises: 0,
                             observed_by_ui: 0,
                             hidden_by_wall: 0,
@@ -191,8 +184,11 @@ impl MicrogridStudio {
             .position(|&c| c == self.chapter)
             .unwrap_or(0);
         let next_idx = if forward {
-            idx.saturating_add(1)
-                .min(ChapterId::ALL.len().saturating_sub(1))
+            if idx.saturating_add(1) >= ChapterId::ALL.len() {
+                0
+            } else {
+                idx.saturating_add(1)
+            }
         } else {
             idx.saturating_sub(1)
         };
@@ -201,36 +197,213 @@ impl MicrogridStudio {
         }
     }
 
+    fn select_and_inspect(&mut self, key: PromiseKey, open_drawer: bool, cx: &mut Context<Self>) {
+        self.selected = Some(key);
+        if open_drawer {
+            self.inspector_open = true;
+            self.inspector_tab = InspectorTab::Promise;
+        }
+        self.recompute(cx);
+    }
+
+    fn is_observed(&self, key: PromiseKey) -> bool {
+        matches!(
+            self.snapshot.cards.get(&key).map(|c| &c.visibility),
+            Some(EpistemicView::Observed { .. })
+        )
+    }
+
+    fn cone_of(&self, key: PromiseKey) -> ConeRelation {
+        self.snapshot
+            .cards
+            .get(&key)
+            .map_or(ConeRelation::NoneSelected, |c| c.cone)
+    }
+
     // ========================================================================
-    // Header Bar
+    // Minimalist Zed Chrome Top Bar (44px)
     // ========================================================================
 
-    fn render_header(&self, cx: &mut Context<Self>) -> Div {
-        let lint_count = self.snapshot.lint_entries.len();
-        let lint_color = if lint_count == 0 {
-            rgb(ACCENT_EMERALD)
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
+        let lint_n = self.snapshot.lint_entries.len();
+        let inspect_label = if lint_n > 0 {
+            format!("Inspect · {lint_n}")
+        } else if self.inspector_open {
+            String::from("Inspect ▾")
         } else {
-            rgb(ACCENT_ROSE)
+            String::from("Inspect")
         };
 
         div()
             .w_full()
+            .h(px(46.0))
             .px_4()
-            .py_3()
-            .bg(rgb(BG_PANEL))
+            .bg(rgb(ZED_CHROME))
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(ZED_BORDER))
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
+            // Left: wordmark + compact step dots
             .child(
                 div()
                     .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ZED_TEXT))
+                                    .child("baugr"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(ZED_TEXT_SUBTLE))
+                                    .child("v0.8"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(ChapterId::ALL.into_iter().enumerate().map(|(ix, ch)| {
+                                let active = ch == self.chapter;
+                                let blue: Hsla = rgb(ZED_BLUE).into();
+                                div()
+                                    .id(("step-dot", ix))
+                                    .px(px(if active { 9.0 } else { 7.0 }))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if active {
+                                        blue.opacity(0.6)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .bg(if active {
+                                        blue.opacity(0.15)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(rgb(ZED_SURFACE)))
+                                    .text_size(px(12.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        rgb(ZED_TEXT)
+                                    } else {
+                                        rgb(ZED_TEXT_SUBTLE)
+                                    })
+                                    .child(if active {
+                                        format!("{} · {}", ch.number(), ch.short_title())
+                                    } else {
+                                        ch.number().to_owned()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.load_chapter(ch, cx);
+                                    }))
+                            })),
+                    ),
+            )
+            // Right: Inspect drawer toggle + Paper link
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ghost_button(
+                            "top-inspect",
+                            inspect_label,
+                            self.inspector_open || lint_n > 0,
+                            if lint_n > 0 {
+                                rgb(ZED_RED)
+                            } else {
+                                rgb(ZED_BLUE)
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inspector_open = !this.inspector_open;
+                            if this.inspector_open && !this.snapshot.lint_entries.is_empty() {
+                                this.inspector_tab = InspectorTab::LintAndSst;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ghost_button("top-paper", "Paper ↗", false, rgb(ZED_GREEN)).on_click(
+                            cx.listener(|_, _, _, cx| {
+                                #[cfg(target_family = "wasm")]
+                                cx.open_url("baugr.pdf");
+                                #[cfg(not(target_family = "wasm"))]
+                                cx.open_url("https://lw-54.github.io/baugr/baugr.pdf");
+                            }),
+                        ),
+                    ),
+            )
+    }
+
+    // ========================================================================
+    // Center Experience Stage (Step Intro + Interactive Vector Diagram)
+    // ========================================================================
+
+    fn render_stage_area(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (goal_hit, insight) = self.chapter.live_insight(&self.world, &self.snapshot);
+        let hint_color: Hsla = if goal_hit {
+            rgb(ZED_GREEN).into()
+        } else {
+            rgb(ZED_AMBER).into()
+        };
+
+        let diagram = match self.chapter {
+            ChapterId::AutonomyAndUiAgent => self.stage_1_autonomy(cx),
+            ChapterId::ConditionalLawAndLint => self.stage_2_conditional(cx),
+            ChapterId::SubjectiveAssessments => self.stage_3_subjective(cx),
+            ChapterId::EmergentAllocation => self.stage_4_emergent(cx),
+            ChapterId::OpaqueHorizons => self.stage_5_opaque(cx),
+            ChapterId::TargetVsScope => self.stage_6_scope(cx),
+            ChapterId::CausalLightCones => self.stage_7_cones(cx),
+            ChapterId::FreeSandbox => self.stage_8_sandbox(cx),
+        };
+
+        div()
+            .id("stage-scroll")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .px_6()
+            .py_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_5()
+            // Calm centered editorial header
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(740.0))
+                    .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
@@ -239,123 +412,987 @@ impl MicrogridStudio {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("BAUGR"),
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ZED_BLUE))
+                                    .child(format!("STEP {} OF 08", self.chapter.number())),
                             )
-                            .child(badge(
-                                "v0.8.0 · Bilateral Promise Law",
-                                rgba(0x22d3_ee22),
-                                rgb(ACCENT_CYAN),
-                            ))
-                            .child(badge(
-                                "UI = Agent::UiConsole",
-                                rgba(0x34d3_9922),
-                                rgb(ACCENT_EMERALD),
-                            )),
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(ZED_TEXT_SUBTLE))
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(ZED_TEXT_SUBTLE))
+                                    .child(self.chapter.formal_law()),
+                            ),
                     )
-                    .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(
-                        "Autonomous Hospital Microgrid & Promise Theory Studio · Keys: [ / ] chapters · x xray · r reset · esc clear",
-                    )),
+                    .child(
+                        div()
+                            .text_size(px(22.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ZED_TEXT))
+                            .text_center()
+                            .child(self.chapter.headline()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .text_center()
+                            .child(self.chapter.summary()),
+                    )
+                    // Single calm reactive cue strip
+                    .child(
+                        div()
+                            .mt_1()
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(hint_color.opacity(0.10))
+                            .border_1()
+                            .border_color(hint_color.opacity(0.35))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(hint_color)
+                                    .child(if goal_hit { "✓" } else { "→" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(ZED_TEXT))
+                                    .child(insight),
+                            ),
+                    ),
             )
+            .when_some(self.eval_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(Hsla::from(rgb(ZED_RED)).opacity(0.15))
+                        .text_xs()
+                        .text_color(rgb(ZED_RED))
+                        .child(err),
+                )
+            })
+            // The bespoke interactive visual diagram for this step!
+            .child(diagram)
+    }
+
+    // ========================================================================
+    // STEP 1 · Autonomy — Only 2 Nodes: UiConsole -> Hospital ICU
+    // ========================================================================
+
+    fn stage_1_autonomy(&self, cx: &mut Context<Self>) -> Div {
+        let bound = self.snapshot.shed_status == ProposalStatus::BilaterallyBound;
+        let proposed = self.proposals.shed_hospital_600w;
+        let m = &self.snapshot.metrics;
+
+        let wire_color = if bound {
+            rgb(ZED_GREEN)
+        } else if proposed {
+            rgb(ZED_AMBER)
+        } else {
+            rgb(ZED_TEXT_SUBTLE)
+        };
+        let wire = if bound {
+            Wire::solid((340.0, 175.0), (560.0, 175.0), wire_color).with_width(2.8)
+        } else if proposed {
+            Wire::dashed((340.0, 175.0), (560.0, 175.0), wire_color)
+        } else {
+            Wire::dotted((340.0, 175.0), (560.0, 175.0), wire_color)
+        };
+        let wire_txt = if bound {
+            "+ / − bilateral"
+        } else if proposed {
+            "+ offer ignored · no −"
+        } else {
+            "no proposal"
+        };
+
+        stage_frame(900.0, 360.0)
+            .child(wires_layer(vec![wire]))
+            .child(wire_label(450.0, 175.0, 170.0, wire_txt, wire_color))
+            // Left node: UiConsole (this app!)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(kpi_pill(
-                        "UI Observed",
-                        format!(
-                            "{}/{}",
-                            self.snapshot.observed_by_ui, self.snapshot.total_promises
-                        ),
-                        rgb(ACCENT_CYAN),
-                    ))
-                    .child(kpi_pill(
-                        "UI Bindings",
-                        format!("{}/3", self.snapshot.active_ui_bindings),
-                        if self.snapshot.active_ui_bindings > 0 {
-                            rgb(ACCENT_EMERALD)
-                        } else {
-                            rgb(ACCENT_AMBER)
-                        },
-                    ))
-                    .child(kpi_pill(
-                        "graph.lint()",
-                        if lint_count == 0 {
-                            String::from("0 issues")
-                        } else {
-                            format!("{lint_count} issues")
-                        },
-                        lint_color,
-                    ))
-                    .child(kpi_pill(
-                        "SST γ(3,4)",
-                        format!(
-                            "{}t · {}e · {}L",
-                            self.snapshot.sst.things,
-                            self.snapshot.sst.events,
-                            self.snapshot.sst.leads_to_edges
-                        ),
-                        rgb(ACCENT_VIOLET),
+                node_box("s1-ui", 70.0, 90.0, 270.0, rgb(ZED_BLUE), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::UiShedHospital, false, cx);
+                    }))
+                    .child(node_header(
+                        "UiConsole",
+                        "This app (autonomous agent)",
+                        Some(("AGENT", rgb(ZED_BLUE).into())),
                     ))
                     .child(
-                        action_button(
-                            "header-xray",
-                            if self.xray_enabled {
-                                "X-Ray: ON"
-                            } else {
-                                "X-Ray: OFF"
-                            },
-                            self.xray_enabled,
-                            rgb(ACCENT_VIOLET),
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .child(
+                                "Merged into the graph as its own peer. Can only emit `+` offers.",
+                            ),
+                    )
+                    .child(
+                        switch_pill(
+                            "s1-propose",
+                            "Offer +shed_hospital(600W)",
+                            proposed,
+                            rgb(ZED_BLUE),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.xray_enabled = !this.xray_enabled;
+                            this.proposals.shed_hospital_600w = !this.proposals.shed_hospital_600w;
                             this.recompute(cx);
                         })),
+                    ),
+            )
+            // Right node: Hospital ICU
+            .child(
+                node_box(
+                    "s1-hosp",
+                    560.0,
+                    82.0,
+                    270.0,
+                    if bound {
+                        rgb(ZED_GREEN)
+                    } else {
+                        rgb(ZED_BORDER_STRONG)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::HospitalReq, false, cx);
+                }))
+                .child(node_header(
+                    "Hospital ICU",
+                    "Priority 1 load",
+                    Some((
+                        if bound { "600 W" } else { "1000 W" },
+                        if bound {
+                            rgb(ZED_GREEN).into()
+                        } else {
+                            rgb(ZED_TEXT).into()
+                        },
+                    )),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(power_bar(
+                            m.hospital_req_watts,
+                            1000,
+                            if bound { rgb(ZED_GREEN) } else { rgb(ZED_BLUE) },
+                            236.0,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(ZED_TEXT_SUBTLE))
+                                .child(format!(
+                                    "Requesting {}W · Drawing {}W from Bank East",
+                                    m.hospital_req_watts, m.hospital_drawn_watts
+                                )),
+                        ),
+                )
+                .child(
+                    switch_pill(
+                        "s1-accept",
+                        "Accept UI (− promise)",
+                        self.world.hospital_accepts_ui,
+                        rgb(ZED_GREEN),
                     )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.hospital_accepts_ui = !this.world.hospital_accepts_ui;
+                        this.recompute(cx);
+                    })),
+                ),
+            )
+            // Quiet downstream cascade note at bottom
+            .child(
+                div()
+                    .absolute()
+                    .left(px(70.0))
+                    .top(px(292.0))
+                    .w(px(760.0))
+                    .flex()
+                    .justify_center()
                     .child(
-                        action_button("header-reset", "Reset Chapter", false, rgb(ACCENT_SKY))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let ch = this.chapter;
-                                this.load_chapter(ch, cx);
-                            })),
-                    )
-                    .child(
-                        action_button("header-paper", "Paper (PDF) ↗", false, rgb(ACCENT_EMERALD))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                #[cfg(target_family = "wasm")]
-                                cx.open_url("baugr.pdf");
-                                #[cfg(not(target_family = "wasm"))]
-                                cx.open_url("https://lw-54.github.io/baugr/baugr.pdf");
-                            })),
+                        div()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(ZED_CHROME))
+                            .border_1()
+                            .border_color(rgb(ZED_BORDER))
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .child(format!(
+                                "Downstream ripple:  Clinic {}W  ·  Aux {}W  ·  Lab (East) {}W",
+                                m.clinic_grant_watts, m.clinic_aux_watts, m.lab_east_watts
+                            )),
                     ),
             )
     }
 
     // ========================================================================
-    // Left Rail: Interactive 8-Chapter Tutorial
+    // STEP 2 · Conditional Promise Law (+b | -c) & Complete Information lint()
     // ========================================================================
 
-    fn render_tutorial_rail(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (goal_hit, insight) = self.chapter.live_insight(&self.world, &self.snapshot);
-        let checklist = self
-            .chapter
-            .checklist(&self.world, self.proposals, &self.snapshot);
+    fn stage_2_conditional(&self, cx: &mut Context<Self>) -> Div {
+        let mains_up = self.world.hospital_feeder_mains_up;
+        let bug = self.world.inject_complete_info_bug;
+        let m = &self.snapshot.metrics;
 
-        div()
-            .id("tutorial-rail")
-            .w(px(320.0))
-            .h_full()
-            .overflow_y_scroll()
-            .bg(rgb(BG_PANEL))
-            .border_r_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .p_3()
+        let w1 = if mains_up {
+            Wire::solid((235.0, 175.0), (325.0, 175.0), rgb(ZED_GREEN))
+        } else {
+            Wire::dashed((235.0, 175.0), (325.0, 175.0), rgb(ZED_RED))
+        };
+        let w2 = if m.hospital_grant_watts > 0 {
+            Wire::solid(
+                (605.0, 175.0),
+                (685.0, 175.0),
+                if bug { rgb(ZED_RED) } else { rgb(ZED_GREEN) },
+            )
+        } else {
+            Wire::dotted((605.0, 175.0), (685.0, 175.0), rgb(ZED_TEXT_SUBTLE))
+        };
+
+        stage_frame(900.0, 360.0)
+            .child(wires_layer(vec![w1, w2]))
+            .child(wire_label(
+                280.0,
+                148.0,
+                96.0,
+                if mains_up { "+230V" } else { "outage" },
+                if mains_up {
+                    rgb(ZED_GREEN)
+                } else {
+                    rgb(ZED_RED)
+                },
+            ))
+            .child(wire_label(
+                645.0,
+                148.0,
+                96.0,
+                if m.hospital_grant_watts > 0 {
+                    format!("+{}W", m.hospital_grant_watts)
+                } else {
+                    String::from("standby")
+                },
+                if m.hospital_grant_watts > 0 {
+                    rgb(ZED_GREEN)
+                } else {
+                    rgb(ZED_TEXT_SUBTLE)
+                },
+            ))
+            // Mains
+            .child(
+                node_box(
+                    "s2-mains",
+                    35.0,
+                    110.0,
+                    200.0,
+                    if mains_up {
+                        rgb(ZED_GREEN)
+                    } else {
+                        rgb(ZED_RED)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::MainsSupply, false, cx);
+                }))
+                .child(node_header("Mains", "Utility AC 230V", None))
+                .child(
+                    switch_pill(
+                        "s2-mains-sw",
+                        if mains_up {
+                            "Mains: LIVE"
+                        } else {
+                            "Mains: OUTAGE"
+                        },
+                        mains_up,
+                        rgb(ZED_GREEN),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.hospital_feeder_mains_up = !this.world.hospital_feeder_mains_up;
+                        this.recompute(cx);
+                    })),
+                ),
+            )
+            // Bank East (showing internal -sense_mains -> +grant_hospital)
+            .child(
+                node_box(
+                    "s2-bank",
+                    325.0,
+                    68.0,
+                    280.0,
+                    if bug { rgb(ZED_RED) } else { rgb(ZED_BLUE) },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::EastGrantHospital, false, cx);
+                }))
+                .child(node_header(
+                    "Bank East",
+                    "Conditional promise (+b | -c)",
+                    None,
+                ))
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(rgb(ZED_CHROME))
+                        .border_1()
+                        .border_color(rgb(ZED_BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(tag("− sense_mains", rgb(ZED_BLUE)))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(if mains_up {
+                                            rgb(ZED_GREEN)
+                                        } else {
+                                            rgb(ZED_AMBER)
+                                        })
+                                        .child(if mains_up { "MAINS LIVE" } else { "MAINS OUT" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(ZED_TEXT_SUBTLE))
+                                .text_center()
+                                .child("↓  conditions own offer"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(tag("+ grant_hospital", rgb(ZED_GREEN)))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(ZED_TEXT))
+                                        .child(format!("{} W", m.hospital_grant_watts)),
+                                ),
+                        ),
+                )
+                .child(
+                    switch_pill(
+                        "s2-bug-sw",
+                        "Hide -sense_mains from Hospital",
+                        bug,
+                        rgb(ZED_RED),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.inject_complete_info_bug = !this.world.inject_complete_info_bug;
+                        this.recompute(cx);
+                    })),
+                ),
+            )
+            // Hospital
+            .child(
+                node_box(
+                    "s2-hosp",
+                    685.0,
+                    108.0,
+                    185.0,
+                    rgb(ZED_BORDER_STRONG),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::HospitalDraw, false, cx);
+                }))
+                .child(node_header("Hospital ICU", "Recipient", None))
+                .child(power_bar(
+                    m.hospital_drawn_watts,
+                    1000,
+                    rgb(ZED_GREEN),
+                    152.0,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(ZED_TEXT))
+                        .child(format!("Drawing {} W", m.hospital_drawn_watts)),
+                ),
+            )
+            // Clickable lint diagnostic callout when bug is active
+            .when(bug, |el| {
+                el.child(
+                    div()
+                        .id("s2-lint-pill")
+                        .absolute()
+                        .left(px(275.0))
+                        .top(px(302.0))
+                        .w(px(380.0))
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(Hsla::from(rgb(ZED_RED)).opacity(0.14))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(ZED_RED)).opacity(0.55))
+                        .hover(|s| s.bg(Hsla::from(rgb(ZED_RED)).opacity(0.22)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ZED_RED))
+                                .child("graph.lint(): IncompleteInformation"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(ZED_TEXT_MUTED))
+                                .child("Inspect ▸"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inspector_open = true;
+                            this.inspector_tab = InspectorTab::LintAndSst;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    // ========================================================================
+    // STEP 3 · Subjective Reality α(observer, p) — 1-to-2 Split Feeder
+    // ========================================================================
+
+    fn stage_3_subjective(&self, cx: &mut Context<Self>) -> Div {
+        let h_up = self.world.hospital_feeder_mains_up;
+        let f_up = self.world.factory_feeder_mains_up;
+        let m = &self.snapshot.metrics;
+
+        let w_top = if h_up {
+            Wire::solid((240.0, 175.0), (575.0, 100.0), rgb(ZED_GREEN)).with_width(2.6)
+        } else {
+            Wire::dashed((240.0, 175.0), (575.0, 100.0), rgb(ZED_RED))
+        };
+        let w_bot = if f_up {
+            Wire::solid((240.0, 185.0), (575.0, 265.0), rgb(ZED_GREEN)).with_width(2.6)
+        } else {
+            Wire::dashed((240.0, 185.0), (575.0, 265.0), rgb(ZED_RED))
+        };
+
+        stage_frame(900.0, 360.0)
+            .child(wires_layer(vec![w_top, w_bot]))
+            // Single shared Mains promise on left
+            .child(
+                node_box("s3-mains", 40.0, 125.0, 200.0, rgb(ZED_BLUE), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::MainsSupply, false, cx);
+                    }))
+                    .child(node_header(
+                        "Utility Mains",
+                        "Single +AcPower promise",
+                        None,
+                    ))
+                    .child(tag("+ 5000 W @ 230V", rgb(ZED_GREEN)))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(ZED_TEXT_SUBTLE))
+                            .child("Assessed locally by each observer"),
+                    ),
+            )
+            // Clickable Breaker 1 right on the top wire
+            .child(
+                div()
+                    .absolute()
+                    .left(px(315.0))
+                    .top(px(86.0))
+                    .w(px(195.0))
+                    .child(
+                        switch_pill(
+                            "s3-brk-hosp",
+                            if h_up {
+                                "α(Hospital): UP"
+                            } else {
+                                "α(Hospital): OUTAGE"
+                            },
+                            h_up,
+                            rgb(ZED_GREEN),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.hospital_feeder_mains_up =
+                                !this.world.hospital_feeder_mains_up;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            // Clickable Breaker 2 right on the bottom wire
+            .child(
+                div()
+                    .absolute()
+                    .left(px(315.0))
+                    .top(px(236.0))
+                    .w(px(195.0))
+                    .child(
+                        switch_pill(
+                            "s3-brk-fac",
+                            if f_up {
+                                "α(Factory): UP"
+                            } else {
+                                "α(Factory): OUTAGE"
+                            },
+                            f_up,
+                            rgb(ZED_GREEN),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.factory_feeder_mains_up =
+                                !this.world.factory_feeder_mains_up;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            // Top-right: Bank East + Hospital
+            .child(
+                node_box(
+                    "s3-hosp",
+                    575.0,
+                    38.0,
+                    285.0,
+                    if h_up { rgb(ZED_GREEN) } else { rgb(ZED_AMBER) },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::EastSenseMains, false, cx);
+                }))
+                .child(node_header(
+                    "Bank East → Hospital",
+                    if h_up {
+                        "Senses mains LIVE — bank on standby"
+                    } else {
+                        "Senses OUTAGE — battery backup active"
+                    },
+                    None,
+                ))
+                .child(power_bar(
+                    m.hospital_drawn_watts,
+                    1000,
+                    if h_up { rgb(ZED_GREEN) } else { rgb(ZED_AMBER) },
+                    250.0,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(ZED_TEXT_MUTED))
+                        .child(if h_up {
+                            format!(
+                                "Hospital draws {}W directly from Mains",
+                                m.hospital_drawn_watts
+                            )
+                        } else {
+                            format!(
+                                "Bank East supplies {}W emergency AC",
+                                m.hospital_grant_watts
+                            )
+                        }),
+                ),
+            )
+            // Bottom-right: Factory
+            .child(
+                node_box(
+                    "s3-fac",
+                    575.0,
+                    205.0,
+                    285.0,
+                    if f_up {
+                        rgb(ZED_GREEN)
+                    } else {
+                        rgb(ZED_BORDER)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::FactoryDraw, false, cx);
+                }))
+                .child(node_header(
+                    "Factory Neighbor",
+                    "Independent feeder observer",
+                    None,
+                ))
+                .child(power_bar(
+                    m.factory_drawn_watts,
+                    1500,
+                    rgb(ZED_GREEN),
+                    250.0,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(ZED_TEXT_MUTED))
+                        .child(if f_up {
+                            format!("Draws {}W directly from Mains", m.factory_drawn_watts)
+                        } else {
+                            String::from("0W — feeder down")
+                        }),
+                ),
+            )
+    }
+
+    // ========================================================================
+    // STEP 4 · Emergent Supply, Priority & Failover
+    // ========================================================================
+
+    fn stage_4_emergent(&self, cx: &mut Context<Self>) -> Div {
+        let m = &self.snapshot.metrics;
+        let east_total = self.east_available_watts();
+        let strict_active = self.proposals.clinic_strict_800w && self.world.clinic_accepts_ui;
+
+        let mut wires = vec![
+            if m.hospital_grant_watts > 0 {
+                Wire::solid((325.0, 100.0), (575.0, 56.0), rgb(ZED_GREEN))
+            } else {
+                Wire::dotted((325.0, 100.0), (575.0, 56.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.clinic_grant_watts > 0 {
+                Wire::solid((325.0, 130.0), (575.0, 170.0), rgb(ZED_GREEN))
+            } else {
+                Wire::dotted((325.0, 130.0), (575.0, 170.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.clinic_aux_watts > 0 {
+                Wire::solid((325.0, 290.0), (575.0, 200.0), rgb(ZED_BLUE))
+            } else {
+                Wire::dotted((325.0, 290.0), (575.0, 200.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.lab_east_watts > 0 {
+                Wire::solid((325.0, 160.0), (575.0, 305.0), rgb(ZED_GREEN))
+            } else if m.lab_west_watts > 0 {
+                Wire::solid((325.0, 385.0), (575.0, 315.0), rgb(ZED_BLUE))
+            } else {
+                Wire::dotted((325.0, 385.0), (575.0, 315.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            Wire::dotted((325.0, 180.0), (575.0, 398.0), rgb(ZED_TEXT_SUBTLE)),
+        ];
+        if m.lab_east_watts > 0 && m.lab_west_watts > 0 {
+            wires.push(Wire::dotted((325.0, 385.0), (575.0, 315.0), rgb(ZED_BLUE)));
+        }
+
+        stage_frame(900.0, 445.0)
+            .child(wires_layer(wires))
+            // Bank East with direct cell & rating switches
+            .child(
+                node_box("s4-east", 25.0, 22.0, 300.0, rgb(ZED_AMBER), true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::EastGrantHospital, false, cx);
+                    }))
+                    .child(node_header(
+                        "Bank East (230V AC)",
+                        "Emergent from 48V cells (min 2)",
+                        Some((
+                            if east_total >= 1600 {
+                                "FULL"
+                            } else {
+                                "DEGRADED"
+                            },
+                            if east_total >= 1600 {
+                                rgb(ZED_GREEN).into()
+                            } else {
+                                rgb(ZED_AMBER).into()
+                            },
+                        )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                switch_pill(
+                                    "s4-c1",
+                                    "E1",
+                                    self.world.east_cell1_ok,
+                                    rgb(ZED_GREEN),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.world.east_cell1_ok = !this.world.east_cell1_ok;
+                                        this.recompute(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                switch_pill(
+                                    "s4-c2",
+                                    "E2",
+                                    self.world.east_cell2_ok,
+                                    rgb(ZED_GREEN),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.world.east_cell2_ok = !this.world.east_cell2_ok;
+                                        this.recompute(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                switch_pill(
+                                    "s4-c3",
+                                    "E3",
+                                    self.world.east_cell3_ok,
+                                    rgb(ZED_GREEN),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.world.east_cell3_ok = !this.world.east_cell3_ok;
+                                        this.recompute(cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        switch_pill(
+                            "s4-rating",
+                            if self.world.east_cell_watts == 800 {
+                                format!("Cell rating: 800W  ({east_total}W total)")
+                            } else {
+                                format!("Cell rating: 400W  ({east_total}W total)")
+                            },
+                            self.world.east_cell_watts == 800,
+                            rgb(ZED_AMBER),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.east_cell_watts = if this.world.east_cell_watts == 800 {
+                                400
+                            } else {
+                                800
+                            };
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            // Aux Bus
+            .child(
+                node_box("s4-aux", 25.0, 250.0, 300.0, rgb(ZED_BORDER_STRONG), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::AuxSupply, false, cx);
+                    }))
+                    .child(node_header(
+                        "Aux Bus",
+                        "500W residual backup → Clinic",
+                        Some((
+                            if m.clinic_aux_watts > 0 {
+                                "ACTIVE"
+                            } else {
+                                "IDLE"
+                            },
+                            if m.clinic_aux_watts > 0 {
+                                rgb(ZED_BLUE).into()
+                            } else {
+                                rgb(ZED_TEXT_SUBTLE).into()
+                            },
+                        )),
+                    )),
+            )
+            // Bank West
+            .child(
+                node_box("s4-west", 25.0, 345.0, 300.0, rgb(ZED_BORDER_STRONG), true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::WestGrantLab, false, cx);
+                    }))
+                    .child(node_header(
+                        "Bank West",
+                        "600W fallback → Lab",
+                        Some((
+                            if m.lab_west_watts > 0 { "500W" } else { "OFF" },
+                            if m.lab_west_watts > 0 {
+                                rgb(ZED_BLUE).into()
+                            } else {
+                                rgb(ZED_TEXT_SUBTLE).into()
+                            },
+                        )),
+                    )),
+            )
+            // Hospital (P1)
+            .child(
+                node_box("s4-hosp", 575.0, 15.0, 300.0, rgb(ZED_BORDER_STRONG), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::HospitalDraw, false, cx);
+                    }))
+                    .child(node_header(
+                        "Hospital ICU",
+                        "Priority 1 · wants 1000W",
+                        Some((
+                            if m.hospital_drawn_watts >= 1000 {
+                                "1000W"
+                            } else if m.hospital_drawn_watts > 0 {
+                                "PARTIAL"
+                            } else {
+                                "0W"
+                            },
+                            if m.hospital_drawn_watts >= 1000 {
+                                rgb(ZED_GREEN).into()
+                            } else if m.hospital_drawn_watts > 0 {
+                                rgb(ZED_AMBER).into()
+                            } else {
+                                rgb(ZED_RED).into()
+                            },
+                        )),
+                    ))
+                    .child(power_bar(
+                        m.hospital_drawn_watts,
+                        1000,
+                        if m.hospital_drawn_watts >= 1000 {
+                            rgb(ZED_GREEN)
+                        } else {
+                            rgb(ZED_AMBER)
+                        },
+                        266.0,
+                    )),
+            )
+            // Clinic (P2 + Strict Mode toggle)
+            .child(
+                node_box(
+                    "s4-clinic",
+                    575.0,
+                    112.0,
+                    300.0,
+                    if m.clinic_diesel_watts > 0 {
+                        rgb(ZED_AMBER)
+                    } else {
+                        rgb(ZED_BORDER_STRONG)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::ClinicDiesel, false, cx);
+                }))
+                .child(node_header(
+                    "Clinic",
+                    if m.clinic_diesel_watts > 0 {
+                        "Priority 2 · Local Diesel firing (800W)"
+                    } else if m.clinic_aux_watts > 0 {
+                        "Priority 2 · Partial bank + Aux deficit"
+                    } else {
+                        "Priority 2 · wants 800W"
+                    },
+                    None,
+                ))
+                .child(power_bar(
+                    m.clinic_drawn_watts
+                        .saturating_add(m.clinic_aux_watts)
+                        .saturating_add(m.clinic_diesel_watts),
+                    800,
+                    if m.clinic_diesel_watts > 0 {
+                        rgb(ZED_AMBER)
+                    } else {
+                        rgb(ZED_GREEN)
+                    },
+                    266.0,
+                ))
+                .child(
+                    switch_pill(
+                        "s4-strict",
+                        "UI `+`: Clinic strict 800W (Diesel)",
+                        strict_active,
+                        rgb(ZED_AMBER),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.proposals.clinic_strict_800w = !this.proposals.clinic_strict_800w;
+                        this.world.clinic_accepts_ui = true;
+                        this.recompute(cx);
+                    })),
+                ),
+            )
+            // Lab (P3)
+            .child(
+                node_box("s4-lab", 575.0, 260.0, 300.0, rgb(ZED_BORDER_STRONG), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::LabDraw, false, cx);
+                    }))
+                    .child(node_header(
+                        "Research Lab",
+                        if m.lab_east_watts > 0 {
+                            "Priority 3 · supplied by Bank East"
+                        } else if m.lab_west_watts > 0 {
+                            "Priority 3 · failed over to Bank West"
+                        } else {
+                            "Priority 3 · unpowered"
+                        },
+                        None,
+                    ))
+                    .child(power_bar(m.lab_drawn_watts, 500, rgb(ZED_BLUE), 266.0)),
+            )
+            // 12V Sensor (P0)
+            .child(
+                node_box("s4-dc", 575.0, 355.0, 300.0, rgb(ZED_BORDER), false)
+                    .opacity(0.65)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::DcSensorReq, false, cx);
+                    }))
+                    .child(node_header(
+                        "DC Sensor (P0 · 12V)",
+                        "Ignored by 230V AC inverter",
+                        Some((
+                            &format!("{}W", m.dc_grant_watts),
+                            rgb(ZED_TEXT_SUBTLE).into(),
+                        )),
+                    )),
+            )
+    }
+
+    // ========================================================================
+    // STEP 5 · Opaque Event Horizons (Law II)
+    // ========================================================================
+
+    fn stage_5_opaque(&self, cx: &mut Context<Self>) -> Div {
+        let opaque = self.world.bank_east_opaque;
+        let m = &self.snapshot.metrics;
+
+        let w_surface = Wire::solid((465.0, 120.0), (615.0, 145.0), rgb(ZED_GREEN)).with_width(2.5);
+        let w_pierce = if opaque {
+            Wire::dashed((615.0, 225.0), (470.0, 225.0), rgb(ZED_RED)).with_blocked_mark()
+        } else {
+            Wire::solid((395.0, 225.0), (615.0, 225.0), rgb(ZED_RED)).with_width(2.6)
+        };
+
+        let mut bank_frame = div()
+            .id("s5-bank-frame")
+            .absolute()
+            .left(px(35.0))
+            .top(px(32.0))
+            .w(px(430.0))
+            .h(px(310.0))
+            .p_4()
+            .rounded(px(10.0))
+            .bg(rgb(ZED_PANEL))
+            .border_2()
+            .border_dashed()
+            .border_color(if opaque { rgb(ZED_AMBER) } else { rgb(ZED_RED) })
             .flex()
             .flex_col()
             .gap_3()
@@ -365,506 +1402,1242 @@ impl MicrogridStudio {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child("INTERACTIVE TUTORIAL"),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ZED_TEXT))
+                                    .child("Bank East · Superagent"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(ZED_TEXT_MUTED))
+                                    .child("Surface offers 230V AC · Interior holds 48V cells"),
+                            ),
                     )
+                    .child(
+                        switch_pill(
+                            "s5-wall-sw",
+                            if opaque { "OPAQUE" } else { "TRANSPARENT" },
+                            opaque,
+                            if opaque { rgb(ZED_AMBER) } else { rgb(ZED_RED) },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.bank_east_opaque = !this.world.bank_east_opaque;
+                            this.recompute(cx);
+                        })),
+                    ),
+            );
+
+        if opaque && !self.xray_enabled {
+            bank_frame = bank_frame.child(
+                div()
+                    .flex_1()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_CHROME))
+                    .border_1()
+                    .border_color(rgb(ZED_BORDER))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(tag("can_observe(ui_console, interior) == false", rgb(ZED_AMBER)))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .text_center()
+                            .child("3 interior 48V cells are sealed behind Bank East's opaque boundary—even this UI cannot observe them."),
+                    )
+                    .child(
+                        ghost_button("s5-xray", "Peek via directory_of X-Ray", false, rgb(ZED_PURPLE))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.xray_enabled = true;
+                                this.recompute(cx);
+                            })),
+                    ),
+            );
+        } else {
+            bank_frame = bank_frame.child(
+                div()
+                    .flex_1()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_CHROME))
+                    .border_1()
+                    .border_color(if opaque {
+                        rgb(ZED_PURPLE)
+                    } else {
+                        rgb(ZED_RED)
+                    })
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(tag(
+                                if opaque {
+                                    "directory_of X-Ray (UI runtime still blind)"
+                                } else {
+                                    "Wall open · direct interior visibility"
+                                },
+                                if opaque {
+                                    rgb(ZED_PURPLE)
+                                } else {
+                                    rgb(ZED_RED)
+                                },
+                            ))
+                            .when(opaque, |el| {
+                                el.child(
+                                    ghost_button(
+                                        "s5-close-xray",
+                                        "Hide",
+                                        false,
+                                        rgb(ZED_TEXT_MUTED),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.xray_enabled = false;
+                                            this.recompute(cx);
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .child(cell_row(
+                        "EastCell 1",
+                        "48V DC · 800W",
+                        !opaque && m.pierce_drawn_watts > 0,
+                    ))
+                    .child(cell_row("EastCell 2", "48V DC · 800W", false))
+                    .child(cell_row("EastCell 3", "48V DC · 800W", false)),
+            );
+        }
+
+        stage_frame(900.0, 370.0)
+            .child(wires_layer(vec![w_surface, w_pierce]))
+            .child(wire_label(
+                540.0,
+                112.0,
+                115.0,
+                "230V · 1000W",
+                rgb(ZED_GREEN),
+            ))
+            .child(wire_label(
+                540.0,
+                252.0,
+                135.0,
+                if opaque {
+                    "48V tap BLOCKED"
+                } else {
+                    "48V BREACH · 500W"
+                },
+                rgb(ZED_RED),
+            ))
+            .child(bank_frame)
+            .child(
+                node_box(
+                    "s5-hosp",
+                    615.0,
+                    108.0,
+                    250.0,
+                    if opaque {
+                        rgb(ZED_BORDER_STRONG)
+                    } else {
+                        rgb(ZED_RED)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::HospitalPierceCell1, false, cx);
+                }))
+                .child(node_header("Hospital ICU", "External peer", None))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(ZED_TEXT_MUTED))
+                                .child("Surface 230V"),
+                        )
+                        .child(tag(format!("{}W", m.hospital_drawn_watts), rgb(ZED_GREEN))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(ZED_TEXT_MUTED))
+                                .child("Direct 48V tap"),
+                        )
+                        .child(tag(
+                            if opaque {
+                                String::from("BLOCKED")
+                            } else {
+                                format!("{}W", m.pierce_drawn_watts)
+                            },
+                            rgb(ZED_RED),
+                        )),
+                ),
+            )
+    }
+
+    // ========================================================================
+    // STEP 6 · Target vs Scope & Decoupled UI
+    // ========================================================================
+
+    fn stage_6_scope(&self, cx: &mut Context<Self>) -> Div {
+        let ui_in_scope = self.world.ui_in_bank_east_scope;
+        let m = &self.snapshot.metrics;
+
+        let wires = vec![
+            Wire::solid((285.0, 165.0), (555.0, 72.0), rgb(ZED_GREEN)).with_width(2.5),
+            Wire::dotted((285.0, 185.0), (555.0, 185.0), rgb(ZED_BLUE)),
+            Wire::dashed((555.0, 212.0), (292.0, 212.0), rgb(ZED_RED)).with_blocked_mark(),
+            if ui_in_scope {
+                Wire::dotted((285.0, 205.0), (555.0, 315.0), rgb(ZED_BLUE))
+            } else {
+                Wire::dashed((285.0, 205.0), (555.0, 315.0), rgb(ZED_TEXT_SUBTLE))
+            },
+        ];
+
+        stage_frame(900.0, 395.0)
+            .child(wires_layer(wires))
+            .child(wire_label(
+                420.0,
+                96.0,
+                130.0,
+                "in target · 1000W",
+                rgb(ZED_GREEN),
+            ))
+            .child(wire_label(
+                420.0,
+                173.0,
+                145.0,
+                "scope only · witness",
+                rgb(ZED_BLUE),
+            ))
+            .child(wire_label(
+                420.0,
+                228.0,
+                155.0,
+                "hijack BLOCKED (0W)",
+                rgb(ZED_RED),
+            ))
+            // Bank East (respecting UiConsole's actual can_observe!)
+            .child(
+                node_box(
+                    "s6-bank",
+                    40.0,
+                    125.0,
+                    245.0,
+                    if ui_in_scope {
+                        rgb(ZED_BLUE)
+                    } else {
+                        rgb(ZED_BORDER)
+                    },
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::EastGrantHospital, false, cx);
+                }))
+                .child(node_header("Bank East", "Power grant promiser", None))
+                .child(if self.is_observed(PromiseKey::EastGrantHospital) {
+                    tag(
+                        format!("Observed: +{}W grant", m.hospital_grant_watts),
+                        rgb(ZED_GREEN),
+                    )
+                } else {
+                    tag("OUT OF SCOPE (UI blind)", rgb(ZED_TEXT_MUTED))
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(ZED_TEXT_SUBTLE))
+                        .child("target = {Hospital} · scope adds silent listeners"),
+                ),
+            )
+            // Hospital (in target)
+            .child(
+                node_box("s6-hosp", 555.0, 24.0, 305.0, rgb(ZED_GREEN), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::HospitalDraw, false, cx);
+                    }))
+                    .child(node_header(
+                        "Hospital ICU",
+                        "In target — can bind & draw",
+                        Some(("1000W", rgb(ZED_GREEN).into())),
+                    ))
+                    .child(power_bar(
+                        m.hospital_drawn_watts,
+                        1000,
+                        rgb(ZED_GREEN),
+                        270.0,
+                    )),
+            )
+            // Site Auditor (in scope \ target)
+            .child(
+                node_box(
+                    "s6-auditor",
+                    555.0,
+                    142.0,
+                    305.0,
+                    rgb(ZED_BORDER_STRONG),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::AuditorHijack, false, cx);
+                }))
+                .child(node_header(
+                    "Site Auditor",
+                    "In scope \\ target — passive witness",
+                    Some((
+                        &format!("{}W hijack", m.hijack_drawn_watts),
+                        rgb(ZED_RED).into(),
+                    )),
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(ZED_BLUE))
+                        .child(format!(
+                            "Passively observes {}W of active grants",
+                            m.auditor_witnessed_watts
+                        )),
+                ),
+            )
+            // UiConsole (with scope decoupling switch!)
+            .child(
+                node_box(
+                    "s6-ui",
+                    555.0,
+                    264.0,
+                    305.0,
+                    if ui_in_scope {
+                        rgb(ZED_BLUE)
+                    } else {
+                        rgb(ZED_BORDER)
+                    },
+                    false,
+                )
+                .child(node_header(
+                    "UiConsole (This App)",
+                    "Also just a peer in scope \\ target",
+                    None,
+                ))
+                .child(
+                    switch_pill(
+                        "s6-scope-sw",
+                        "BankEast includes UiConsole in scope",
+                        ui_in_scope,
+                        rgb(ZED_BLUE),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.ui_in_bank_east_scope = !this.world.ui_in_bank_east_scope;
+                        this.recompute(cx);
+                    })),
+                ),
+            )
+    }
+
+    // ========================================================================
+    // STEP 7 · Semantic Spacetime γ(3,4) & Causal Light Cones (J⁻ / J⁺)
+    // ========================================================================
+
+    fn stage_7_cones(&self, cx: &mut Context<Self>) -> Div {
+        let m = &self.snapshot.metrics;
+        let wire_color = |src: PromiseKey, dst: PromiseKey| -> (Hsla, f32) {
+            let cs = self.cone_of(src);
+            let cd = self.cone_of(dst);
+            if matches!(
+                (cs, cd),
+                (
+                    ConeRelation::ReverseCause,
+                    ConeRelation::ReverseCause | ConeRelation::Selected
+                )
+            ) {
+                (rgb(ZED_AMBER).into(), 2.4)
+            } else if matches!(
+                (cs, cd),
+                (
+                    ConeRelation::Selected | ConeRelation::ForwardEffect,
+                    ConeRelation::ForwardEffect
+                )
+            ) {
+                (rgb(ZED_PURPLE).into(), 2.4)
+            } else {
+                (Hsla::from(rgb(ZED_TEXT_SUBTLE)).opacity(0.32), 1.4)
+            }
+        };
+
+        let edge_pairs = [
+            (
+                PromiseKey::MainsSupply,
+                (185.0, 52.0),
+                PromiseKey::EastSenseMains,
+                (240.0, 52.0),
+            ),
+            (
+                PromiseKey::EastCell2Power,
+                (185.0, 152.0),
+                PromiseKey::EastGrantClinic,
+                (240.0, 152.0),
+            ),
+            (
+                PromiseKey::EastSenseMains,
+                (415.0, 62.0),
+                PromiseKey::EastGrantClinic,
+                (240.0, 142.0),
+            ),
+            (
+                PromiseKey::EastGrantClinic,
+                (415.0, 152.0),
+                PromiseKey::ClinicDraw,
+                (475.0, 152.0),
+            ),
+            (
+                PromiseKey::AuxSupply,
+                (415.0, 252.0),
+                PromiseKey::ClinicAux,
+                (705.0, 118.0),
+            ),
+            (
+                PromiseKey::ClinicDraw,
+                (645.0, 138.0),
+                PromiseKey::ClinicAux,
+                (705.0, 108.0),
+            ),
+            (
+                PromiseKey::ClinicDraw,
+                (645.0, 166.0),
+                PromiseKey::ClinicDiesel,
+                (705.0, 212.0),
+            ),
+            (
+                PromiseKey::WestCell1Power,
+                (185.0, 355.0),
+                PromiseKey::WestGrantLab,
+                (240.0, 355.0),
+            ),
+            (
+                PromiseKey::WestGrantLab,
+                (415.0, 355.0),
+                PromiseKey::LabDraw,
+                (475.0, 355.0),
+            ),
+            (
+                PromiseKey::MainsSupply,
+                (185.0, 66.0),
+                PromiseKey::FactoryDraw,
+                (475.0, 265.0),
+            ),
+        ];
+
+        let wires = edge_pairs
+            .into_iter()
+            .map(|(s, p0, d, p1)| {
+                let (col, w) = wire_color(s, d);
+                Wire::solid(p0, p1, col).with_width(w)
+            })
+            .collect();
+
+        stage_frame(900.0, 420.0)
+            .child(wires_layer(wires))
+            // Col 1
+            .child(self.cone_node(
+                (20.0, 20.0, 165.0),
+                PromiseKey::MainsSupply,
+                "Mains",
+                "230V · 5000W",
+                cx,
+            ))
+            .child(self.cone_node(
+                (20.0, 120.0, 165.0),
+                PromiseKey::EastCell2Power,
+                "East Cells",
+                "48V · 1600W",
+                cx,
+            ))
+            .child(self.cone_node(
+                (20.0, 302.0, 165.0),
+                PromiseKey::WestCell1Power,
+                "WestCell 1",
+                if self.world.west_cell1_ok {
+                    "600W · OK"
+                } else {
+                    "FAULT"
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(20.0))
+                    .top(px(368.0))
+                    .w(px(165.0))
+                    .child(
+                        switch_pill(
+                            "s7-west-sw",
+                            "Perturb W1",
+                            self.world.west_cell1_ok,
+                            rgb(ZED_BLUE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.west_cell1_ok = !this.world.west_cell1_ok;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            // Col 2
+            .child(self.cone_node(
+                (240.0, 20.0, 175.0),
+                PromiseKey::EastSenseMains,
+                "BankEast −sense",
+                "mains out",
+                cx,
+            ))
+            .child(self.cone_node(
+                (240.0, 120.0, 175.0),
+                PromiseKey::EastGrantClinic,
+                "BankEast +grant",
+                &format!("Clinic {}W", m.clinic_grant_watts),
+                cx,
+            ))
+            .child(self.cone_node(
+                (240.0, 220.0, 175.0),
+                PromiseKey::AuxSupply,
+                "Aux Bus",
+                "500W supply",
+                cx,
+            ))
+            .child(self.cone_node(
+                (240.0, 322.0, 175.0),
+                PromiseKey::WestGrantLab,
+                "BankWest +grant",
+                &format!("Lab {}W", m.lab_west_watts),
+                cx,
+            ))
+            // Col 3
+            .child(self.cone_node(
+                (475.0, 120.0, 170.0),
+                PromiseKey::ClinicDraw,
+                "Clinic −draw",
+                &format!("{}W primary", m.clinic_drawn_watts),
+                cx,
+            ))
+            .child(self.cone_node(
+                (475.0, 210.0, 170.0),
+                PromiseKey::FactoryDraw,
+                "Factory −draw",
+                &format!("{}W", m.factory_drawn_watts),
+                cx,
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(475.0))
+                    .top(px(276.0))
+                    .w(px(170.0))
+                    .child(
+                        switch_pill(
+                            "s7-fac-sw",
+                            "Perturb Factory",
+                            self.world.factory_feeder_mains_up,
+                            rgb(ZED_BLUE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.factory_feeder_mains_up =
+                                !this.world.factory_feeder_mains_up;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            .child(self.cone_node(
+                (475.0, 322.0, 170.0),
+                PromiseKey::LabDraw,
+                "Lab −draw",
+                &format!("{}W", m.lab_drawn_watts),
+                cx,
+            ))
+            // Col 4
+            .child(self.cone_node(
+                (705.0, 75.0, 175.0),
+                PromiseKey::ClinicAux,
+                "Clinic −aux",
+                &format!("+{}W residual", m.clinic_aux_watts),
+                cx,
+            ))
+            .child(self.cone_node(
+                (705.0, 180.0, 175.0),
+                PromiseKey::ClinicDiesel,
+                "Clinic +diesel",
+                if m.clinic_diesel_watts > 0 {
+                    "800W ON"
+                } else {
+                    "standby"
+                },
+                cx,
+            ))
+    }
+
+    fn cone_node(
+        &self,
+        rect: (f32, f32, f32),
+        key: PromiseKey,
+        title: &'static str,
+        subtitle: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (x, y, w) = rect;
+        let cone = self.cone_of(key);
+        let (border, pill): (Hsla, Option<(&'static str, Hsla)>) = match cone {
+            ConeRelation::Selected => (rgb(ZED_BLUE).into(), Some(("SEL", rgb(ZED_BLUE).into()))),
+            ConeRelation::ReverseCause => {
+                (rgb(ZED_AMBER).into(), Some(("J⁻", rgb(ZED_AMBER).into())))
+            }
+            ConeRelation::ForwardEffect => {
+                (rgb(ZED_PURPLE).into(), Some(("J⁺", rgb(ZED_PURPLE).into())))
+            }
+            ConeRelation::Outside | ConeRelation::NoneSelected => (rgb(ZED_BORDER).into(), None),
+        };
+        let dimmed = cone == ConeRelation::Outside;
+
+        div()
+            .id(("cone-node", key.index()))
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .bg(rgb(ZED_SURFACE))
+            .border_1()
+            .when(cone == ConeRelation::Selected, gpui::Styled::border_2)
+            .border_color(border)
+            .hover(|s| s.bg(rgb(ZED_SURFACE_HOVER)))
+            .when(dimmed, |el| el.opacity(0.35))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ZED_TEXT))
+                            .child(title),
+                    )
+                    .when_some(pill, |el, (txt, col)| el.child(tag(txt, col))),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(ZED_TEXT_MUTED))
+                    .child(subtitle.to_owned()),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_and_inspect(key, false, cx);
+            }))
+    }
+
+    // ========================================================================
+    // STEP 8 · Full Interactive Microgrid Sandbox
+    // ========================================================================
+
+    fn stage_8_sandbox(&self, cx: &mut Context<Self>) -> Div {
+        let m = &self.snapshot.metrics;
+        let wires = vec![
+            if self.world.hospital_feeder_mains_up {
+                Wire::solid((215.0, 70.0), (305.0, 120.0), rgb(ZED_GREEN))
+            } else {
+                Wire::dashed((215.0, 70.0), (305.0, 120.0), rgb(ZED_RED))
+            },
+            if self.world.factory_feeder_mains_up {
+                Wire::solid((215.0, 82.0), (635.0, 390.0), rgb(ZED_GREEN))
+            } else {
+                Wire::dotted((215.0, 82.0), (635.0, 390.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if self.snapshot.shed_status == ProposalStatus::BilaterallyBound {
+                Wire::solid((215.0, 215.0), (635.0, 58.0), rgb(ZED_BLUE))
+            } else if self.proposals.shed_hospital_600w {
+                Wire::dashed((215.0, 215.0), (635.0, 58.0), rgb(ZED_AMBER))
+            } else {
+                Wire::dotted((215.0, 215.0), (635.0, 58.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.hospital_grant_watts > 0 {
+                Wire::solid((555.0, 95.0), (635.0, 72.0), rgb(ZED_GREEN))
+            } else {
+                Wire::dotted((555.0, 95.0), (635.0, 72.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.clinic_grant_watts > 0 {
+                Wire::solid((555.0, 155.0), (635.0, 180.0), rgb(ZED_GREEN))
+            } else {
+                Wire::dotted((555.0, 155.0), (635.0, 180.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.clinic_aux_watts > 0 {
+                Wire::solid((215.0, 375.0), (635.0, 200.0), rgb(ZED_BLUE))
+            } else {
+                Wire::dotted((215.0, 375.0), (635.0, 200.0), rgb(ZED_TEXT_SUBTLE))
+            },
+            if m.lab_west_watts > 0 {
+                Wire::solid((555.0, 365.0), (635.0, 295.0), rgb(ZED_BLUE))
+            } else {
+                Wire::dotted((555.0, 365.0), (635.0, 295.0), rgb(ZED_TEXT_SUBTLE))
+            },
+        ];
+
+        stage_frame(900.0, 455.0)
+            .child(wires_layer(wires))
+            // Col 1: Mains, UiConsole, Aux
+            .child(
+                node_box("s8-mains", 15.0, 20.0, 200.0, rgb(ZED_BORDER_STRONG), false)
+                    .child(node_header("Mains (5000W)", "Split feeders", None))
+                    .child(
+                        switch_pill(
+                            "s8-mh",
+                            "Hospital feeder",
+                            self.world.hospital_feeder_mains_up,
+                            rgb(ZED_GREEN),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.hospital_feeder_mains_up =
+                                !this.world.hospital_feeder_mains_up;
+                            this.recompute(cx);
+                        })),
+                    )
+                    .child(
+                        switch_pill(
+                            "s8-mf",
+                            "Factory feeder",
+                            self.world.factory_feeder_mains_up,
+                            rgb(ZED_GREEN),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.factory_feeder_mains_up =
+                                !this.world.factory_feeder_mains_up;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            .child(
+                node_box("s8-ui", 15.0, 165.0, 200.0, rgb(ZED_BLUE), false)
+                    .child(node_header("UiConsole", "This app (agent)", None))
+                    .child(
+                        switch_pill(
+                            "s8-sh",
+                            "+Shed Hospital",
+                            self.proposals.shed_hospital_600w,
+                            rgb(ZED_BLUE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.proposals.shed_hospital_600w = !this.proposals.shed_hospital_600w;
+                            this.recompute(cx);
+                        })),
+                    )
+                    .child(
+                        switch_pill(
+                            "s8-sc",
+                            "+Strict Clinic",
+                            self.proposals.clinic_strict_800w,
+                            rgb(ZED_BLUE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.proposals.clinic_strict_800w = !this.proposals.clinic_strict_800w;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            .child(
+                node_box("s8-aux", 15.0, 330.0, 200.0, rgb(ZED_BORDER_STRONG), false).child(
+                    node_header(
+                        "Aux Bus",
+                        "500W → Clinic",
+                        Some((
+                            if m.clinic_aux_watts > 0 {
+                                "ACTIVE"
+                            } else {
+                                "IDLE"
+                            },
+                            rgb(ZED_BLUE).into(),
+                        )),
+                    ),
+                ),
+            )
+            // Col 2: Bank East + Bank West
+            .child(
+                node_box(
+                    "s8-east",
+                    305.0,
+                    20.0,
+                    250.0,
+                    if self.world.bank_east_opaque {
+                        rgb(ZED_AMBER)
+                    } else {
+                        rgb(ZED_RED)
+                    },
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::EastGrantHospital, false, cx);
+                }))
+                .child(node_header(
+                    "Bank East",
+                    if self.is_observed(PromiseKey::EastGrantHospital) {
+                        "230V inverter · 48V cells"
+                    } else {
+                        "OUT OF SCOPE (UI blind)"
+                    },
+                    None,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(5.0))
+                        .child(
+                            switch_pill("s8-e1", "E1", self.world.east_cell1_ok, rgb(ZED_GREEN))
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.world.east_cell1_ok = !this.world.east_cell1_ok;
+                                    this.recompute(cx);
+                                })),
+                        )
+                        .child(
+                            switch_pill("s8-e2", "E2", self.world.east_cell2_ok, rgb(ZED_GREEN))
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.world.east_cell2_ok = !this.world.east_cell2_ok;
+                                    this.recompute(cx);
+                                })),
+                        )
+                        .child(
+                            switch_pill("s8-e3", "E3", self.world.east_cell3_ok, rgb(ZED_GREEN))
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.world.east_cell3_ok = !this.world.east_cell3_ok;
+                                    this.recompute(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    switch_pill(
+                        "s8-op",
+                        if self.world.bank_east_opaque {
+                            "Wall: OPAQUE"
+                        } else {
+                            "Wall: OPEN"
+                        },
+                        self.world.bank_east_opaque,
+                        rgb(ZED_AMBER),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.bank_east_opaque = !this.world.bank_east_opaque;
+                        this.recompute(cx);
+                    })),
+                )
+                .child(
+                    switch_pill(
+                        "s8-ui-sc",
+                        "UI in scope",
+                        self.world.ui_in_bank_east_scope,
+                        rgb(ZED_BLUE),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.ui_in_bank_east_scope = !this.world.ui_in_bank_east_scope;
+                        this.recompute(cx);
+                    })),
+                )
+                .child(
+                    switch_pill(
+                        "s8-deg",
+                        if self.world.east_cell_watts == 800 {
+                            "Cells: 800W"
+                        } else {
+                            "Cells: 400W"
+                        },
+                        self.world.east_cell_watts == 800,
+                        rgb(ZED_AMBER),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.east_cell_watts = if this.world.east_cell_watts == 800 {
+                            400
+                        } else {
+                            800
+                        };
+                        this.recompute(cx);
+                    })),
+                ),
+            )
+            .child(
+                node_box("s8-west", 305.0, 320.0, 250.0, rgb(ZED_BORDER_STRONG), true)
+                    .child(node_header("Bank West", "Opaque fallback → Lab", None))
+                    .child(
+                        switch_pill(
+                            "s8-w1",
+                            "WestCell 1 (600W)",
+                            self.world.west_cell1_ok,
+                            rgb(ZED_BLUE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.west_cell1_ok = !this.world.west_cell1_ok;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            // Col 3: Loads
+            .child(
+                node_box("s8-hosp", 635.0, 20.0, 250.0, rgb(ZED_BORDER_STRONG), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::HospitalDraw, false, cx);
+                    }))
+                    .child(node_header(
+                        "Hospital ICU (P1)",
+                        &format!("{}/{}W", m.hospital_drawn_watts, m.hospital_req_watts),
+                        None,
+                    ))
+                    .child(power_bar(
+                        m.hospital_drawn_watts,
+                        1000,
+                        rgb(ZED_GREEN),
+                        216.0,
+                    ))
+                    .child(
+                        switch_pill(
+                            "s8-ha",
+                            "Accept UI (−)",
+                            self.world.hospital_accepts_ui,
+                            rgb(ZED_GREEN),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.hospital_accepts_ui = !this.world.hospital_accepts_ui;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+            .child(
+                node_box(
+                    "s8-clinic",
+                    635.0,
+                    145.0,
+                    250.0,
+                    rgb(ZED_BORDER_STRONG),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::ClinicDraw, false, cx);
+                }))
+                .child(node_header(
+                    "Clinic (P2)",
+                    &if m.clinic_diesel_watts > 0 {
+                        format!("DIESEL {}W", m.clinic_diesel_watts)
+                    } else if m.clinic_aux_watts > 0 {
+                        format!("{}W + {}W Aux", m.clinic_drawn_watts, m.clinic_aux_watts)
+                    } else {
+                        format!("{}W", m.clinic_drawn_watts)
+                    },
+                    None,
+                ))
+                .child(power_bar(
+                    m.clinic_drawn_watts
+                        .saturating_add(m.clinic_aux_watts)
+                        .saturating_add(m.clinic_diesel_watts),
+                    800,
+                    if m.clinic_diesel_watts > 0 {
+                        rgb(ZED_AMBER)
+                    } else {
+                        rgb(ZED_GREEN)
+                    },
+                    216.0,
+                )),
+            )
+            .child(
+                node_box("s8-lab", 635.0, 252.0, 250.0, rgb(ZED_BORDER_STRONG), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::LabDraw, false, cx);
+                    }))
+                    .child(node_header(
+                        "Research Lab (P3)",
+                        &format!("{}W drawn", m.lab_drawn_watts),
+                        None,
+                    ))
+                    .child(power_bar(m.lab_drawn_watts, 500, rgb(ZED_BLUE), 216.0)),
+            )
+            .child(
+                node_box("s8-fac", 635.0, 355.0, 250.0, rgb(ZED_BORDER_STRONG), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::FactoryDraw, false, cx);
+                    }))
+                    .child(node_header(
+                        "Factory + Auditor",
+                        &format!(
+                            "Factory {}W · Witnessed {}W",
+                            m.factory_drawn_watts, m.auditor_witnessed_watts
+                        ),
+                        None,
+                    )),
+            )
+    }
+
+    fn east_available_watts(&self) -> u32 {
+        let count = usize::from(self.world.east_cell1_ok)
+            .saturating_add(usize::from(self.world.east_cell2_ok))
+            .saturating_add(usize::from(self.world.east_cell3_ok));
+        if count < 2 {
+            0
+        } else {
+            let c_u32 = u32::try_from(count).unwrap_or(0);
+            c_u32.saturating_mul(self.world.east_cell_watts)
+        }
+    }
+
+    // ========================================================================
+    // Optional Collapsible Right Inspector Drawer (CLOSED by default!)
+    // ========================================================================
+
+    fn render_inspector_drawer(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .w(px(360.0))
+            .h_full()
+            .bg(rgb(ZED_PANEL))
+            .border_l_1()
+            .border_color(rgb(ZED_BORDER))
+            .flex()
+            .flex_col()
+            // Drawer tab strip
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(ZED_CHROME))
+                    .border_b_1()
+                    .border_color(rgb(ZED_BORDER))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap_1()
-                            .child(small_nav_btn("prev-ch", "← Prev").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.step_chapter(false, cx);
-                                },
-                            )))
-                            .child(small_nav_btn("next-ch", "Next →").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.step_chapter(true, cx);
-                                },
-                            ))),
-                    ),
-            )
-            // Chapter selector list
-            .child(div().flex().flex_col().gap(px(4.0)).children(
-                ChapterId::ALL.into_iter().enumerate().map(|(ix, ch)| {
-                    let active = ch == self.chapter;
-                    div()
-                        .id(("ch-tab", ix))
-                        .px_2()
-                        .py(px(6.0))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if active {
-                            rgb(ACCENT_CYAN)
-                        } else {
-                            rgb(BORDER_SUBTLE)
-                        })
-                        .bg(if active {
-                            rgba(0x22d3_ee1c)
-                        } else {
-                            rgb(BG_CARD)
-                        })
-                        .hover(|s| s.bg(rgb(BG_CHIP_HOVER)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if active {
-                                    rgb(ACCENT_CYAN)
-                                } else {
-                                    rgb(TEXT_MUTED)
-                                })
-                                .child(ch.number()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active {
-                                    rgb(TEXT_PRIMARY)
-                                } else {
-                                    rgb(TEXT_SECONDARY)
-                                })
-                                .child(ch.short_title()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_chapter(ch, cx);
-                        }))
-                }),
-            ))
-            // Active chapter philosophy card
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(BG_CARD))
-                    .border_1()
-                    .border_color(rgb(BORDER_STRONG))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(self.chapter.headline()),
-                    )
-                    .child(badge(
-                        self.chapter.formal_law(),
-                        rgba(0xc084_fc1e),
-                        rgb(ACCENT_VIOLET),
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(self.chapter.philosophy()),
-                    )
-                    .child(
-                        div()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ACCENT_SKY))
-                                    .child("In Baugr Code"),
+                                ghost_button(
+                                    "tab-promise",
+                                    "Promise",
+                                    self.inspector_tab == InspectorTab::Promise,
+                                    rgb(ZED_BLUE),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.inspector_tab = InspectorTab::Promise;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(self.chapter.in_practice()),
+                                ghost_button(
+                                    "tab-lint",
+                                    if self.snapshot.lint_entries.is_empty() {
+                                        "Lint & SST"
+                                    } else {
+                                        "Lint (!)"
+                                    },
+                                    self.inspector_tab == InspectorTab::LintAndSst,
+                                    if self.snapshot.lint_entries.is_empty() {
+                                        rgb(ZED_PURPLE)
+                                    } else {
+                                        rgb(ZED_RED)
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.inspector_tab = InspectorTab::LintAndSst;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ghost_button(
+                                    "tab-ui",
+                                    "UI Agent",
+                                    self.inspector_tab == InspectorTab::UiAgent,
+                                    rgb(ZED_GREEN),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.inspector_tab = InspectorTab::UiAgent;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
+                    )
+                    .child(
+                        ghost_button("close-insp", "✕", false, rgb(ZED_TEXT_MUTED)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.inspector_open = false;
+                                cx.notify();
+                            }),
+                        ),
                     ),
             )
-            // Live reactive banner
+            // Scrollable drawer body
             .child(
                 div()
+                    .id("inspector-body")
+                    .flex_1()
+                    .overflow_y_scroll()
                     .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(if goal_hit {
-                        rgb(ACCENT_EMERALD)
-                    } else {
-                        rgb(ACCENT_AMBER)
-                    })
-                    .bg(if goal_hit {
-                        rgba(0x34d3_9918)
-                    } else {
-                        rgba(0xfbbf_2418)
-                    })
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if goal_hit {
-                                rgb(ACCENT_EMERALD)
-                            } else {
-                                rgb(ACCENT_AMBER)
-                            })
-                            .child(if goal_hit {
-                                "LIVE DISCOVERY CONFIRMED"
-                            } else {
-                                "WHAT'S HAPPENING RIGHT NOW"
-                            }),
-                    )
-                    .child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).child(insight)),
-            )
-            // Interactive checklist
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(BG_CARD))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child("TRY THIS"),
-                    )
-                    .children(checklist.into_iter().map(|(done, label)| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if done {
-                                        rgb(ACCENT_EMERALD)
-                                    } else {
-                                        rgb(TEXT_MUTED)
-                                    })
-                                    .child(if done { "✓" } else { "○" }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if done {
-                                        rgb(TEXT_PRIMARY)
-                                    } else {
-                                        rgb(TEXT_SECONDARY)
-                                    })
-                                    .child(label),
-                            )
-                    })),
+                    .gap_3()
+                    .child(match self.inspector_tab {
+                        InspectorTab::Promise => self.render_promise_tab(cx),
+                        InspectorTab::LintAndSst => self.render_lint_tab(cx),
+                        InspectorTab::UiAgent => self.render_ui_agent_tab(cx),
+                    }),
             )
     }
 
-    // ========================================================================
-    // Center Stage: Live Microgrid Promise Topology (Filtered by UiConsole!)
-    // ========================================================================
+    fn render_promise_tab(&self, cx: &mut Context<Self>) -> Div {
+        let mut root = div().flex().flex_col().gap_3();
 
-    fn render_topology_canvas(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id("topology-canvas")
-            .flex_1()
-            .h_full()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_4()
-            // Legend & click hint
-            .child(
+        if let Some(sel_key) = self.snapshot.selected
+            && let Some(card) = self.snapshot.cards.get(&sel_key)
+        {
+            let vis_text = match &card.visibility {
+                EpistemicView::Observed { value_badge, .. } => {
+                    format!("can_observe = true · {value_badge}")
+                }
+                EpistemicView::BehindOpaqueWall { wall, .. } => {
+                    format!("can_observe = false (behind {})", wall.label())
+                }
+                EpistemicView::OutOfScope => String::from("can_observe = false (out of scope)"),
+            };
+
+            root = root.child(
                 div()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(BG_PANEL))
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_SURFACE))
                     .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(ZED_BORDER_STRONG))
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child("Click any promise chip to trace its Semantic Spacetime causal light cone (J⁻ causes & J⁺ effects)"),
-                    )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .child(badge("+ Offer", rgba(0x34d3_9922), rgb(ACCENT_EMERALD)))
-                            .child(badge("- Accept", rgba(0x38bd_f822), rgb(ACCENT_SKY)))
-                            .child(badge("J⁻ Cause", rgba(0xfbbf_2422), rgb(ACCENT_AMBER)))
-                            .child(badge("J⁺ Effect", rgba(0xc084_fc22), rgb(ACCENT_VIOLET))),
-                    ),
-            )
-            // Tier 0: Upstream Supplies + UiConsole Agent
-            .child(section_label(
-                "TIER 0 · UPSTREAM SUPPLIES & UI AGENT (MERGED VIA graph.merge)",
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap_3()
-                    .child(self.render_agent_card(
-                        Agent::Mains,
-                        "230V utility feeder · assessed locally per observer",
-                        false,
-                        cx,
-                    ))
-                    .child(self.render_agent_card(
-                        Agent::Aux,
-                        "230V / 500W secondary bus targeting Clinic",
-                        false,
-                        cx,
-                    ))
-                    .child(self.render_ui_agent_card(cx)),
-            )
-            // Tier 1: Opaque Superagents (BankEast & BankWest)
-            .child(section_label(
-                "TIER 1 · SUPERAGENTS & OPAQUE EVENT HORIZONS (inBoundary EMERGENCE)",
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap_3()
-                    .child(self.render_superagent_bank(
-                        Agent::BankEast,
-                        &[Agent::EastCell1, Agent::EastCell2, Agent::EastCell3],
-                        self.world.bank_east_opaque,
-                        &self.snapshot.east_dir,
-                        cx,
-                    ))
-                    .child(self.render_superagent_bank(
-                        Agent::BankWest,
-                        &[Agent::WestCell1],
-                        true,
-                        &self.snapshot.west_dir,
-                        cx,
-                    )),
-            )
-            // Tier 2: Autonomous Loads & Silent Witness
-            .child(section_label(
-                "TIER 2 · AUTONOMOUS LOADS & SILENT WITNESS (scope \\ target)",
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap_3()
-                    .child(self.render_agent_card(
-                        Agent::Hospital,
-                        if self.world.hospital_accepts_ui {
-                            "Priority 1 · Accepts UI (-)"
-                        } else {
-                            "Priority 1 · Refuses UI (no `-`)"
-                        },
-                        false,
-                        cx,
-                    ))
-                    .child(self.render_agent_card(
-                        Agent::Clinic,
-                        if self.world.clinic_accepts_ui {
-                            "Priority 2 · Aux + Diesel · Accepts UI (-)"
-                        } else {
-                            "Priority 2 · Aux + Diesel · Refuses UI"
-                        },
-                        false,
-                        cx,
-                    ))
-                    .child(self.render_agent_card(
-                        Agent::Lab,
-                        "Priority 3 East / Priority 1 West fallback",
-                        false,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap_3()
-                    .child(self.render_agent_card(
-                        Agent::DcSensor,
-                        "Priority 0 · 12V DC (filtered out by 230V bank)",
-                        false,
-                        cx,
-                    ))
-                    .child(self.render_agent_card(
-                        Agent::Factory,
-                        if self.world.factory_feeder_mains_up {
-                            "Independent Mains feeder: UP"
-                        } else {
-                            "Independent Mains feeder: DOWN"
-                        },
-                        false,
-                        cx,
-                    ))
-                    .child(self.render_auditor_card(cx)),
-            )
-    }
-
-    fn render_ui_agent_card(&self, cx: &mut Context<Self>) -> Div {
-        let keys = self
-            .snapshot
-            .by_agent
-            .get(&Agent::UiConsole)
-            .cloned()
-            .unwrap_or_default();
-
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .p_3()
-            .rounded_lg()
-            .bg(rgba(0x0c1e_26ff))
-            .border_2()
-            .border_color(rgb(ACCENT_CYAN))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ZED_TEXT))
+                                    .child(format!("{} {}", card.polarity, sel_key.short_name())),
+                            )
+                            .child(tag(sel_key.payload_type(), rgb(ZED_BLUE))),
+                    )
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ACCENT_CYAN))
-                            .child("Agent::UiConsole (This App)"),
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .child(sel_key.description()),
                     )
-                    .child(badge("OWN SUBGRAPH", rgba(0x22d3_ee28), rgb(ACCENT_CYAN))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .child(format!(
-                        "Observes {}/{} promises via can_observe · {} behind opaque walls · {} out of scope",
-                        self.snapshot.observed_by_ui,
-                        self.snapshot.total_promises,
-                        self.snapshot.hidden_by_wall,
-                        self.snapshot.hidden_by_scope
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(keys.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(BG_CARD))
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("Passive observer mode (0 outgoing `+` proposals). Emit proposals from the right panel!"),
-                        )
-                    })
-                    .children(keys.into_iter().filter_map(|k| {
-                        let card = self.snapshot.cards.get(&k)?;
-                        let status_tag = match k {
-                            PromiseKey::UiShedHospital => Some(self.snapshot.shed_status),
-                            PromiseKey::UiClinicStrict => Some(self.snapshot.strict_status),
-                            PromiseKey::UiBankReserve => Some(self.snapshot.reserve_status),
-                            _ => None,
-                        };
-                        Some(Self::render_promise_chip(card, status_tag, cx))
-                    })),
-            )
-    }
-
-    fn render_superagent_bank(
-        &self,
-        bank: Agent,
-        cells: &[Agent],
-        is_opaque: bool,
-        dir: &crate::ui_agent::DirectorySummary,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let surface_keys = self
-            .snapshot
-            .by_agent
-            .get(&bank)
-            .cloned()
-            .unwrap_or_default();
-
-        let (wall_border, wall_bg, wall_badge_text, wall_badge_color) = if is_opaque {
-            (
-                rgb(ACCENT_AMBER),
-                rgba(0x1a16_0eff),
-                "OPAQUE EVENT HORIZON",
-                rgb(ACCENT_AMBER),
-            )
+                    .child(kv_row("Promiser", card.promiser.label()))
+                    .child(kv_row("Target", &join_agents(&card.target)))
+                    .child(kv_row("Scope", &join_agents(&card.scope)))
+                    .child(kv_row("Visibility", &vis_text))
+                    .child(kv_row("Deps", &join_keys(&card.direct_deps)))
+                    .child(kv_row("Dependents", &join_keys(&card.direct_dependents)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .pt_1()
+                            .child(tag(
+                                format!("J⁻ causes: {}", self.snapshot.selected_j_minus_count),
+                                rgb(ZED_AMBER),
+                            ))
+                            .child(tag(
+                                format!("J⁺ effects: {}", self.snapshot.selected_j_plus_count),
+                                rgb(ZED_PURPLE),
+                            )),
+                    ),
+            );
         } else {
-            (
-                rgb(ACCENT_ROSE),
-                rgba(0x2112_16ff),
-                "TRANSPARENT (WALL OPEN)",
-                rgb(ACCENT_ROSE),
-            )
-        };
+            root = root.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(ZED_TEXT_MUTED))
+                    .child("Click any node on the canvas or a promise below to inspect its formal structure."),
+            );
+        }
 
-        let mut container =
+        // Compact clickable list of all promises in the snapshot
+        root.child(
             div()
-                .flex_1()
-                .min_w(px(0.0))
-                .p_3()
-                .rounded_lg()
-                .bg(wall_bg)
-                .border_2()
-                .border_dashed()
-                .border_color(wall_border)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(3.0))
                 .child(
                     div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ZED_TEXT_SUBTLE))
+                        .child(format!("ALL PROMISES ({})", self.snapshot.total_promises)),
+                )
+                .children(self.snapshot.cards.values().map(|card| {
+                    let key = card.key;
+                    let is_sel = self.snapshot.selected == Some(key);
+                    let badge_txt = match &card.visibility {
+                        EpistemicView::Observed { value_badge, .. } => value_badge.clone(),
+                        EpistemicView::BehindOpaqueWall { xray_badge, .. } => {
+                            xray_badge.clone().unwrap_or_else(|| String::from("sealed"))
+                        }
+                        EpistemicView::OutOfScope => String::from("out of scope"),
+                    };
+                    div()
+                        .id(("insp-row", key.index()))
+                        .px_2()
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            rgb(ZED_SURFACE_HOVER)
+                        } else {
+                            rgb(ZED_CHROME)
+                        })
+                        .hover(|s| s.bg(rgb(ZED_SURFACE)))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -872,1111 +2645,358 @@ impl MicrogridStudio {
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(bank.title()),
-                        )
-                        .child(badge(wall_badge_text, rgba(0x0000_0044), wall_badge_color)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(format!(
-                            "directory_of: {} interior agents ({} promises) · {} surface promises",
-                            dir.interior_agents, dir.interior_promises, dir.surface_promises
-                        )),
-                )
-                // Surface promises
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("SURFACE PROMISES (EXTERNAL INTERFACE)"),
-                )
-                .child(div().flex().flex_col().gap_1().children(
-                    surface_keys.into_iter().filter_map(|k| {
-                        let card = self.snapshot.cards.get(&k)?;
-                        Some(Self::render_promise_chip(card, None, cx))
-                    }),
-                ));
-
-        // Interior chamber section: strictly obeys `can_observe(UiConsole, cell)`!
-        if is_opaque && !self.xray_enabled {
-            container = container.child(
-                div()
-                    .mt_1()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(BG_CANVAS))
-                    .border_1()
-                    .border_dashed()
-                    .border_color(rgb(ACCENT_AMBER))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ACCENT_AMBER))
-                            .child(format!(
-                                "SEALED INTERIOR ({} sub-agents hidden from UiConsole)",
-                                cells.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("`can_observe(ui_console, interior) == false` — this UI agent cannot pierce an opaque boundary!"),
-                    )
-                    .child(
-                        div()
-                            .pt_1()
-                            .child(
-                                small_nav_btn(
-                                    ("open-xray", bank.index()),
-                                    "Inspect via directory_of X-Ray",
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(match card.polarity {
+                                            Polarity::Plus => rgb(ZED_GREEN),
+                                            Polarity::Minus => rgb(ZED_BLUE),
+                                        })
+                                        .child(match card.polarity {
+                                            Polarity::Plus => "+",
+                                            Polarity::Minus => "−",
+                                        }),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.xray_enabled = true;
-                                    this.recompute(cx);
-                                })),
-                            ),
-                    ),
-            );
-        } else {
-            let mut cell_chips = Vec::new();
-            for &cell in cells {
-                if let Some(cell_keys) = self.snapshot.by_agent.get(&cell) {
-                    for &k in cell_keys {
-                        if let Some(card) = self.snapshot.cards.get(&k) {
-                            cell_chips.push(Self::render_promise_chip(card, None, cx));
-                        }
-                    }
-                }
-            }
-            let interior_box = div()
-                .mt_1()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(BG_CANVAS))
-                .border_1()
-                .border_dashed()
-                .border_color(if is_opaque {
-                    rgb(ACCENT_VIOLET)
-                } else {
-                    rgb(ACCENT_ROSE)
-                })
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if is_opaque {
-                            rgb(ACCENT_VIOLET)
-                        } else {
-                            rgb(ACCENT_ROSE)
-                        })
-                        .child(if is_opaque {
-                            "META-DIRECTORY X-RAY (directory_of) · UI RUNTIME STILL BLIND"
-                        } else {
-                            "INTERIOR CELLS EXPOSED (can_observe == true · PIERCING UNLOCKED)"
-                        }),
-                )
-                .children(cell_chips);
-            container = container.child(interior_box);
-        }
-
-        container
-    }
-
-    fn render_agent_card(
-        &self,
-        agent: Agent,
-        subtitle: &str,
-        accent_cyan: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let keys = self
-            .snapshot
-            .by_agent
-            .get(&agent)
-            .cloned()
-            .unwrap_or_default();
-
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(BG_CARD))
-            .border_1()
-            .border_color(if accent_cyan {
-                rgb(ACCENT_CYAN)
-            } else {
-                rgb(BORDER_SUBTLE)
-            })
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(agent.title()),
-                            )
-                            .when_some(self.observed_load_badge(agent), |el, (txt, col)| {
-                                el.child(badge(txt, col.opacity(0.18), col))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(subtitle.to_owned()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(keys.into_iter().filter_map(|k| {
-                        let card = self.snapshot.cards.get(&k)?;
-                        Some(Self::render_promise_chip(card, None, cx))
-                    })),
-            )
-    }
-
-    fn render_auditor_card(&self, cx: &mut Context<Self>) -> Div {
-        let keys = self
-            .snapshot
-            .by_agent
-            .get(&Agent::SiteAuditor)
-            .cloned()
-            .unwrap_or_default();
-
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(BG_CARD))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(Agent::SiteAuditor.title()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("Silent listener in `scope \\ target` of power grants"),
-                    ),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgba(0x38bd_f816))
-                    .border_1()
-                    .border_color(rgba(0x38bd_f844))
-                    .text_xs()
-                    .text_color(rgb(ACCENT_SKY))
-                    .child(format!(
-                        "Passively witnessed: {}W of active AC grants",
-                        self.snapshot.metrics.auditor_witnessed_watts
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(keys.is_empty(), |el| {
-                        el.child(
+                                .child(div().text_size(px(11.0)).text_color(rgb(ZED_TEXT)).child(
+                                    format!("{}.{}", card.promiser.label(), key.short_name()),
+                                )),
+                        )
+                        .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("No active hijack probe (enable on right to test Law I-d)."),
+                                .text_size(px(10.0))
+                                .text_color(rgb(ZED_TEXT_SUBTLE))
+                                .child(badge_txt),
                         )
-                    })
-                    .children(keys.into_iter().filter_map(|k| {
-                        let card = self.snapshot.cards.get(&k)?;
-                        Some(Self::render_promise_chip(card, None, cx))
-                    })),
-            )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_and_inspect(key, true, cx);
+                        }))
+                })),
+        )
     }
 
-    fn render_promise_chip(
-        card: &PromiseCardView,
-        proposal_status: Option<ProposalStatus>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let key = card.key;
-        let (border_col, bg_col, cone_tag): (Hsla, Hsla, Option<(&'static str, Hsla)>) =
-            match card.cone {
-                ConeRelation::Selected => (
-                    rgb(TEXT_PRIMARY).into(),
-                    rgba(0x2836_52ff).into(),
-                    Some(("SEL", rgb(TEXT_PRIMARY).into())),
-                ),
-                ConeRelation::ReverseCause => (
-                    rgb(ACCENT_AMBER).into(),
-                    rgba(0x261d_0eff).into(),
-                    Some(("J⁻", rgb(ACCENT_AMBER).into())),
-                ),
-                ConeRelation::ForwardEffect => (
-                    rgb(ACCENT_VIOLET).into(),
-                    rgba(0x2115_30ff).into(),
-                    Some(("J⁺", rgb(ACCENT_VIOLET).into())),
-                ),
-                ConeRelation::Outside | ConeRelation::NoneSelected => {
-                    (rgb(BORDER_SUBTLE).into(), rgb(BG_CHIP).into(), None)
-                }
-            };
-
-        let (status_text, status_color) = match &card.visibility {
-            EpistemicView::Observed {
-                active,
-                value_badge,
-            } => {
-                if let Some(ProposalStatus::UnacceptedOffer) = proposal_status {
-                    (String::from("UNACCEPTED (Law I-c)"), rgb(ACCENT_AMBER))
-                } else if let Some(ProposalStatus::BilaterallyBound) = proposal_status {
-                    (format!("BOUND · {value_badge}"), rgb(ACCENT_EMERALD))
-                } else if *active {
-                    let col = if key == PromiseKey::ClinicDiesel {
-                        rgb(ACCENT_AMBER)
-                    } else if key == PromiseKey::HospitalPierceCell1 {
-                        rgb(ACCENT_ROSE)
-                    } else {
-                        rgb(ACCENT_EMERALD)
-                    };
-                    (value_badge.clone(), col)
-                } else {
-                    let col = if matches!(
-                        key,
-                        PromiseKey::HospitalPierceCell1 | PromiseKey::AuditorHijack
-                    ) {
-                        rgb(ACCENT_ROSE)
-                    } else {
-                        rgb(TEXT_MUTED)
-                    };
-                    (value_badge.clone(), col)
-                }
-            }
-            EpistemicView::BehindOpaqueWall {
-                xray_active,
-                xray_badge,
-                ..
-            } => {
-                if let (Some(active), Some(badge_txt)) = (xray_active, xray_badge) {
-                    (
-                        format!("X-RAY: {badge_txt}"),
-                        if *active {
-                            rgb(ACCENT_VIOLET)
-                        } else {
-                            rgb(TEXT_MUTED)
-                        },
-                    )
-                } else {
-                    (String::from("SEALED"), rgb(ACCENT_AMBER))
-                }
-            }
-            EpistemicView::OutOfScope => (String::from("OUT OF SCOPE"), rgb(TEXT_MUTED)),
-        };
-
-        let (pol_str, pol_fill, pol_text) = match card.polarity {
-            Polarity::Plus => ("+", rgba(0x34d3_9928), rgb(ACCENT_EMERALD)),
-            Polarity::Minus => ("-", rgba(0x38bd_f828), rgb(ACCENT_SKY)),
-        };
-
-        let mut chip = div()
-            .id(("promise-chip", key.index()))
-            .px_2()
-            .py(px(5.0))
-            .rounded_md()
-            .cursor_pointer()
-            .bg(bg_col)
-            .border_1()
-            .border_color(border_col)
-            .hover(|s| s.bg(rgb(BG_CHIP_HOVER)))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .when(card.cone == ConeRelation::Outside, |el| el.opacity(0.58))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded_sm()
-                            .bg(pol_fill)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(pol_text)
-                            .child(pol_str),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(key.short_name()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .when_some(cone_tag, |el, (tag, col)| {
-                        el.child(
-                            div()
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(rgba(0x0000_0055))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(col)
-                                .child(tag),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(status_color)
-                            .child(status_text),
-                    ),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = if this.selected == Some(key) {
-                    None
-                } else {
-                    Some(key)
-                };
-                this.recompute(cx);
-            }));
-
-        if card.cone == ConeRelation::Selected {
-            chip = chip.border_2();
-        }
-        chip
-    }
-
-    // ========================================================================
-    // Right Rail: UI-Agent Proposals, World Controls, Causal & Lint Inspector
-    // ========================================================================
-
-    fn render_right_rail(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id("right-rail")
-            .w(px(370.0))
-            .h_full()
-            .overflow_y_scroll()
-            .bg(rgb(BG_PANEL))
-            .border_l_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when_some(self.eval_error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgba(0xfb71_8522))
-                        .border_1()
-                        .border_color(rgb(ACCENT_ROSE))
-                        .text_xs()
-                        .text_color(rgb(ACCENT_ROSE))
-                        .child(err),
-                )
-            })
-            .child(self.render_ui_proposals_panel(cx))
-            .child(self.render_world_controls_panel(cx))
-            .child(self.render_selected_inspector())
-            .child(self.render_lint_and_sst_panel(cx))
-    }
-
-    fn render_ui_proposals_panel(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(BG_CARD))
-            .border_1()
-            .border_color(rgb(ACCENT_CYAN))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ACCENT_CYAN))
-                            .child("1 · UI AGENT PROPOSALS (`+`) & PEER CONSENT (`-`)"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("Proposals are `+` offers by UiConsole. Peers ignore them without a `-` promise!"),
-                    ),
-            )
-            // Hospital shed proposal + consent
-            .child(Self::render_bilateral_row(
-                "ui-prop-hosp",
-                "UI `+`: Ask Hospital shed → 600W",
-                self.proposals.shed_hospital_600w,
-                "consent-hosp",
-                "Hospital `-`: Accept UI",
-                self.world.hospital_accepts_ui,
-                self.snapshot.shed_status,
-                cx.listener(|this, _, _, cx| {
-                    this.proposals.shed_hospital_600w = !this.proposals.shed_hospital_600w;
-                    this.recompute(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.world.hospital_accepts_ui = !this.world.hospital_accepts_ui;
-                    this.recompute(cx);
-                }),
-            ))
-            // Clinic strict proposal + consent
-            .child(Self::render_bilateral_row(
-                "ui-prop-clinic",
-                "UI `+`: Ask Clinic strict 800W",
-                self.proposals.clinic_strict_800w,
-                "consent-clinic",
-                "Clinic `-`: Accept UI",
-                self.world.clinic_accepts_ui,
-                self.snapshot.strict_status,
-                cx.listener(|this, _, _, cx| {
-                    this.proposals.clinic_strict_800w = !this.proposals.clinic_strict_800w;
-                    this.recompute(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.world.clinic_accepts_ui = !this.world.clinic_accepts_ui;
-                    this.recompute(cx);
-                }),
-            ))
-            // Bank East reserve proposal + consent
-            .child(Self::render_bilateral_row(
-                "ui-prop-bank",
-                "UI `+`: Ask BankEast min 3 cells",
-                self.proposals.bank_east_reserve_3,
-                "consent-bank",
-                "BankEast `-`: Accept UI",
-                self.world.bank_east_accepts_ui,
-                self.snapshot.reserve_status,
-                cx.listener(|this, _, _, cx| {
-                    this.proposals.bank_east_reserve_3 = !this.proposals.bank_east_reserve_3;
-                    this.recompute(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.world.bank_east_accepts_ui = !this.world.bank_east_accepts_ui;
-                    this.recompute(cx);
-                }),
-            ))
-            // Scope decoupling switch
-            .child(
-                toggle_row(
-                    "toggle-ui-scope",
-                    "BankEast includes UiConsole in `scope`",
-                    self.world.ui_in_bank_east_scope,
-                    "VISIBLE",
-                    "BLIND",
-                    rgb(ACCENT_CYAN),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.ui_in_bank_east_scope = !this.world.ui_in_bank_east_scope;
-                    this.recompute(cx);
-                })),
-            )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_bilateral_row(
-        prop_id: &'static str,
-        prop_label: &'static str,
-        prop_on: bool,
-        consent_id: &'static str,
-        consent_label: &'static str,
-        consent_on: bool,
-        status: ProposalStatus,
-        on_prop: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-        on_consent: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    ) -> Div {
-        let (st_text, st_color) = match status {
-            ProposalStatus::NotProposed => ("IDLE", rgb(TEXT_MUTED)),
-            ProposalStatus::UnacceptedOffer => ("IGNORED · Law I-c", rgb(ACCENT_AMBER)),
-            ProposalStatus::BilaterallyBound => ("BOUND · Bilateral", rgb(ACCENT_EMERALD)),
-        };
-
-        div()
-            .p_2()
-            .rounded_md()
-            .bg(rgb(BG_PANEL))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        action_button(prop_id, prop_label, prop_on, rgb(ACCENT_CYAN))
-                            .on_click(on_prop),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(st_color)
-                            .child(st_text),
-                    ),
-            )
-            .child(
-                toggle_row(
-                    consent_id,
-                    consent_label,
-                    consent_on,
-                    "ACCEPTING",
-                    "REFUSING",
-                    rgb(ACCENT_SKY),
-                )
-                .on_click(on_consent),
-            )
-    }
-
-    fn render_world_controls_panel(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(BG_CARD))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .child("2 · PHYSICAL WORLD SENSORS (α) & TOPOLOGY LAB"),
-            )
-            // Split-brain Mains assessments
-            .child(
-                toggle_row(
-                    "mains-hosp",
-                    "α(Hospital/Banks, Mains)",
-                    self.world.hospital_feeder_mains_up,
-                    "UP",
-                    "OUTAGE",
-                    rgb(ACCENT_EMERALD),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.hospital_feeder_mains_up = !this.world.hospital_feeder_mains_up;
-                    this.recompute(cx);
-                })),
-            )
-            .child(
-                toggle_row(
-                    "mains-factory",
-                    "α(Factory, Mains) [Separate Feeder]",
-                    self.world.factory_feeder_mains_up,
-                    "UP",
-                    "OUTAGE",
-                    rgb(ACCENT_EMERALD),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.factory_feeder_mains_up = !this.world.factory_feeder_mains_up;
-                    this.recompute(cx);
-                })),
-            )
-            // Battery cells row
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .child(
-                        action_button(
-                            "cell-e1",
-                            if self.world.east_cell1_ok {
-                                "E1: OK"
-                            } else {
-                                "E1: FAULT"
-                            },
-                            self.world.east_cell1_ok,
-                            rgb(ACCENT_EMERALD),
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.world.east_cell1_ok = !this.world.east_cell1_ok;
-                            this.recompute(cx);
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "cell-e2",
-                            if self.world.east_cell2_ok {
-                                "E2: OK"
-                            } else {
-                                "E2: FAULT"
-                            },
-                            self.world.east_cell2_ok,
-                            rgb(ACCENT_EMERALD),
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.world.east_cell2_ok = !this.world.east_cell2_ok;
-                            this.recompute(cx);
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "cell-e3",
-                            if self.world.east_cell3_ok {
-                                "E3: OK"
-                            } else {
-                                "E3: FAULT"
-                            },
-                            self.world.east_cell3_ok,
-                            rgb(ACCENT_EMERALD),
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.world.east_cell3_ok = !this.world.east_cell3_ok;
-                            this.recompute(cx);
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "cell-w1",
-                            if self.world.west_cell1_ok {
-                                "W1: OK"
-                            } else {
-                                "W1: FAULT"
-                            },
-                            self.world.west_cell1_ok,
-                            rgb(ACCENT_SKY),
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.world.west_cell1_ok = !this.world.west_cell1_ok;
-                            this.recompute(cx);
-                        })),
-                    ),
-            )
-            // Cell rating toggle (800W vs 400W degraded)
-            .child(
-                toggle_row(
-                    "cell-watts",
-                    "BankEast Cell Rating",
-                    self.world.east_cell_watts == 800,
-                    "800W FULL",
-                    "400W DEGRADED",
-                    rgb(ACCENT_AMBER),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.east_cell_watts = if this.world.east_cell_watts == 800 {
-                        400
-                    } else {
-                        800
-                    };
-                    this.recompute(cx);
-                })),
-            )
-            // Boundary & Adversarial Lab
-            .child(
-                toggle_row(
-                    "bank-opaque",
-                    "BankEast Superagent Wall",
-                    self.world.bank_east_opaque,
-                    "OPAQUE",
-                    "TRANSPARENT",
-                    rgb(ACCENT_AMBER),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.bank_east_opaque = !this.world.bank_east_opaque;
-                    this.recompute(cx);
-                })),
-            )
-            .child(
-                toggle_row(
-                    "bug-complete-info",
-                    "Inject Complete-Info Scope Bug",
-                    self.world.inject_complete_info_bug,
-                    "BUG ACTIVE",
-                    "CLEAN",
-                    rgb(ACCENT_ROSE),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.inject_complete_info_bug = !this.world.inject_complete_info_bug;
-                    this.recompute(cx);
-                })),
-            )
-            .child(
-                toggle_row(
-                    "probe-pierce",
-                    "Adversarial: Hospital pierce_cell1 (48V)",
-                    self.world.enable_pierce_cell1,
-                    "PROBING",
-                    "OFF",
-                    rgb(ACCENT_ROSE),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.enable_pierce_cell1 = !this.world.enable_pierce_cell1;
-                    this.recompute(cx);
-                })),
-            )
-            .child(
-                toggle_row(
-                    "probe-hijack",
-                    "Adversarial: SiteAuditor hijack (230V)",
-                    self.world.enable_auditor_hijack,
-                    "PROBING",
-                    "OFF",
-                    rgb(ACCENT_ROSE),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.world.enable_auditor_hijack = !this.world.enable_auditor_hijack;
-                    this.recompute(cx);
-                })),
-            )
-    }
-
-    fn render_selected_inspector(&self) -> Div {
-        let mut box_el = div()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(BG_CARD))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .child("3 · SELECTED PROMISE & CAUSAL CONE"),
-            );
-
-        let Some(sel_key) = self.snapshot.selected else {
-            return box_el.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Click any promise chip in the topology to inspect its polarity, target, scope, visibility, and J⁻ / J⁺ light cones."),
-            );
-        };
-        let Some(card) = self.snapshot.cards.get(&sel_key) else {
-            return box_el;
-        };
-
-        let targets = join_agents(&card.target);
-        let scopes = join_agents(&card.scope);
-        let deps = join_keys(&card.direct_deps);
-        let dependents = join_keys(&card.direct_dependents);
-
-        let vis_label = match &card.visibility {
-            EpistemicView::Observed { value_badge, .. } => {
-                format!("can_observe(ui_console) = TRUE · {value_badge}")
-            }
-            EpistemicView::BehindOpaqueWall { wall, .. } => {
-                format!(
-                    "can_observe(ui_console) = FALSE (blocked by opaque {})",
-                    wall.label()
-                )
-            }
-            EpistemicView::OutOfScope => {
-                String::from("can_observe(ui_console) = FALSE (not in scope)")
-            }
-        };
-
-        box_el = box_el
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("{} {}", card.polarity, sel_key.short_name())),
-                    )
-                    .child(badge(
-                        sel_key.payload_type(),
-                        rgba(0x38bd_f820),
-                        rgb(ACCENT_SKY),
-                    )),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .child(sel_key.description()),
-            )
-            .child(meta_line("Promiser", card.promiser.label()))
-            .child(meta_line("Target (can bind)", &targets))
-            .child(meta_line("Scope (can observe)", &scopes))
-            .child(meta_line("UI Visibility", &vis_label))
-            .child(meta_line("Direct deps (in)", &deps))
-            .child(meta_line("Dependents (out)", &dependents))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .pt_1()
-                    .child(badge(
-                        format!("J⁻ Causes: {}", self.snapshot.selected_j_minus_count),
-                        rgba(0xfbbf_2422),
-                        rgb(ACCENT_AMBER),
-                    ))
-                    .child(badge(
-                        format!("J⁺ Effects: {}", self.snapshot.selected_j_plus_count),
-                        rgba(0xc084_fc22),
-                        rgb(ACCENT_VIOLET),
-                    )),
-            );
-
-        box_el
-    }
-
-    fn render_lint_and_sst_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn render_lint_tab(&self, cx: &mut Context<Self>) -> Div {
         let lint = &self.snapshot.lint_entries;
         let sst = &self.snapshot.sst;
 
         div()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(BG_CARD))
-            .border_1()
-            .border_color(if lint.is_empty() {
-                rgb(BORDER_SUBTLE)
-            } else {
-                rgb(ACCENT_ROSE)
-            })
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if lint.is_empty() {
-                        rgb(ACCENT_EMERALD)
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_SURFACE))
+                    .border_1()
+                    .border_color(if lint.is_empty() {
+                        rgb(ZED_BORDER)
                     } else {
-                        rgb(ACCENT_ROSE)
+                        rgb(ZED_RED)
                     })
-                    .child(if lint.is_empty() {
-                        "4 · graph.lint() — 0 ISSUES (COMPLETE INFORMATION VALID)"
-                    } else {
-                        "4 · graph.lint() — DIAGNOSTICS DETECTED"
-                    }),
-            )
-            .when(!lint.is_empty(), |el| {
-                el.children(lint.iter().enumerate().map(|(i, entry)| {
-                    let rel = entry.related_key;
-                    div()
-                        .id(("lint-row", i))
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgba(0xfb71_8518))
-                        .border_1()
-                        .border_color(rgba(0xfb71_8555))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(ACCENT_ROSE))
-                                .child(entry.kind),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(entry.message.clone()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(k) = rel {
-                                this.selected = Some(k);
-                                this.recompute(cx);
-                            }
-                        }))
-                }))
-            })
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER_SUBTLE))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ACCENT_VIOLET))
-                            .child("SEMANTIC SPACETIME γ(3,4) PROJECTION"),
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if lint.is_empty() {
+                                rgb(ZED_GREEN)
+                            } else {
+                                rgb(ZED_RED)
+                            })
+                            .child(if lint.is_empty() {
+                                "graph.lint() · 0 issues"
+                            } else {
+                                "graph.lint() · Diagnostics"
+                            }),
                     )
+                    .when(lint.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(ZED_TEXT_MUTED))
+                                .child("All targets, scopes, opaque walls, and Burgess Complete Information checks pass."),
+                        )
+                    })
+                    .children(lint.iter().enumerate().map(|(i, entry)| {
+                        let rel = entry.related_key;
+                        div()
+                            .id(("lint-item", i))
+                            .p_2()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(Hsla::from(rgb(ZED_RED)).opacity(0.10))
+                            .border_1()
+                            .border_color(Hsla::from(rgb(ZED_RED)).opacity(0.35))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ZED_RED))
+                                    .child(entry.kind),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(ZED_TEXT))
+                                    .child(entry.message.clone()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(k) = rel {
+                                    this.select_and_inspect(k, true, cx);
+                                }
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_SURFACE))
+                    .border_1()
+                    .border_color(rgb(ZED_BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(format!(
-                                "Nodes: {} Thing(t) · {} Event(e) · {} Concept(c)",
-                                sst.things, sst.events, sst.concepts
-                            )),
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ZED_PURPLE))
+                            .child("Semantic Spacetime γ(3,4)"),
                     )
+                    .child(kv_row(
+                        "Nodes",
+                        &format!("{} Thing · {} Event · {} Concept", sst.things, sst.events, sst.concepts),
+                    ))
+                    .child(kv_row(
+                        "Edges",
+                        &format!("{} +L · {} +C · {} +E", sst.leads_to_edges, sst.contains_edges, sst.expresses_edges),
+                    ))
+                    .child(kv_row(
+                        "Causal",
+                        &format!("{} sources · {} sinks · {} hubs", sst.causal_sources, sst.causal_sinks, sst.causal_hubs),
+                    ))
+                    .child(kv_row(
+                        "BankEast dir",
+                        &format!(
+                            "{} agents · {} interior / {} surface",
+                            self.snapshot.east_dir.interior_agents,
+                            self.snapshot.east_dir.interior_promises,
+                            self.snapshot.east_dir.surface_promises
+                        ),
+                    ))
+                    .child(kv_row(
+                        "BankWest dir",
+                        &format!(
+                            "{} agent · {} interior / {} surface",
+                            self.snapshot.west_dir.interior_agents,
+                            self.snapshot.west_dir.interior_promises,
+                            self.snapshot.west_dir.surface_promises
+                        ),
+                    ))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(format!(
-                                "Edges: {} +LeadsTo · {} +Contains · {} +Expresses",
-                                sst.leads_to_edges, sst.contains_edges, sst.expresses_edges
-                            )),
-                    )
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
-                        "Causal Topology: {} sources · {} sinks · {} appointed hubs",
-                        sst.causal_sources, sst.causal_sinks, sst.causal_hubs
-                    ))),
+                        switch_pill(
+                            "insp-xray",
+                            "Meta-directory X-Ray (directory_of)",
+                            self.xray_enabled,
+                            rgb(ZED_PURPLE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.xray_enabled = !this.xray_enabled;
+                            this.recompute(cx);
+                        })),
+                    ),
             )
     }
-    /// Computes a concise live power pill strictly from promises observed by `UiConsole`.
-    fn observed_load_badge(&self, agent: Agent) -> Option<(String, Hsla)> {
-        let is_observed = |k: PromiseKey| {
-            matches!(
-                self.snapshot.cards.get(&k).map(|c| &c.visibility),
-                Some(EpistemicView::Observed { .. })
+
+    fn render_ui_agent_tab(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_SURFACE))
+                    .border_1()
+                    .border_color(rgb(ZED_BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ZED_BLUE))
+                            .child("Agent::UiConsole (Merged Subgraph)"),
+                    )
+                    .child(kv_row(
+                        "Observed",
+                        &format!(
+                            "{}/{} promises via can_observe",
+                            self.snapshot.observed_by_ui, self.snapshot.total_promises
+                        ),
+                    ))
+                    .child(kv_row(
+                        "Hidden",
+                        &format!(
+                            "{} behind opaque walls · {} out of scope",
+                            self.snapshot.hidden_by_wall, self.snapshot.hidden_by_scope
+                        ),
+                    ))
+                    .child(kv_row(
+                        "Bindings",
+                        &format!(
+                            "{}/3 bilateral UI contracts active",
+                            self.snapshot.active_ui_bindings
+                        ),
+                    ))
+                    .child(kv_row("Hospital", status_label(self.snapshot.shed_status)))
+                    .child(kv_row("Clinic", status_label(self.snapshot.strict_status)))
+                    .child(kv_row(
+                        "BankEast",
+                        status_label(self.snapshot.reserve_status),
+                    )),
             )
-        };
-        let m = &self.snapshot.metrics;
-        match agent {
-            Agent::Hospital if is_observed(PromiseKey::HospitalDraw) => {
-                let col: Hsla = if m.hospital_drawn_watts >= m.hospital_req_watts {
-                    rgb(ACCENT_EMERALD).into()
-                } else if m.hospital_drawn_watts > 0 {
-                    rgb(ACCENT_AMBER).into()
-                } else {
-                    rgb(ACCENT_ROSE).into()
-                };
-                Some((
-                    format!("{}/{}W", m.hospital_drawn_watts, m.hospital_req_watts),
-                    col,
-                ))
-            }
-            Agent::Clinic if is_observed(PromiseKey::ClinicDraw) => {
-                if m.clinic_diesel_watts > 0 {
-                    Some((
-                        format!("DIESEL {}W", m.clinic_diesel_watts),
-                        rgb(ACCENT_AMBER).into(),
-                    ))
-                } else if m.clinic_aux_watts > 0 {
-                    Some((
-                        format!("{}W + {}W AUX", m.clinic_drawn_watts, m.clinic_aux_watts),
-                        rgb(ACCENT_SKY).into(),
-                    ))
-                } else {
-                    let col: Hsla = if m.clinic_drawn_watts >= 800 {
-                        rgb(ACCENT_EMERALD).into()
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(ZED_SURFACE))
+                    .border_1()
+                    .border_color(rgb(ZED_BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ZED_TEXT_SUBTLE))
+                            .child("QUICK LAB CONTROLS"),
+                    )
+                    .child(
+                        switch_pill(
+                            "lab-res",
+                            "UI `+`: BankEast min 3 cells",
+                            self.proposals.bank_east_reserve_3,
+                            rgb(ZED_BLUE),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.proposals.bank_east_reserve_3 =
+                                !this.proposals.bank_east_reserve_3;
+                            this.recompute(cx);
+                        })),
+                    )
+                    .child(
+                        switch_pill(
+                            "lab-res-acc",
+                            "BankEast `−`: Accept UI reserve",
+                            self.world.bank_east_accepts_ui,
+                            rgb(ZED_GREEN),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.bank_east_accepts_ui = !this.world.bank_east_accepts_ui;
+                            this.recompute(cx);
+                        })),
+                    )
+                    .child(
+                        switch_pill(
+                            "lab-pierce",
+                            "Probe: Hospital 48V pierce_cell1",
+                            self.world.enable_pierce_cell1,
+                            rgb(ZED_RED),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.enable_pierce_cell1 = !this.world.enable_pierce_cell1;
+                            this.recompute(cx);
+                        })),
+                    )
+                    .child(
+                        switch_pill(
+                            "lab-hijack",
+                            "Probe: SiteAuditor 230V hijack",
+                            self.world.enable_auditor_hijack,
+                            rgb(ZED_RED),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.enable_auditor_hijack = !this.world.enable_auditor_hijack;
+                            this.recompute(cx);
+                        })),
+                    ),
+            )
+    }
+
+    // ========================================================================
+    // Minimalist Zed Bottom Status & Stepper Bar (44px)
+    // ========================================================================
+
+    fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Div {
+        let is_first = self.chapter == ChapterId::AutonomyAndUiAgent;
+        let is_last = self.chapter == ChapterId::FreeSandbox;
+
+        div()
+            .w_full()
+            .h(px(46.0))
+            .px_4()
+            .bg(rgb(ZED_CHROME))
+            .border_t_1()
+            .border_color(rgb(ZED_BORDER))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                ghost_button("nav-prev", "← Previous", false, rgb(ZED_TEXT_MUTED))
+                    .when(is_first, |el| el.opacity(0.35))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_chapter(false, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        ghost_button("nav-reset", "Reset step", false, rgb(ZED_TEXT_MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let ch = this.chapter;
+                                this.load_chapter(ch, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(ZED_TEXT_SUBTLE))
+                            .child("[ / ] step  ·  i inspect  ·  x x-ray  ·  r reset"),
+                    ),
+            )
+            .child(
+                primary_button(
+                    "nav-next",
+                    if is_last {
+                        "Restart Tutorial ↺"
                     } else {
-                        rgb(ACCENT_ROSE).into()
-                    };
-                    Some((format!("{}W", m.clinic_drawn_watts), col))
-                }
-            }
-            Agent::Lab if is_observed(PromiseKey::LabDraw) => {
-                let col: Hsla = if m.lab_drawn_watts >= 500 {
-                    rgb(ACCENT_EMERALD).into()
-                } else if m.lab_drawn_watts > 0 {
-                    rgb(ACCENT_AMBER).into()
-                } else {
-                    rgb(ACCENT_ROSE).into()
-                };
-                Some((format!("{}W", m.lab_drawn_watts), col))
-            }
-            Agent::Factory if is_observed(PromiseKey::FactoryDraw) => {
-                let col: Hsla = if m.factory_drawn_watts > 0 {
-                    rgb(ACCENT_EMERALD).into()
-                } else {
-                    rgb(TEXT_MUTED).into()
-                };
-                Some((format!("{}W", m.factory_drawn_watts), col))
-            }
-            _ => None,
-        }
+                        "Next Step →"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.step_chapter(true, cx);
+                })),
+            )
     }
 }
 
@@ -1990,6 +3010,10 @@ impl Render for MicrogridStudio {
             }))
             .on_action(cx.listener(|this, _: &PrevChapter, _, cx| {
                 this.step_chapter(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
+                this.inspector_open = !this.inspector_open;
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleXray, _, cx| {
                 this.xray_enabled = !this.xray_enabled;
@@ -2008,11 +3032,11 @@ impl Render for MicrogridStudio {
             })
             .size_full()
             .font_family("IBM Plex Sans")
-            .bg(rgb(BG_CANVAS))
-            .text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(ZED_BG))
+            .text_color(rgb(ZED_TEXT))
             .flex()
             .flex_col()
-            .child(self.render_header(cx))
+            .child(self.render_top_bar(cx))
             .child(
                 div()
                     .flex_1()
@@ -2020,165 +3044,128 @@ impl Render for MicrogridStudio {
                     .w_full()
                     .flex()
                     .flex_row()
-                    .child(self.render_tutorial_rail(cx))
-                    .child(self.render_topology_canvas(cx))
-                    .child(self.render_right_rail(cx)),
+                    .child(self.render_stage_area(cx))
+                    .when(self.inspector_open, |el| {
+                        el.child(self.render_inspector_drawer(cx))
+                    }),
             )
+            .child(self.render_bottom_bar(cx))
     }
 }
 
 // ============================================================================
-// Reusable Stateless UI Primitives
+// Clean Local Layout Helpers
 // ============================================================================
 
-fn section_label(text: &'static str) -> Div {
+fn stage_frame(w: f32, h: f32) -> Div {
     div()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(TEXT_MUTED))
-        .child(text)
-}
-
-fn badge(text: impl Into<SharedString>, bg: impl Into<Hsla>, fg: impl Into<Hsla>) -> Div {
-    div()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded_sm()
-        .bg(bg.into())
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(fg.into())
-        .child(text.into())
-}
-
-fn kpi_pill(label: &'static str, value: String, value_color: impl Into<Hsla>) -> Div {
-    div()
-        .px_2()
-        .py(px(4.0))
-        .rounded_md()
-        .bg(rgb(BG_CARD))
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .flex_shrink_0()
+        .rounded(px(10.0))
+        .bg(rgb(ZED_PANEL))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(ZED_BORDER))
+}
+
+fn node_box(
+    id: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+    border_color: impl Into<Hsla>,
+    dashed: bool,
+) -> Stateful<Div> {
+    let mut el = div()
+        .id(id)
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .bg(rgb(ZED_SURFACE))
+        .border_1()
+        .border_color(border_color.into())
+        .hover(|s| s.bg(rgb(ZED_SURFACE_HOVER)))
+        .flex()
+        .flex_col()
+        .gap(px(9.0));
+    if dashed {
+        el = el.border_dashed();
+    }
+    el
+}
+
+fn node_header(title: &'static str, subtitle: &str, right_pill: Option<(&str, Hsla)>) -> Div {
+    div()
         .flex()
         .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(label))
+        .items_start()
+        .justify_between()
+        .gap_2()
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(value_color.into())
-                .child(value),
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ZED_TEXT))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(ZED_TEXT_MUTED))
+                        .child(subtitle.to_owned()),
+                ),
         )
+        .when_some(right_pill, |el, (txt, col)| {
+            el.child(tag(txt.to_owned(), col))
+        })
 }
 
-fn action_button(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    accent: impl Into<Hsla>,
-) -> Stateful<Div> {
-    let accent = accent.into();
+fn cell_row(name: &'static str, spec: &'static str, pierced: bool) -> Div {
     div()
-        .id(id)
-        .px_2()
-        .py(px(5.0))
-        .rounded_md()
-        .cursor_pointer()
-        .border_1()
-        .border_color(if active {
-            accent
-        } else {
-            rgb(BORDER_STRONG).into()
-        })
-        .bg(if active {
-            accent.opacity(0.18)
-        } else {
-            rgb(BG_CHIP).into()
-        })
-        .hover(|s| s.bg(rgb(BG_CHIP_HOVER)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(if active {
-            accent
-        } else {
-            rgb(TEXT_PRIMARY).into()
-        })
-        .child(label.into())
-}
-
-fn small_nav_btn(id: impl Into<gpui::ElementId>, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py(px(3.0))
-        .rounded_sm()
-        .cursor_pointer()
-        .bg(rgb(BG_CHIP))
-        .border_1()
-        .border_color(rgb(BORDER_STRONG))
-        .hover(|s| s.bg(rgb(BG_CHIP_HOVER)))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(TEXT_PRIMARY))
-        .child(label)
-}
-
-fn toggle_row(
-    id: &'static str,
-    label: &'static str,
-    is_on: bool,
-    on_text: &'static str,
-    off_text: &'static str,
-    accent: impl Into<Hsla>,
-) -> Stateful<Div> {
-    let accent = accent.into();
-    div()
-        .id(id)
         .px_2()
         .py(px(6.0))
-        .rounded_md()
-        .cursor_pointer()
-        .bg(rgb(BG_CHIP))
+        .rounded(px(5.0))
+        .bg(rgb(ZED_SURFACE))
         .border_1()
-        .border_color(if is_on {
-            accent.opacity(0.6)
+        .border_color(if pierced {
+            rgb(ZED_RED)
         } else {
-            rgb(BORDER_SUBTLE).into()
+            rgb(ZED_BORDER)
         })
-        .hover(|s| s.bg(rgb(BG_CHIP_HOVER)))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_2()
-        .child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).child(label))
         .child(
             div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded_sm()
-                .bg(if is_on {
-                    accent.opacity(0.22)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(ZED_TEXT))
+                .child(name),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(if pierced {
+                    rgb(ZED_RED)
                 } else {
-                    rgba(0x0000_0044).into()
+                    rgb(ZED_TEXT_MUTED)
                 })
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(if is_on {
-                    accent
-                } else {
-                    rgb(TEXT_MUTED).into()
-                })
-                .child(if is_on { on_text } else { off_text }),
+                .child(if pierced { "PIERCED (500W)" } else { spec }),
         )
 }
 
-fn meta_line(key: &'static str, value: &str) -> Div {
+fn kv_row(key: &'static str, value: &str) -> Div {
     div()
         .flex()
         .flex_row()
@@ -2186,19 +3173,28 @@ fn meta_line(key: &'static str, value: &str) -> Div {
         .gap_2()
         .child(
             div()
-                .w(px(110.0))
+                .w(px(86.0))
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(rgb(TEXT_MUTED))
+                .text_size(px(11.0))
+                .text_color(rgb(ZED_TEXT_SUBTLE))
                 .child(key),
         )
         .child(
             div()
                 .flex_1()
-                .text_xs()
-                .text_color(rgb(TEXT_PRIMARY))
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(rgb(ZED_TEXT))
                 .child(value.to_owned()),
         )
+}
+
+fn status_label(s: ProposalStatus) -> &'static str {
+    match s {
+        ProposalStatus::NotProposed => "idle (not proposed)",
+        ProposalStatus::UnacceptedOffer => "unaccepted offer (Law I-c)",
+        ProposalStatus::BilaterallyBound => "bilaterally bound (+ / −)",
+    }
 }
 
 fn join_agents(agents: &[Agent]) -> String {

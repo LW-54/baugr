@@ -6,6 +6,7 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 mod app;
+mod diagram;
 mod grid;
 mod tutorial;
 mod ui_agent;
@@ -15,7 +16,7 @@ use std::borrow::Cow;
 
 use app::{
     ClearSelection, CloseWindow, MicrogridStudio, NextChapter, PrevChapter, ResetChapter,
-    ToggleXray,
+    ToggleInspector, ToggleXray,
 };
 use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
@@ -56,6 +57,7 @@ fn run_studio() {
         cx.bind_keys([
             KeyBinding::new("]", NextChapter, None),
             KeyBinding::new("[", PrevChapter, None),
+            KeyBinding::new("i", ToggleInspector, None),
             KeyBinding::new("x", ToggleXray, None),
             KeyBinding::new("r", ResetChapter, None),
             KeyBinding::new("escape", ClearSelection, None),

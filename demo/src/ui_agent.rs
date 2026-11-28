@@ -200,7 +200,6 @@ pub struct LiveOutcomeMetrics {
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub cards: BTreeMap<PromiseKey, PromiseCardView>,
-    pub by_agent: BTreeMap<Agent, Vec<PromiseKey>>,
     pub total_promises: usize,
     pub observed_by_ui: usize,
     pub hidden_by_wall: usize,
@@ -298,7 +297,6 @@ pub fn evaluate_world(
 
     // 6. Build strictly filtered `UiConsole` observation cards via `graph.can_observe`.
     let mut cards = BTreeMap::new();
-    let mut by_agent: BTreeMap<Agent, Vec<PromiseKey>> = BTreeMap::new();
     let mut observed_by_ui = 0usize;
     let mut hidden_by_wall = 0usize;
     let mut hidden_by_scope = 0usize;
@@ -355,7 +353,6 @@ pub fn evaluate_world(
             Some(_) => ConeRelation::Outside,
         };
 
-        by_agent.entry(promiser).or_default().push(key);
         cards.insert(
             key,
             PromiseCardView {
@@ -478,7 +475,6 @@ pub fn evaluate_world(
     Ok(UiSnapshot {
         total_promises: cards.len(),
         cards,
-        by_agent,
         observed_by_ui,
         hidden_by_wall,
         hidden_by_scope,

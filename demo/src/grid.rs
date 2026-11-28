@@ -37,27 +37,6 @@ pub enum Agent {
 
 impl Agent {
     #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Mains => 0,
-            Self::Aux => 1,
-            Self::BankEast => 2,
-            Self::EastCell1 => 3,
-            Self::EastCell2 => 4,
-            Self::EastCell3 => 5,
-            Self::BankWest => 6,
-            Self::WestCell1 => 7,
-            Self::Hospital => 8,
-            Self::Clinic => 9,
-            Self::Lab => 10,
-            Self::DcSensor => 11,
-            Self::Factory => 12,
-            Self::SiteAuditor => 13,
-            Self::UiConsole => 14,
-        }
-    }
-
-    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Mains => "mains",
@@ -75,27 +54,6 @@ impl Agent {
             Self::Factory => "factory",
             Self::SiteAuditor => "site_auditor",
             Self::UiConsole => "ui_console",
-        }
-    }
-
-    #[must_use]
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Mains => "Utility Mains",
-            Self::Aux => "Auxiliary Bus",
-            Self::BankEast => "Bank East (Superagent)",
-            Self::EastCell1 => "East Cell 1",
-            Self::EastCell2 => "East Cell 2",
-            Self::EastCell3 => "East Cell 3",
-            Self::BankWest => "Bank West (Superagent)",
-            Self::WestCell1 => "West Cell 1",
-            Self::Hospital => "Hospital ICU (P1)",
-            Self::Clinic => "Clinic (P2)",
-            Self::Lab => "Research Lab (P3)",
-            Self::DcSensor => "DC Sensor (P0 · 12V)",
-            Self::Factory => "Factory Neighbor",
-            Self::SiteAuditor => "Site Auditor",
-            Self::UiConsole => "UI Console (This App)",
         }
     }
 }
