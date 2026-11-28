@@ -1,5 +1,5 @@
 /-
-  Baugr.Projection — Canonical Functor Φ : PromiseSystem → Semantic Spacetime γ(3,4)
+  Baugr.Projection — Canonical Functor Φ : PromiseGraph → Semantic Spacetime γ(3,4)
   Maps Agents ↦ Thing (t), Promises ↦ Event (e), Intents ↦ Concept (c).
 -/
 import Baugr.Spacetime
@@ -7,7 +7,7 @@ import Baugr.Promise
 
 namespace Baugr
 
-/-- Typed nodes in the canonical γ(3,4) Semantic Spacetime projection of a PromiseSystem. -/
+/-- Typed nodes in the canonical γ(3,4) Semantic Spacetime projection of a PromiseGraph. -/
 inductive SstNode (A P : Type) where
   | agent   (a : A)
   | promise (p : P)
@@ -19,30 +19,27 @@ def sstNodeKind {A P : Type} : SstNode A P → NodeKind
   | .promise _ => .event
   | .intent  _ => .concept
 
-/-- Canonical functor Φ : PromiseSystem → SstGraph (SstNode A P).
-    Every emitted edge obeys strict γ(3,4) typing by construction (`projectSst_wellFormed`),
-    capturing both boolean quenching (`condDeps`) and value-derivation (`obsDeps`) causality. -/
-def projectSst {A P O U M : Type} [DecidableEq A] [DecidableEq P]
-    (sys : PromiseSystem A P O U M) : SstGraph (SstNode A P) :=
+/-- Canonical functor Φ : PromiseGraph → SstGraph (SstNode A P).
+    Every emitted edge obeys strict γ(3,4) typing by construction (`projectSst_wellFormed`). -/
+def projectSst {A P B V : Type} [DecidableEq A]
+    (g : PromiseGraph A P B V) : SstGraph (SstNode A P) :=
   let containmentEdges : List (SstEdge (SstNode A P)) :=
-    sys.agents.filterMap fun a =>
-      match sys.hierarchy.parent a with
+    g.agents.filterMap fun a =>
+      match g.containment.parent a with
       | some s => some { src := .agent s, kind := .contains, dst := .agent a } -- t +C t
       | none   => none
   let participationEdges : List (SstEdge (SstNode A P)) :=
-    sys.promises.map fun pr =>
-      { src := .promise pr.id, kind := .contains, dst := .agent pr.promiser } -- e +C t
+    g.promises.map fun p =>
+      { src := .promise p, kind := .contains, dst := .agent (g.promiser p) } -- e +C t
   let expressionEdges : List (SstEdge (SstNode A P)) :=
-    sys.promises.flatMap fun pr =>
-      [ { src := .agent pr.promiser, kind := .expresses, dst := .intent pr.id }, -- t +E c
-        { src := .promise pr.id,     kind := .expresses, dst := .intent pr.id }  -- e +E c
+    g.promises.flatMap fun p =>
+      [ { src := .agent (g.promiser p), kind := .expresses, dst := .intent p }, -- t +E c
+        { src := .promise p,            kind := .expresses, dst := .intent p }  -- e +E c
       ]
   let causalEdges : List (SstEdge (SstNode A P)) :=
-    sys.promises.flatMap fun pr =>
-      (promiseDeps sys pr).filterMap fun (dep, _) =>
-        match sys.find? dep with
-        | some _ => some { src := .promise dep, kind := .leadsTo, dst := .promise pr.id } -- e +L e
-        | none   => none
+    g.promises.flatMap fun p =>
+      (deps g p).map fun d =>
+        { src := .promise d, kind := .leadsTo, dst := .promise p } -- e +L e
   { kindOf := sstNodeKind
     edges  := containmentEdges ++ participationEdges ++ expressionEdges ++ causalEdges }
 

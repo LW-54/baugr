@@ -1,192 +1,314 @@
-//! Multi-tenant cloud host tenancy (`arXiv:1505.01716v1` §4.1) using pure voluntary
-//! promises, polarity-polymorphic `Obs::bindings` / `Cond::bound`, and `+f(obs)`:
-//! host `host1` accepts tenant terms and port requests, grants each TCP port exclusively
-//! to at most one tenant by construction, and enables power only once a tenant actually
-//! accepts its granted lease.
+//! Multi-tenant exclusive port leasing with NON-BOOLEAN subjective trust assessments
+//! (`type Assessment = f32`), explicit `+`/`-` complementary acceptance, and a
+//! silent-listener auditor (`scope` vs `target`) (`baugr` v0.6).
 //!
 //! Run with: `cargo run --example tenancy`
 
-use baugr::{
-    AgentSet, BodyAlgebra, Cond, DeriveAlgebra, LocalView, Obs, Promise, PromiseSystem, SpecRef,
-};
+use std::collections::BTreeSet;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SvcOffer {
-    Terms,
-    PortReq { port: u16, proto_ver: u8 },
+use baugr::{Polarity, Promise, PromiseGraph};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CloudAgent {
+    Host(&'static str),
+    Tenant { name: &'static str, priority: u8 },
+    Auditor(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CloudBody {
+    PortRequest { port: u16, proto_ver: u8 },
     PortLease { port: u16, proto_ver: u8 },
-    Power,
+    AcceptedLease { port: u16, proto_ver: u8 },
+    AuditRecord { leased_to: &'static str, port: u16 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SvcUse {
-    AcceptTerms,
-    AcceptPortReqs { required_proto: u8 },
-    UseLease { port: u16, proto_ver: u8 },
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CloudKind {
+    RequestPort {
+        port: u16,
+        proto_ver: u8,
+    },
+    ExclusiveGrant {
+        port: u16,
+        min_proto: u8,
+        min_trust_pct: u8, // integer percentage for `Ord`
+        recipient: CloudAgent,
+    },
+    AcceptLease {
+        port: u16,
+        min_proto: u8,
+    },
+    AuditLeases,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HostRule {
-    /// Grants each requested port exclusively to the lexicographically first tenant
-    /// once terms are accepted (no port collision possible).
-    ExclusiveLease { tenant: &'static str, port: u16 },
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CloudPromise {
+    promiser: CloudAgent,
+    polarity: Polarity,
+    target: BTreeSet<CloudAgent>,
+    scope: BTreeSet<CloudAgent>,
+    kind: CloudKind,
 }
 
-struct CloudAlg;
+impl Promise for CloudPromise {
+    type Agent = CloudAgent;
+    type Body = CloudBody;
+    /// Non-boolean continuous trust score `α(observer, promise) ∈ [0.0, 1.0]`!
+    type Assessment = f32;
 
-impl BodyAlgebra for CloudAlg {
-    type Offer = SvcOffer;
-    type Use = SvcUse;
-    type Overlap = Option<(u16, u8)>;
+    fn promiser(&self) -> &CloudAgent {
+        &self.promiser
+    }
 
-    fn overlap(&self, o: &SvcOffer, u: &SvcUse) -> Option<Self::Overlap> {
-        match (o, u) {
-            (SvcOffer::Terms, SvcUse::AcceptTerms) => Some(None),
-            (SvcOffer::PortReq { port, proto_ver }, SvcUse::AcceptPortReqs { required_proto })
-                if proto_ver == required_proto =>
-            {
-                Some(Some((*port, *proto_ver)))
+    fn polarity(&self) -> Polarity {
+        self.polarity
+    }
+
+    fn target(&self) -> &BTreeSet<CloudAgent> {
+        &self.target
+    }
+
+    fn scope(&self) -> &BTreeSet<CloudAgent> {
+        &self.scope
+    }
+
+    fn observes(&self, other: &Self) -> bool {
+        if other == self {
+            return false;
+        }
+        match self.kind {
+            CloudKind::RequestPort { .. } => false,
+            CloudKind::ExclusiveGrant { .. } => {
+                other.polarity == Polarity::Plus
+                    && other.target.contains(&self.promiser)
+                    && matches!(other.kind, CloudKind::RequestPort { .. })
             }
-            (
-                SvcOffer::PortLease {
-                    port: op,
-                    proto_ver: ov,
-                },
-                SvcUse::UseLease {
-                    port: up,
-                    proto_ver: uv,
-                },
-            ) if op == up && ov == uv => Some(Some((*op, *ov))),
-            _ => None,
+            CloudKind::AcceptLease { .. } => {
+                other.polarity == Polarity::Plus
+                    && other.target.contains(&self.promiser)
+                    && matches!(other.kind, CloudKind::ExclusiveGrant { .. })
+            }
+            CloudKind::AuditLeases => {
+                // Silent listener observes grants in its scope even though NOT in `target`!
+                other.polarity == Polarity::Plus
+                    && matches!(other.kind, CloudKind::ExclusiveGrant { .. })
+            }
+        }
+    }
+
+    fn eval(&self, observed: &[(&Self, Option<&CloudBody>, f32)]) -> Option<CloudBody> {
+        match &self.kind {
+            CloudKind::RequestPort { port, proto_ver } => Some(CloudBody::PortRequest {
+                port: *port,
+                proto_ver: *proto_ver,
+            }),
+            CloudKind::ExclusiveGrant {
+                port,
+                min_proto,
+                min_trust_pct,
+                recipient,
+            } => {
+                let threshold = f32::from(*min_trust_pct) / 100.0;
+                // Deterministic priority winner among trusted, protocol-compatible requests for `port`.
+                let mut candidates: Vec<(u8, &CloudAgent, u8)> = observed
+                    .iter()
+                    .filter_map(|(pr, body, trust)| {
+                        if *trust >= threshold
+                            && let Some(CloudBody::PortRequest {
+                                port: rp,
+                                proto_ver,
+                            }) = body
+                            && *rp == *port
+                            && *proto_ver >= *min_proto
+                            && let CloudAgent::Tenant { priority, .. } = pr.promiser
+                        {
+                            Some((priority, &pr.promiser, *proto_ver))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
+                let (_, winner, ver) = candidates.first()?;
+                (*winner == recipient).then_some(CloudBody::PortLease {
+                    port: *port,
+                    proto_ver: *ver,
+                })
+            }
+            CloudKind::AcceptLease { port, min_proto } => {
+                observed.iter().find_map(|(_, body, trust)| match body {
+                    Some(CloudBody::PortLease {
+                        port: lp,
+                        proto_ver,
+                    }) if *trust >= 0.5 && *lp == *port && *proto_ver >= *min_proto => {
+                        Some(CloudBody::AcceptedLease {
+                            port: *lp,
+                            proto_ver: *proto_ver,
+                        })
+                    }
+                    _ => None,
+                })
+            }
+            CloudKind::AuditLeases => observed.iter().find_map(|(pr, body, trust)| {
+                if *trust >= 0.5
+                    && let Some(CloudBody::PortLease { port, .. }) = body
+                    && let CloudKind::ExclusiveGrant {
+                        recipient: CloudAgent::Tenant { name, .. },
+                        ..
+                    } = &pr.kind
+                {
+                    Some(CloudBody::AuditRecord {
+                        leased_to: name,
+                        port: *port,
+                    })
+                } else {
+                    None
+                }
+            }),
         }
     }
 }
 
-impl DeriveAlgebra<&'static str, &'static str, HostRule> for CloudAlg {
-    fn may_overlap(
-        &self,
-        offer: SpecRef<'_, SvcOffer, HostRule>,
-        use_: SpecRef<'_, SvcUse, HostRule>,
-    ) -> bool {
-        matches!(
-            (offer, use_),
-            (
-                SpecRef::Derived(HostRule::ExclusiveLease { .. }),
-                SpecRef::Fixed(SvcUse::UseLease { .. })
-            )
-        )
+struct TenancyHandles {
+    graph: PromiseGraph<CloudPromise>,
+    host: CloudAgent,
+    untrusted_t0: CloudAgent,
+    grant_t0: CloudPromise,
+    grant_t1: CloudPromise,
+    grant_t2: CloudPromise,
+    accept_t1: CloudPromise,
+    audit: CloudPromise,
+}
+
+fn build_tenancy() -> Result<TenancyHandles, Box<dyn std::error::Error>> {
+    let host = CloudAgent::Host("edge-host");
+    let untrusted_t0 = CloudAgent::Tenant {
+        name: "t0-untrusted",
+        priority: 0,
+    };
+    let t1 = CloudAgent::Tenant {
+        name: "t1-alpha",
+        priority: 1,
+    };
+    let t2 = CloudAgent::Tenant {
+        name: "t2-beta",
+        priority: 2,
+    };
+    let auditor = CloudAgent::Auditor("sec-audit");
+
+    let mut g = PromiseGraph::new();
+    for tenant in [&untrusted_t0, &t1, &t2] {
+        g.add_promise(CloudPromise {
+            promiser: tenant.clone(),
+            polarity: Polarity::Plus,
+            target: BTreeSet::from([host.clone()]),
+            scope: BTreeSet::from([host.clone()]),
+            kind: CloudKind::RequestPort {
+                port: 80,
+                proto_ver: 2,
+            },
+        });
     }
 
-    fn derive_offer(
-        &self,
-        rule: &HostRule,
-        obs: &LocalView<'_, &'static str, &'static str, Self>,
-    ) -> Option<SvcOffer> {
-        // Require at least one tenant to have accepted terms.
-        obs.bindings_of("h1:accept_terms").next()?;
-        let HostRule::ExclusiveLease { tenant, port } = rule;
-        // Pick the deterministic unique winner requesting `port` on `h1:recv_ports`.
-        let mut requesters: Vec<(&'static str, u8)> = obs
-            .bindings_of("h1:recv_ports")
-            .filter_map(|e| match e.overlap {
-                Some((p, ver)) if p == *port => Some((*e.partner_agent, ver)),
-                _ => None,
-            })
-            .collect();
-        requesters.sort_by_key(|(agent, _)| *agent);
-        let (winner, proto_ver) = requesters.first().copied()?;
-        (winner == *tenant).then_some(SvcOffer::PortLease {
-            port: *port,
-            proto_ver,
-        })
+    let mut grants = Vec::new();
+    for tenant in [&untrusted_t0, &t1, &t2] {
+        let grant = CloudPromise {
+            promiser: host.clone(),
+            polarity: Polarity::Plus,
+            target: BTreeSet::from([tenant.clone()]),
+            // Silent listener `auditor` observes via `scope` without being in `target`!
+            scope: BTreeSet::from([tenant.clone(), auditor.clone()]),
+            kind: CloudKind::ExclusiveGrant {
+                port: 80,
+                min_proto: 2,
+                min_trust_pct: 80,
+                recipient: tenant.clone(),
+            },
+        };
+        g.add_promise(grant.clone());
+        grants.push(grant);
     }
+
+    let [grant_t0, grant_t1, grant_t2]: [CloudPromise; 3] =
+        grants.try_into().map_err(|_| "expected 3 tenant grants")?;
+
+    let accept_t1 = CloudPromise {
+        promiser: t1,
+        polarity: Polarity::Minus,
+        target: BTreeSet::from([host.clone()]),
+        scope: BTreeSet::from([host.clone()]),
+        kind: CloudKind::AcceptLease {
+            port: 80,
+            min_proto: 2,
+        },
+    };
+    g.add_promise(accept_t1.clone());
+
+    let audit = CloudPromise {
+        promiser: auditor.clone(),
+        polarity: Polarity::Plus,
+        target: BTreeSet::from([auditor.clone()]),
+        scope: BTreeSet::from([auditor]),
+        kind: CloudKind::AuditLeases,
+    };
+    g.add_promise(audit.clone());
+
+    Ok(TenancyHandles {
+        graph: g,
+        host,
+        untrusted_t0,
+        grant_t0,
+        grant_t1,
+        grant_t2,
+        accept_t1,
+        audit,
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut sys = PromiseSystem::with_rules(CloudAlg);
-    sys.add_superagent("host1", false);
-    sys.contain("host1", "tenant1")?;
-    sys.contain("host1", "tenant2")?;
-
-    // Host accepts tenant terms and port requests requiring protocol v2.
-    sys.add_promise(
-        Promise::accept(
-            "h1:accept_terms",
-            "host1",
-            AgentSet::All,
-            SvcUse::AcceptTerms,
-        )
-        .with_scope(AgentSet::All),
-    );
-    sys.add_promise(
-        Promise::accept(
-            "h1:recv_ports",
-            "host1",
-            AgentSet::of(["tenant1", "tenant2"]),
-            SvcUse::AcceptPortReqs { required_proto: 2 },
-        )
-        .with_scope(AgentSet::All),
-    );
-
-    // Both tenants voluntarily request port 80; host1 grants port 80 exclusively to one winner!
-    for (t, req_id, use_id, lease_id) in [
-        ("tenant1", "t1:req_80", "t1:use_80", "h1:lease_t1"),
-        ("tenant2", "t2:req_80", "t2:use_80", "h1:lease_t2"),
-    ] {
-        sys.add_promise(Promise::offer(
-            req_id,
-            t,
-            AgentSet::single("host1"),
-            SvcOffer::PortReq {
-                port: 80,
-                proto_ver: 2,
-            },
-        ));
-        sys.add_promise(Promise::accept(
-            use_id,
-            t,
-            AgentSet::single("host1"),
-            SvcUse::UseLease {
-                port: 80,
-                proto_ver: 2,
-            },
-        ));
-        sys.add_promise(Promise::derive_offer(
-            lease_id,
-            "host1",
-            AgentSet::single(t),
-            [
-                Obs::bindings("h1:accept_terms"),
-                Obs::bindings("h1:recv_ports"),
-            ],
-            HostRule::ExclusiveLease {
-                tenant: t,
-                port: 80,
-            },
-        ));
+    let h = build_tenancy()?;
+    if !h.graph.lint().is_empty() {
+        return Err(format!("unexpected diagnostics: {:?}", h.graph.lint()).into());
     }
 
-    // Tenant1 signs terms; host powers up only once its granted lease offer is accepted (`Cond::bound`).
-    sys.add_promise(Promise::offer(
-        "t1:terms",
-        "tenant1",
-        AgentSet::single("host1"),
-        SvcOffer::Terms,
-    ));
-    sys.add_promise(Promise::offer_when(
-        "h1:power",
-        "host1",
-        AgentSet::All,
-        SvcOffer::Power,
-        Cond::bound("h1:lease_t1"),
-    ));
+    // Continuous trust α: `host` trusts `t0` only at 0.35 (< 0.80), so `t1` wins exclusively!
+    let r = h.graph.resolve(|obs, p| {
+        if *obs == h.host && p.promiser == h.untrusted_t0 {
+            0.35
+        } else {
+            0.95
+        }
+    })?;
 
-    let resolved = sys.resolve_optimistic()?;
+    let lease = CloudBody::PortLease {
+        port: 80,
+        proto_ver: 2,
+    };
+    let accept = CloudBody::AcceptedLease {
+        port: 80,
+        proto_ver: 2,
+    };
+    let audit = CloudBody::AuditRecord {
+        leased_to: "t1-alpha",
+        port: 80,
+    };
+    if r.get(&h.grant_t0).is_some()
+        || r.get(&h.grant_t1) != Some(&lease)
+        || r.get(&h.grant_t2).is_some()
+        || r.get(&h.accept_t1) != Some(&accept)
+        || r.get(&h.audit) != Some(&audit)
+    {
+        return Err("unexpected tenancy resolution".into());
+    }
+
     println!(
-        "Exclusive tenancy resolved: lease_t1={:?}, lease_t2={:?}, power_on={}",
-        resolved.offer("h1:lease_t1"),
-        resolved.offer("h1:lease_t2"),
-        resolved.is_quenched("h1:power"),
+        "Exclusive tenancy (trust α ∈ [0,1]): t0={:?}, t1={:?}, t2={:?}, t1_accept={:?}, audit={:?}",
+        r.get(&h.grant_t0),
+        r.get(&h.grant_t1),
+        r.get(&h.grant_t2),
+        r.get(&h.accept_t1),
+        r.get(&h.audit),
     );
     Ok(())
 }

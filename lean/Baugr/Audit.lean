@@ -1,9 +1,9 @@
 /-
-  Baugr.Audit — Mechanical Axiom Verification Gate (31 Audited Theorems, Zero sorryAx!)
+  Baugr.Audit — Mechanical Axiom Verification Gate (25 Audited Theorems, Zero sorryAx!)
 -/
 import Baugr
 
--- T5a–T5c: Strict γ(3,4) Semantic Spacetime & Coarse-Graining
+-- SST γ(3,4) & Coarse-Graining (8 theorems)
 #print axioms Baugr.LinkKind.inv_inv
 #print axioms Baugr.allowed_antisym
 #print axioms Baugr.hasEdge_inv
@@ -13,28 +13,22 @@ import Baugr
 #print axioms Baugr.inference_near_expresses
 #print axioms Baugr.coarseGrain_wellFormed
 
--- T1–T3: Value-Carrying Knaster-Tarski Quenching, Cycle Rejection, Convergence & Stratification Independence
-#print axioms Baugr.evalCond_mono
-#print axioms Baugr.evalCond_mono_pol
-#print axioms Baugr.quenchStep_mono
-#print axioms Baugr.quenchIter_le_any_prefixed
-#print axioms Baugr.quenchIter_chain
-#print axioms Baugr.cyclic_conditional_never_quenches
-#print axioms Baugr.stratified_agrees_with_positive
+-- Law IV: Pure F1 Stratification, Fixed-Point Exactness, Order Independence & Causal DAG (5 theorems)
 #print axioms Baugr.checkValidStratification_sound
-#print axioms Baugr.stratumStep_mono
-#print axioms Baugr.stratumIter_fixed_point
-#print axioms Baugr.evalStratified_fixed_point
+#print axioms Baugr.evalGraph_stable
+#print axioms Baugr.evalGraph_fixed_point
 #print axioms Baugr.stratification_independent
+#print axioms Baugr.causal_dag_no_closed_timelike_curve
 
--- T4: Axiom of Autonomy (Unconditional External Offer/Imposition Inertness)
-#print axioms Baugr.autonomy_unaccepted_offer_inert
+-- Law I: Non-Coercion / Axiom of Autonomy (2 theorems)
+#print axioms Baugr.autonomy_unobserved_promise_inert
+#print axioms Baugr.autonomy_out_of_scope_inert
 
--- T5d & T6: Canonical Functor Φ & Tight Reverse Light Cone Perturbation Containment (Zero Phantom Edges)
+-- Law III: Canonical Functor Φ & Reverse Light-Cone Locality over Arbitrary Assessment V (2 theorems)
 #print axioms Baugr.projectSst_wellFormed
 #print axioms Baugr.perturbation_in_reverse_cone
 
--- T0 & T7: O(1) Opaque-Chamber Theorem, Non-Piercing Encapsulation & Event-Horizon Vertex Cut
+-- Law II: O(1) Opaque-Chamber Equivalence, Non-Piercing & Event-Horizon Vertex Cut (8 theorems)
 #print axioms Baugr.noOpaqueWall_iff_sameChamberOrBorder
 #print axioms Baugr.noOpaqueWall_refl
 #print axioms Baugr.noOpaqueWall_symm

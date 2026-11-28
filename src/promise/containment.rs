@@ -1,17 +1,16 @@
-//! Strictly acyclic dressed superagent containment forest & O(1) Opaque-Chamber
-//! encapsulation (`arXiv:1505.01716v1` §§3.3–3.7; Lean 4 `noOpaqueWall_iff_sameChamberOrBorder`).
+//! Acyclic spatial containment forest & Opaque-Chamber boundaries (`arXiv:1505.01716v1` §§3.3–3.7).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::borrow::Borrow;
 use core::fmt;
 
-/// Error returned when a superagent containment operation violates the strict tree/forest invariant.
+/// Error returned when a containment edge violates the acyclic forest invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HierarchyError<A> {
+pub enum ContainmentError<A> {
     /// An agent cannot contain itself.
     SelfContainment(A),
     /// Placing `child` inside `superagent` would create a containment cycle because
-    /// `child` is already an ancestor of `superagent`.
+    /// `child` already contains `superagent`.
     Cycle {
         /// Intended containing superagent.
         superagent: A,
@@ -29,7 +28,7 @@ pub enum HierarchyError<A> {
     },
 }
 
-impl<A: fmt::Debug> fmt::Display for HierarchyError<A> {
+impl<A: fmt::Debug> fmt::Display for ContainmentError<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SelfContainment(a) => write!(f, "agent {a:?} cannot contain itself"),
@@ -49,22 +48,22 @@ impl<A: fmt::Debug> fmt::Display for HierarchyError<A> {
     }
 }
 
-impl<A: fmt::Debug> core::error::Error for HierarchyError<A> {}
+impl<A: fmt::Debug> core::error::Error for ContainmentError<A> {}
 
-/// Acyclic superagent containment forest with explicit opaque/transparent boundaries.
-#[derive(Clone, Debug)]
-pub struct Hierarchy<A> {
+/// Acyclic containment forest with opaque event-horizon boundary flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Containment<A> {
     pub agents: BTreeSet<A>,
     pub parent: BTreeMap<A, A>,
-    pub opaque_superagents: BTreeSet<A>,
+    pub opaque: BTreeSet<A>,
 }
 
-impl<A: Ord + Clone> Hierarchy<A> {
+impl<A: Ord + Clone> Containment<A> {
     pub const fn new() -> Self {
         Self {
             agents: BTreeSet::new(),
             parent: BTreeMap::new(),
-            opaque_superagents: BTreeSet::new(),
+            opaque: BTreeSet::new(),
         }
     }
 
@@ -72,27 +71,27 @@ impl<A: Ord + Clone> Hierarchy<A> {
         self.agents.insert(agent);
     }
 
-    pub fn add_superagent(&mut self, superagent: A, opaque: bool) {
-        self.agents.insert(superagent.clone());
+    pub fn set_opaque(&mut self, agent: A, opaque: bool) {
+        self.agents.insert(agent.clone());
         if opaque {
-            self.opaque_superagents.insert(superagent);
+            self.opaque.insert(agent);
         } else {
-            self.opaque_superagents.remove(&superagent);
+            self.opaque.remove(&agent);
         }
     }
 
-    pub fn contain(&mut self, superagent: A, child: A) -> Result<(), HierarchyError<A>> {
+    pub fn contain(&mut self, superagent: A, child: A) -> Result<(), ContainmentError<A>> {
         if superagent == child {
-            return Err(HierarchyError::SelfContainment(child));
+            return Err(ContainmentError::SelfContainment(child));
         }
         if self.is_strict_ancestor(&child, &superagent) {
-            return Err(HierarchyError::Cycle { superagent, child });
+            return Err(ContainmentError::Cycle { superagent, child });
         }
         if let Some(existing) = self.parent.get(&child) {
             if existing == &superagent {
                 return Ok(());
             }
-            return Err(HierarchyError::AlreadyContained {
+            return Err(ContainmentError::AlreadyContained {
                 child,
                 existing_parent: existing.clone(),
                 attempted_parent: superagent,
@@ -111,14 +110,14 @@ impl<A: Ord + Clone> Hierarchy<A> {
         self.parent.get(agent)
     }
 
-    /// Nearest strict opaque ancestor ("chamber") of `agent`, or `None` at the top level.
+    /// Nearest strict opaque ancestor ("chamber") of `agent`, or `None` at top level.
     pub fn chamber_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
     where
         A: Borrow<Q>,
     {
         let mut cur = self.parent.get(agent)?;
         loop {
-            if self.opaque_superagents.contains(cur.borrow()) {
+            if self.opaque.contains(cur.borrow()) {
                 return Some(cur);
             }
             cur = self.parent.get(cur.borrow())?;
@@ -159,31 +158,12 @@ impl<A: Ord + Clone> Hierarchy<A> {
         out
     }
 
-    /// Non-piercing chamber check (`noOpaqueWall_iff_sameChamberOrBorder`):
-    /// two agents share visibility iff they inhabit the same opaque chamber or one is
-    /// the enclosing opaque boundary of the other's chamber.
+    /// Exact Opaque-Chamber relation (`noOpaqueWall_iff_sameChamberOrBorder`):
+    /// two agents have no opaque wall between them iff they share a chamber or
+    /// one is the enclosing opaque surface of the other's chamber.
     pub fn no_opaque_wall(&self, a: &A, b: &A) -> bool {
         let ca = self.chamber_of(a);
         let cb = self.chamber_of(b);
         ca == cb || ca == Some(b) || cb == Some(a)
-    }
-
-    /// Precomputes the chamber map for all registered agents for O(1) repeated wall queries.
-    pub fn chamber_map(&self) -> BTreeMap<&A, Option<&A>> {
-        self.agents
-            .iter()
-            .map(|a| (a, self.chamber_of(a)))
-            .collect()
-    }
-
-    /// Direct visible interior relation: `me` strictly contains `sub` with NO intermediate
-    /// opaque superagent wall separating them (enforces recursive Russian-doll Law II).
-    pub fn visible_interior(&self, me: &A, sub: &A) -> bool {
-        self.is_strict_ancestor(me, sub) && self.no_opaque_wall(me, sub)
-    }
-
-    /// Unified autonomy boundary membership: `me` itself or a directly visible strict sub-agent.
-    pub fn in_boundary(&self, me: &A, sub: &A) -> bool {
-        sub == me || self.visible_interior(me, sub)
     }
 }

@@ -2,47 +2,81 @@
 //!
 //! A minimal, `#![no_std]` (`alloc`), zero-dependency, formally verified Rust
 //! library for **Promise Theory** and **Semantic Spacetime γ(3,4)**, derived
-//! directly from the primary mathematical literature of Jan Bergstra and
-//! Mark Burgess (`arXiv:0810.3294v5`, `1401.3381v1`, `1411.5563`,
-//! `1505.01716v1`, `1608.02193`, `2506.07756v2`, `2606.08552v1`) and
-//! machine-checked in Lean 4 (`lean/Baugr/Thm/`).
+//! directly from Jan Bergstra and Mark Burgess (`arXiv:0810.3294v5`, `1401.3381v1`,
+//! `1505.01716v1`, `2506.07756v2`, `2606.08552v1`) and machine-checked in Lean 4
+//! (`lean/Baugr/Thm/`).
 //!
 //! ## Quick Start
 //! ```
-//! use baugr::{AgentSet, Cond, Promise, PromiseSystem, SymmetricMeet};
+//! use std::collections::BTreeSet;
+//! use baugr::{Polarity, Promise, PromiseGraph};
 //!
-//! let mut sys = PromiseSystem::new(SymmetricMeet::new(|a: &u16, b: &u16| (a == b).then_some(*a)));
-//! sys.add_promise(Promise::offer("grid:mains", "grid", AgentSet::All, 230));
-//! sys.add_promise(Promise::accept("bat:sense", "battery", AgentSet::single("grid"), 230));
-//! sys.add_promise(
-//!     Promise::offer("bat:backup", "battery", AgentSet::All, 230)
-//!         .when(!Cond::bound("bat:sense")),
-//! );
+//! #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+//! enum PowerPromise {
+//!     Mains { target: BTreeSet<&'static str>, scope: BTreeSet<&'static str>, watts: u32 },
+//!     Backup { target: BTreeSet<&'static str>, scope: BTreeSet<&'static str>, watts: u32 },
+//! }
+//!
+//! impl Promise for PowerPromise {
+//!     type Agent = &'static str;
+//!     type Body = u32;
+//!     type Assessment = bool;
+//!
+//!     fn promiser(&self) -> &&'static str {
+//!         match self { Self::Mains { .. } => &"grid", Self::Backup { .. } => &"battery" }
+//!     }
+//!     fn polarity(&self) -> Polarity { Polarity::Plus }
+//!     fn target(&self) -> &BTreeSet<&'static str> {
+//!         match self { Self::Mains { target, .. } | Self::Backup { target, .. } => target }
+//!     }
+//!     fn scope(&self) -> &BTreeSet<&'static str> {
+//!         match self { Self::Mains { scope, .. } | Self::Backup { scope, .. } => scope }
+//!     }
+//!     fn observes(&self, other: &Self) -> bool {
+//!         matches!(self, Self::Backup { .. }) && matches!(other, Self::Mains { .. })
+//!     }
+//!     fn eval(&self, obs: &[(&Self, Option<&u32>, bool)]) -> Option<u32> {
+//!         match self {
+//!             Self::Mains { watts, .. } => Some(*watts),
+//!             Self::Backup { watts, .. } => {
+//!                 let mains_live = obs.iter().any(|(_, b, ok)| b.is_some() && *ok);
+//!                 (!mains_live).then_some(*watts)
+//!             }
+//!         }
+//!     }
+//! }
+//!
+//! let mut g = PromiseGraph::new();
+//! let mains = PowerPromise::Mains {
+//!     target: BTreeSet::from(["battery", "load"]),
+//!     scope: BTreeSet::from(["battery", "load"]),
+//!     watts: 5000,
+//! };
+//! let backup = PowerPromise::Backup {
+//!     target: BTreeSet::from(["load"]),
+//!     scope: BTreeSet::from(["load"]),
+//!     watts: 1500,
+//! };
+//! g.add_promise(mains.clone());
+//! g.add_promise(backup.clone());
 //!
 //! // Mains healthy -> backup stays inactive.
-//! let normal = sys.resolve_optimistic().unwrap();
-//! assert!(!normal.is_quenched("bat:backup"));
+//! assert!(!g.resolve_optimistic().unwrap().is_active(&backup));
 //!
-//! // Mains broken -> backup quenches via stratified negation.
-//! let outage = sys.resolve(|_, p| *p != "grid:mains").unwrap();
-//! assert!(outage.is_quenched("bat:backup"));
+//! // Mains broken at battery -> backup activates with 1500 W.
+//! let outage = g.resolve(|obs, p| !(*obs == "battery" && *p == mains)).unwrap();
+//! assert_eq!(outage.get(&backup), Some(&1500));
 //! ```
 //!
 //! ## Modules
-//! - [`promise`]: Autonomous agents, exact Bergstra–Burgess 4-tuple promises
-//!   (`⟨promiser, target, body|C, σ⟩` + `id`), 2 irreducible local observations
-//!   (`Obs::Promise`, `Obs::Bindings`), flat counting/threshold conditions (`Cond`),
-//!   unified 3-variant specifications (`Spec::Fixed`, `Spec::Conditional`, `Spec::Derived`),
-//!   mutual-information overlap (`b₁ ∩ b₂`), observer-local assessments `α(a, π)`, and
-//!   O(1) Opaque-Chamber dressed superagents.
-//! - [`spacetime`]: Strict typed Semantic Spacetime γ(3,4) with 3 node
-//!   meta-types (`Event`, `Thing`, `Concept`), 4 signed link meta-types
-//!   (`Near`, `±LeadsTo`, `±Contains`, `±Expresses`), dual-link normalized
-//!   causal light cones, kind-filtered sources/sinks/appointed hubs, and quotient
-//!   coarse-graining `G`.
-//! - [`projection`]: Canonical well-formed functor `Φ : PromiseSystem -> γ(3,4)`
-//!   (with event-horizon vertex-cut separation across opaque walls and zero phantom
-//!   causal edges on trivial thresholds) and superagent coarse-graining directories.
+//! - [`promise`]: Core [`Promise`] trait, [`Polarity`] (`+`/`-`), plain `BTreeSet`
+//!   target & visibility scopes, generic subjective assessments `α(observer, promise) -> V`,
+//!   opaque containment chambers, and single-pass acyclic resolution over [`PromiseGraph`].
+//! - [`spacetime`]: Strict typed Semantic Spacetime γ(3,4) with 3 node meta-types
+//!   (`Event`, `Thing`, `Concept`), 4 signed link meta-types (`Near`, `±LeadsTo`,
+//!   `±Contains`, `±Expresses`), dual-link normalized light cones, and quotient `coarse_grain`.
+//! - [`projection`]: Canonical well-formed functor `Φ : PromiseGraph -> γ(3,4)` and
+//!   superagent coarse-graining directories.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -55,9 +89,6 @@ pub mod spacetime;
 
 pub use projection::{CoarseGrainingDirectory, SstNode, directory_of, project_sst};
 pub use promise::{
-    AgentSet, AlgebraBody, AlgebraPromise, Binding, Body, BodyAlgebra, Cond, ConditionWarning,
-    DeriveAlgebra, EvalError, HierarchyError, IncompleteInfoWarning, LocalView, Obs,
-    ObservedBinding, Promise, PromiseMap, PromiseSystem, Resolved, Scope, Spec, SpecRef,
-    SymmetricMeet,
+    ContainmentError, CycleError, Diagnostic, Polarity, Promise, PromiseGraph, Resolved,
 };
 pub use spacetime::{CoarseGrainError, LinkKind, NodeKind, SstEdge, SstError, SstGraph};
