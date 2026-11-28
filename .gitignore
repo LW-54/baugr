@@ -3,6 +3,8 @@
 /demo/dist/
 /lean/.lake/
 /paper/*.pdf
+/paper/*.html
+/_site/
 /result
 /result-*
 *.log

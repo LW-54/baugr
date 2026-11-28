@@ -33,7 +33,7 @@ jobs:
             ${{ runner.os }}-baugr-pages-
             ${{ runner.os }}-baugr-demo-
 
-      - name: Verify Baugr core (7 hermetic Nix checks)
+      - name: Verify Baugr core (8 hermetic Nix checks)
         run: nix flake check -L
 
       - name: Test, lint, and build GPUI WebAssembly studio via Trunk
@@ -47,13 +47,16 @@ jobs:
             trunk build --release
           "
 
-      - name: Build formal Typst paper PDF and assemble GitHub Pages site
+      - name: Build Typst PDF & HTML paper and assemble Interactive Paper GitHub Pages site
         run: |
           nix build .#paper -o result-paper
+          nix build .#paper-html -o result-paper-html
           rm -rf _site
-          mkdir -p _site
-          cp -r demo/dist/. _site/
+          mkdir -p _site/studio
+          cp site/index.html site/style.css site/bridge.js _site/
           cp result-paper/baugr.pdf _site/baugr.pdf
+          cp result-paper-html/paper.html _site/paper.html
+          cp -r demo/dist/. _site/studio/
           touch _site/.nojekyll
 
       - uses: actions/configure-pages@v5

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Baugr — Interactive Paper &amp; Autonomous Promise Studio</title>
+  <meta name="description" content="A formally verified algebra of voluntary coordination in Semantic Spacetime γ(3,4) — interactive Typst paper synchronized with a live GPUI WebAssembly studio." />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body data-mode="split">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="brand" href="./">
+        <span class="brand-name">baugr</span>
+        <span class="brand-ver">v0.8</span>
+      </a>
+      <span class="sep" aria-hidden="true">·</span>
+      <span id="active-step-pill" class="step-pill">Step 01</span>
+    </div>
+
+    <nav class="mode-switch" role="tablist" aria-label="View mode">
+      <button type="button" class="mode-btn active" data-mode="split" role="tab" aria-selected="true">Interactive Paper</button>
+      <button type="button" class="mode-btn" data-mode="studio" role="tab" aria-selected="false">Studio</button>
+      <button type="button" class="mode-btn" data-mode="paper" role="tab" aria-selected="false">Paper</button>
+    </nav>
+
+    <div class="topbar-right">
+      <button type="button" id="sync-toggle" class="tool-btn active" aria-pressed="true" title="Synchronize paper scrolling with the live GPUI canvas">
+        <span class="sync-dot" aria-hidden="true"></span>
+        <span>Sync</span>
+      </button>
+      <a class="tool-btn" href="./baugr.pdf" target="_blank" rel="noopener">PDF ↗</a>
+      <a class="tool-btn" href="https://github.com/LW-54/baugr" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace">
+    <section class="paper-pane" id="paper-pane" aria-label="Formal Specification Paper">
+      <article id="paper-content" class="paper-content">
+        <div class="paper-loading">Loading formal Typst specification…</div>
+      </article>
+    </section>
+
+    <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize paper and studio panes" tabindex="0"></div>
+
+    <section class="studio-pane" id="studio-pane" aria-label="Live GPUI WebAssembly Studio">
+      <iframe
+        id="studio-frame"
+        class="studio-frame"
+        title="Baugr Interactive GPUI Studio"
+        allow="cross-origin-isolated"
+      ></iframe>
+    </section>
+  </main>
+
+  <script src="./bridge.js" defer></script>
+</body>
+</html>

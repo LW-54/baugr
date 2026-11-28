@@ -1,5 +1,4 @@
 # Baugr — thin zero-logic developer shortcuts (all real logic lives in `cargo`, `lake`, `typst`, and `nix`)
-
 default:
     @just --list
 
@@ -18,15 +17,16 @@ lean:
 drt: lean
     BAUGR_ORACLE=lean/.lake/build/bin/baugr-oracle cargo test --test drt
 
-# Compile formal Typst specification paper to paper/baugr.pdf
+# Compile formal Typst specification paper to PDF and interactive HTML
 paper:
     typst compile paper/baugr.typ paper/baugr.pdf
+    typst compile --features html --format html paper/baugr.typ paper/paper.html
 
-# Run full hermetic Nix flake verification suite (7 checks)
+# Run full hermetic Nix flake verification suite (8 checks)
 check:
     nix flake check -L
 
-# Launch interactive GPUI microgrid tutorial & studio natively (UI = Agent::UiConsole)
+# Launch interactive 10-step GPUI tutorial & studio natively (UI = Agent::UiConsole)
 demo:
     nix develop .#ui -c cargo run --manifest-path demo/Cargo.toml --release
 
