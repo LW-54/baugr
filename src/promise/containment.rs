@@ -110,6 +110,13 @@ impl<A: Ord + Clone> Containment<A> {
         self.parent.get(agent)
     }
 
+    pub fn is_opaque<Q: ?Sized + Ord>(&self, agent: &Q) -> bool
+    where
+        A: Borrow<Q>,
+    {
+        self.opaque.contains(agent)
+    }
+
     /// Nearest strict opaque ancestor ("chamber") of `agent`, or `None` at top level.
     pub fn chamber_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
     where
@@ -122,6 +129,14 @@ impl<A: Ord + Clone> Containment<A> {
             }
             cur = self.parent.get(cur.borrow())?;
         }
+    }
+
+    /// Precomputes the nearest strict opaque ancestor for every registered agent.
+    pub fn chamber_map(&self) -> BTreeMap<A, Option<A>> {
+        self.agents
+            .iter()
+            .map(|a| (a.clone(), self.chamber_of(a).cloned()))
+            .collect()
     }
 
     pub fn is_strict_ancestor<Q: ?Sized + Ord>(&self, ancestor: &Q, node: &Q) -> bool
@@ -142,28 +157,19 @@ impl<A: Ord + Clone> Containment<A> {
         }
     }
 
-    pub fn members_of<Q: ?Sized + Ord>(&self, superagent: &Q) -> BTreeSet<A>
-    where
-        A: Borrow<Q>,
-    {
-        let mut out = BTreeSet::new();
-        if let Some(a) = self.agents.get(superagent) {
-            out.insert(a.clone());
-        }
-        for a in &self.agents {
-            if self.is_strict_ancestor(superagent, a.borrow()) {
-                out.insert(a.clone());
-            }
-        }
-        out
-    }
-
     /// Exact Opaque-Chamber relation (`noOpaqueWall_iff_sameChamberOrBorder`):
     /// two agents have no opaque wall between them iff they share a chamber or
     /// one is the enclosing opaque surface of the other's chamber.
     pub fn no_opaque_wall(&self, a: &A, b: &A) -> bool {
         let ca = self.chamber_of(a);
         let cb = self.chamber_of(b);
+        ca == cb || ca == Some(b) || cb == Some(a)
+    }
+
+    /// $O(1)$ Opaque-Chamber check using a precomputed [`Self::chamber_map`].
+    pub fn no_opaque_wall_with_chambers(chambers: &BTreeMap<A, Option<A>>, a: &A, b: &A) -> bool {
+        let ca = chambers.get(a).and_then(Option::as_ref);
+        let cb = chambers.get(b).and_then(Option::as_ref);
         ca == cb || ca == Some(b) || cb == Some(a)
     }
 }

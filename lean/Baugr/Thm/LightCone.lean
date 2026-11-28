@@ -9,7 +9,7 @@ namespace Baugr
 
 /-- T5d: The canonical projection functor `Φ : PromiseGraph → γ(3,4)` ALWAYS emits
     a strictly well-formed Semantic Spacetime graph. -/
-theorem projectSst_wellFormed {A P B V : Type} [DecidableEq A]
+theorem projectSst_wellFormed {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) : (projectSst g).WellFormed := by
   intro e he
   simp only [projectSst, List.mem_append, List.mem_filterMap, List.mem_map, List.mem_flatMap] at he
@@ -26,7 +26,7 @@ theorem projectSst_wellFormed {A P B V : Type} [DecidableEq A]
   · subst hd; rfl
 
 /-- Helper: every normalized `+LeadsTo` edge in `Φ(g)` originates from a static dependency `d ∈ deps g p`. -/
-theorem leadsTo_gives_dep {A P B V : Type} [DecidableEq A]
+theorem leadsTo_gives_dep {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) {x y : SstNode A P}
     (hedge : (projectSst g).hasEdge x .leadsTo y) :
     ∃ p ∈ g.promises, ∃ d ∈ deps g p, x = .promise d ∧ y = .promise p := by
@@ -48,7 +48,7 @@ theorem leadsTo_gives_dep {A P B V : Type} [DecidableEq A]
     · cases heq
 
 /-- Helper: every dependency `d ∈ deps g p` for `p ∈ g.promises` appears as a `+LeadsTo` edge in `Φ(g)`. -/
-theorem dep_gives_leadsTo {A P B V : Type} [DecidableEq A]
+theorem dep_gives_leadsTo {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) {p d : P}
     (hp : p ∈ g.promises) (hd : d ∈ deps g p) :
     (projectSst g).hasEdge (.promise d) .leadsTo (.promise p) := by
@@ -59,7 +59,7 @@ theorem dep_gives_leadsTo {A P B V : Type} [DecidableEq A]
 
 /-- Local congruence of `evalPromise`: if states and assessments agree on every `d ∈ deps g p`,
     `evalPromise` yields the exact same `Option B`. -/
-theorem evalPromise_local {A P B V : Type} [DecidableEq A]
+theorem evalPromise_local {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (α₁ α₂ : Assessment A P V) (S₁ S₂ : State P B) (p : P)
     (hS : ∀ d ∈ deps g p, S₁ d = S₂ d)
     (hα : ∀ d ∈ deps g p, α₁ (g.promiser p) d = α₂ (g.promiser p) d) :

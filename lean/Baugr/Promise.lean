@@ -1,16 +1,17 @@
 /-
-  Baugr.Promise — Minimal Pure Promise Theory Core (Baugr v0.6, F1 Acyclic Stratified)
+  Baugr.Promise — Minimal Pure Promise Theory Core (Baugr v0.7, F1 Acyclic Stratified)
   Derived directly from Bergstra & Burgess:
     - 0810.3294v5 (Promise Graph, Polarity, Target vs. Scope, Subjective Assessment α)
     - 1401.3381v1 (Plus/Minus Polarity, Scope ∋ Promiser, Autonomy / Non-Coercion)
     - 1505.01716v1 (Dressed Superagents, Opaque Chambers, Irreducible Emergence)
     - 2606.08552v1 (Observer-Local Assessment α_a(π) -> V over Arbitrary Assessment Space V)
 
-  Zero BodyAlgebra, zero Cond/Obs/Spec DSL, zero forced IDs:
+  Zero BodyAlgebra, zero Cond/Obs/Spec DSL:
     - Polarity: `plus` (+) / `minus` (-)
     - Containment: acyclic superagent forest + opaque event horizons (`noOpaqueWall`)
-    - PromiseGraph: agents, containment, promises `P`, target/scope predicates,
-      voluntary `observes : P → P → Bool`, and pure `eval : P → List (P × Option B × V) → Option B`
+    - PromiseGraph: agents, containment, promises `P` (each with its own open payload in `B`),
+      target/scope predicates, voluntary `observes : P → P → Bool`, and pure
+      `eval : P → List (P × Option B × V) → Option B`
     - One uniform visibility law: `canObserve g obs p := inScope g p obs && noOpaqueWall ...`
     - Pure F1 strict DAG stratification: single-pass deterministic evaluation over any `B` and `V`!
 -/
@@ -70,8 +71,8 @@ def noOpaqueWall {A : Type} [DecidableEq A] (c : Containment A) (agents : List A
     else
       true
 
-/-- Complete Promise Graph over agent type `A`, promise type `P`, resolved body `B`,
-    and arbitrary observer-local assessment type `V` (mirrors Rust's `trait Promise` + `PromiseGraph<P>`). -/
+/-- Complete Promise Graph over agent type `A`, promise identity `P`, open payload universe `B`,
+    and arbitrary observer-local assessment type `V` (mirrors Rust's `Promise<A, B, V>` + `PromiseGraph<A, V>`). -/
 structure PromiseGraph (A P B V : Type) where
   agents      : List A
   promises    : List P
@@ -100,24 +101,24 @@ def canObserve {A P B V : Type} [DecidableEq A]
     (g : PromiseGraph A P B V) (obs : A) (pr : P) : Bool :=
   inScope g pr obs && noOpaqueWall g.containment g.agents obs (g.promiser pr)
 
-/-- Exact autonomy- and boundary-guarded static dependencies of promise `p`. -/
-def deps {A P B V : Type} [DecidableEq A]
+/-- Exact autonomy- and boundary-guarded static dependencies of promise `p` (excluding self). -/
+def deps {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (p : P) : List P :=
-  g.promises.filter fun d => canObserve g (g.promiser p) d && g.observes p d
+  g.promises.filter fun d => (d != p) && canObserve g (g.promiser p) d && g.observes p d
 
 /-- Pure F1 acyclic stratification: every observed dependency lies strictly in a lower stratum. -/
-def ValidStratification {A P B V : Type} [DecidableEq A]
+def ValidStratification {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (rank : P → Nat) : Prop :=
   ∀ p ∈ g.promises, ∀ d ∈ deps g p, rank d < rank p
 
 /-- Executable stratification validator (verified sound by `checkValidStratification_sound`). -/
-def checkValidStratification {A P B V : Type} [DecidableEq A]
+def checkValidStratification {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (rank : P → Nat) : Bool :=
   g.promises.all fun p =>
     (deps g p).all fun d => decide (rank d < rank p)
 
 /-- Evaluates a single promise `p` against already-resolved state `S` and observer-local `α`. -/
-def evalPromise {A P B V : Type} [DecidableEq A]
+def evalPromise {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (α : Assessment A P V)
     (S : State P B) (p : P) : Option B :=
   let obs := (deps g p).map fun d => (d, S d, α (g.promiser p) d)

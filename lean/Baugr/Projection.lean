@@ -21,7 +21,7 @@ def sstNodeKind {A P : Type} : SstNode A P → NodeKind
 
 /-- Canonical functor Φ : PromiseGraph → SstGraph (SstNode A P).
     Every emitted edge obeys strict γ(3,4) typing by construction (`projectSst_wellFormed`). -/
-def projectSst {A P B V : Type} [DecidableEq A]
+def projectSst {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) : SstGraph (SstNode A P) :=
   let containmentEdges : List (SstEdge (SstNode A P)) :=
     g.agents.filterMap fun a =>

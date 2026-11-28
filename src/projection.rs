@@ -11,36 +11,30 @@
 //! use std::collections::BTreeSet;
 //! use baugr::{Polarity, Promise, PromiseGraph, SstNode, project_sst};
 //!
-//! #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-//! struct P { promiser: &'static str, polarity: Polarity, target: BTreeSet<&'static str>, scope: BTreeSet<&'static str>, tag: &'static str }
-//!
-//! impl Promise for P {
-//!     type Agent = &'static str;
-//!     type Body = &'static str;
-//!     type Assessment = bool;
-//!     fn promiser(&self) -> &&'static str { &self.promiser }
-//!     fn polarity(&self) -> Polarity { self.polarity }
-//!     fn target(&self) -> &BTreeSet<&'static str> { &self.target }
-//!     fn scope(&self) -> &BTreeSet<&'static str> { &self.scope }
-//!     fn observes(&self, other: &Self) -> bool { self.tag == "p2" && other.tag == "p1" }
-//!     fn eval(&self, obs: &[(&Self, Option<&&'static str>, bool)]) -> Option<&'static str> {
-//!         (self.tag == "p1" || obs.iter().any(|(_, b, ok)| b.is_some() && *ok)).then_some(self.tag)
-//!     }
-//! }
-//!
-//! let mut g = PromiseGraph::new();
-//! let p1 = P { promiser: "a", polarity: Polarity::Plus, target: BTreeSet::from(["b"]), scope: BTreeSet::from(["b"]), tag: "p1" };
-//! let p2 = P { promiser: "b", polarity: Polarity::Plus, target: BTreeSet::from(["c"]), scope: BTreeSet::from(["c"]), tag: "p2" };
-//! g.add_promise(p1.clone());
-//! g.add_promise(p2.clone());
+//! let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+//! let p1 = g.add_promise(Promise::fixed(
+//!     "a",
+//!     Polarity::Plus,
+//!     BTreeSet::from(["b"]),
+//!     BTreeSet::from(["b"]),
+//!     "p1",
+//! ));
+//! let p2 = g.add_promise(Promise::new(
+//!     "b",
+//!     Polarity::Plus,
+//!     BTreeSet::from(["c"]),
+//!     BTreeSet::from(["c"]),
+//!     move |other| other.is(&p1),
+//!     |obs| obs.iter().any(|o| o.assessment && o.is_active()).then_some("p2"),
+//! ));
 //!
 //! let sst = project_sst(&g);
-//! assert!(sst.reverse_causal_cone(&SstNode::Promise(p2)).contains(&SstNode::Promise(p1)));
+//! assert!(sst.reverse_causal_cone(&SstNode::Promise(p2.id())).contains(&SstNode::Promise(p1.id())));
 //! ```
 
 use alloc::collections::BTreeSet;
 
-use crate::promise::{Promise, PromiseGraph};
+use crate::promise::{PromiseGraph, PromiseId};
 use crate::spacetime::{LinkKind, NodeKind, SstGraph};
 
 /// Typed node in the canonical γ(3,4) projection of a [`PromiseGraph`]:
@@ -84,15 +78,17 @@ pub struct CoarseGrainingDirectory<A, P> {
 /// - `Promise(p) --(+Expresses)--> Intent(p)` (`e +E c`)
 /// - `Promise(dep) --(+LeadsTo)--> Promise(p)` (`e +L e`)
 #[must_use]
-pub fn project_sst<P: Promise>(graph: &PromiseGraph<P>) -> SstGraph<SstNode<P::Agent, P>> {
+pub fn project_sst<A: Ord + Clone, V>(
+    graph: &PromiseGraph<A, V>,
+) -> SstGraph<SstNode<A, PromiseId>> {
     let mut sst = SstGraph::new();
 
     for a in graph.agents() {
         let _ = sst.add_node(SstNode::Agent(a.clone()), NodeKind::Thing);
     }
     for p in graph.promises() {
-        let _ = sst.add_node(SstNode::Promise(p.clone()), NodeKind::Event);
-        let _ = sst.add_node(SstNode::Intent(p.clone()), NodeKind::Concept);
+        let _ = sst.add_node(SstNode::Promise(p.id()), NodeKind::Event);
+        let _ = sst.add_node(SstNode::Intent(p.id()), NodeKind::Concept);
     }
 
     for (child, par) in graph.parents() {
@@ -105,26 +101,26 @@ pub fn project_sst<P: Promise>(graph: &PromiseGraph<P>) -> SstGraph<SstNode<P::A
 
     for p in graph.promises() {
         let _ = sst.add_edge(
-            SstNode::Promise(p.clone()),
+            SstNode::Promise(p.id()),
             LinkKind::Contains,
             SstNode::Agent(p.promiser().clone()),
         );
         let _ = sst.add_edge(
             SstNode::Agent(p.promiser().clone()),
             LinkKind::Expresses,
-            SstNode::Intent(p.clone()),
+            SstNode::Intent(p.id()),
         );
         let _ = sst.add_edge(
-            SstNode::Promise(p.clone()),
+            SstNode::Promise(p.id()),
             LinkKind::Expresses,
-            SstNode::Intent(p.clone()),
+            SstNode::Intent(p.id()),
         );
 
-        for dep in graph.deps_of(p) {
+        for dep in graph.dependencies_of(p.id()) {
             let _ = sst.add_edge(
-                SstNode::Promise(dep.clone()),
+                SstNode::Promise(dep),
                 LinkKind::LeadsTo,
-                SstNode::Promise(p.clone()),
+                SstNode::Promise(p.id()),
             );
         }
     }
@@ -134,10 +130,10 @@ pub fn project_sst<P: Promise>(graph: &PromiseGraph<P>) -> SstGraph<SstNode<P::A
 
 /// Extracts the [`CoarseGrainingDirectory`] of `superagent`.
 #[must_use]
-pub fn directory_of<P: Promise>(
-    graph: &PromiseGraph<P>,
-    superagent: &P::Agent,
-) -> CoarseGrainingDirectory<P::Agent, P> {
+pub fn directory_of<A: Ord + Clone, V>(
+    graph: &PromiseGraph<A, V>,
+    superagent: &A,
+) -> CoarseGrainingDirectory<A, PromiseId> {
     let mut interior_agents = BTreeSet::new();
     for a in graph.agents() {
         if graph.is_strict_ancestor(superagent, a) {
@@ -149,9 +145,9 @@ pub fn directory_of<P: Promise>(
     let mut surface_promises = BTreeSet::new();
     for p in graph.promises() {
         if p.promiser() == superagent {
-            surface_promises.insert(p.clone());
+            surface_promises.insert(p.id());
         } else if interior_agents.contains(p.promiser()) {
-            interior_promises.insert(p.clone());
+            interior_promises.insert(p.id());
         }
     }
 

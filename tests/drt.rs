@@ -2,7 +2,7 @@
 //! plus standalone randomized property verification of all formal theorems (T0–T7).
 //!
 //! - Runs 500 randomized acyclic `PromiseGraph` cases with:
-//!   - `Polarity::{Plus, Minus}`, explicit `BTreeSet` `target` & `scope`
+//!   - Concrete `Promise<usize, usize, usize>` values, `Polarity::{Plus, Minus}`, plain `BTreeSet` `target` & `scope`
 //!   - Uniform `can_observe = in_scope && no_opaque_wall`
 //!   - **Non-boolean subjective assessments `V = usize` (`0..=3`)**
 //!   - Non-monotonic XOR/OR `eval` rules, explicit & polarity/target-filtered `observes`,
@@ -20,7 +20,10 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use baugr::{LinkKind, NodeKind, Polarity, Promise, PromiseGraph, Resolved, SstNode, project_sst};
+use baugr::{
+    LinkKind, NodeKind, Polarity, Promise, PromiseGraph, PromiseHandle, PromiseId, Resolved,
+    SstNode, project_sst,
+};
 
 /// Deterministic xorshift64* PRNG (zero external crate dependencies).
 struct Rng(u64);
@@ -53,76 +56,23 @@ impl Rng {
     }
 }
 
-/// Deterministic DRT promise mirroring `Baugr.Oracle.Main` 1:1.
-/// Note: `idx` is placed first purely so `Ord` matches the Lean oracle's promise list order
-/// for deterministic non-commutative fold verification.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DrtPromise {
+struct RawPromiseMeta {
     idx: usize,
+    handle: PromiseHandle<usize>,
     promiser: usize,
     polarity: Polarity,
     target: BTreeSet<usize>,
     scope: BTreeSet<usize>,
     seed: usize,
-    obs_mode: usize, // 0 = explicit ids only, 1 = + Plus targeting promiser, 2 = + Minus targeting promiser
+    obs_mode: usize,
     obs_ids: BTreeSet<usize>,
-}
-
-impl Promise for DrtPromise {
-    type Agent = usize;
-    type Body = usize;
-    /// Non-boolean subjective assessment value (`0..=3`).
-    type Assessment = usize;
-
-    fn promiser(&self) -> &usize {
-        &self.promiser
-    }
-
-    fn polarity(&self) -> Polarity {
-        self.polarity
-    }
-
-    fn target(&self) -> &BTreeSet<usize> {
-        &self.target
-    }
-
-    fn scope(&self) -> &BTreeSet<usize> {
-        &self.scope
-    }
-
-    fn observes(&self, other: &Self) -> bool {
-        self.obs_ids.contains(&other.idx)
-            || (self.obs_mode == 1
-                && other.polarity == Polarity::Plus
-                && other.target.contains(&self.promiser))
-            || (self.obs_mode == 2
-                && other.polarity == Polarity::Minus
-                && other.target.contains(&self.promiser))
-    }
-
-    fn eval(&self, observed: &[(&Self, Option<&usize>, usize)]) -> Option<usize> {
-        let mut acc = self.seed;
-        for &(_, body_opt, v) in observed {
-            match body_opt {
-                Some(&b) => {
-                    if v != 0 {
-                        acc = ((acc ^ b.saturating_add(v)) | (v & 3)) & 15;
-                    }
-                }
-                None => {
-                    acc = (acc ^ v.saturating_add(1)) & 15;
-                }
-            }
-        }
-        let out = acc & 15;
-        (out != 0).then_some(out)
-    }
 }
 
 struct GeneratedCase {
     num_agents: usize,
-    graph: PromiseGraph<DrtPromise>,
-    promises_by_idx: Vec<DrtPromise>,
+    graph: PromiseGraph<usize, usize>,
+    metas: Vec<RawPromiseMeta>,
+    id_to_idx: BTreeMap<PromiseId, usize>,
     assess: BTreeMap<(usize, usize), usize>,
 }
 
@@ -136,10 +86,93 @@ fn gen_agent_set(rng: &mut Rng, num_agents: usize) -> BTreeSet<usize> {
     set
 }
 
+fn build_random_promise(
+    rng: &mut Rng,
+    num_agents: usize,
+    idx: usize,
+    prev_metas: &[RawPromiseMeta],
+) -> (Promise<usize, usize, usize>, RawPromiseMeta) {
+    let promiser = rng.range(num_agents);
+    let polarity = if rng.coin(1, 2) {
+        Polarity::Plus
+    } else {
+        Polarity::Minus
+    };
+    let target = gen_agent_set(rng, num_agents);
+    let scope = if rng.coin(1, 2) {
+        target.clone()
+    } else {
+        gen_agent_set(rng, num_agents)
+    };
+    let seed = rng.range(16);
+    let obs_mode = if rng.coin(2, 3) {
+        0
+    } else {
+        1_usize.saturating_add(rng.range(2))
+    };
+    let mut obs_ids = BTreeSet::new();
+    let mut observed_handles = BTreeSet::new();
+    for d in 0..idx {
+        if rng.coin(1, 3)
+            && let Some(prev) = prev_metas.get(d)
+        {
+            obs_ids.insert(d);
+            observed_handles.insert(prev.handle.id());
+        }
+    }
+
+    let pr = Promise::new(
+        promiser,
+        polarity,
+        target.clone(),
+        scope.clone(),
+        move |other| {
+            observed_handles.contains(&other.id())
+                || (obs_mode == 1
+                    && other.polarity() == Polarity::Plus
+                    && other.target().contains(&promiser))
+                || (obs_mode == 2
+                    && other.polarity() == Polarity::Minus
+                    && other.target().contains(&promiser))
+        },
+        move |observed| {
+            let mut acc = seed;
+            for o in observed {
+                let v = o.assessment;
+                match o.body::<usize>() {
+                    Some(&b) => {
+                        if v != 0 {
+                            acc = ((acc ^ b.saturating_add(v)) | (v & 3)) & 15;
+                        }
+                    }
+                    None => {
+                        acc = (acc ^ v.saturating_add(1)) & 15;
+                    }
+                }
+            }
+            let out = acc & 15;
+            (out != 0).then_some(out)
+        },
+    );
+    let handle = pr.handle();
+    let meta = RawPromiseMeta {
+        idx,
+        handle,
+        promiser,
+        polarity,
+        target,
+        scope,
+        seed,
+        obs_mode,
+        obs_ids,
+    };
+    (pr, meta)
+}
+
 fn generate_acyclic_case(rng: &mut Rng) -> GeneratedCase {
     loop {
         let num_agents = 3_usize.saturating_add(rng.range(6)); // 3..=8 agents
-        let mut graph = PromiseGraph::new();
+        let mut graph: PromiseGraph<usize, usize> = PromiseGraph::new();
         for a in 0..num_agents {
             graph.add_agent(a);
             if rng.coin(1, 3) {
@@ -155,46 +188,14 @@ fn generate_acyclic_case(rng: &mut Rng) -> GeneratedCase {
         }
 
         let num_promises = 4_usize.saturating_add(rng.range(9)); // 4..=12 promises
-        let mut promises_by_idx = Vec::with_capacity(num_promises);
+        let mut metas: Vec<RawPromiseMeta> = Vec::with_capacity(num_promises);
+        let mut id_to_idx: BTreeMap<PromiseId, usize> = BTreeMap::new();
+
         for idx in 0..num_promises {
-            let promiser = rng.range(num_agents);
-            let polarity = if rng.coin(1, 2) {
-                Polarity::Plus
-            } else {
-                Polarity::Minus
-            };
-            let target = gen_agent_set(rng, num_agents);
-            let scope = if rng.coin(1, 2) {
-                target.clone()
-            } else {
-                gen_agent_set(rng, num_agents)
-            };
-            let seed = rng.range(16);
-            let obs_mode = if rng.coin(2, 3) {
-                0
-            } else {
-                1_usize.saturating_add(rng.range(2))
-            };
-            let mut obs_ids = BTreeSet::new();
-            // Bias toward lower indices so acyclic graphs generate rapidly while still allowing mode 1/2
-            // to create realistic cross-index dependencies and occasional cycles (filtered below).
-            for d in 0..idx {
-                if rng.coin(1, 3) {
-                    obs_ids.insert(d);
-                }
-            }
-            let pr = DrtPromise {
-                idx,
-                promiser,
-                polarity,
-                target,
-                scope,
-                seed,
-                obs_mode,
-                obs_ids,
-            };
-            graph.add_promise(pr.clone());
-            promises_by_idx.push(pr);
+            let (pr, meta) = build_random_promise(rng, num_agents, idx, &metas);
+            let handle = graph.add_promise(pr);
+            id_to_idx.insert(handle.id(), idx);
+            metas.push(meta);
         }
 
         if graph.stratify().is_err() {
@@ -214,7 +215,8 @@ fn generate_acyclic_case(rng: &mut Rng) -> GeneratedCase {
         return GeneratedCase {
             num_agents,
             graph,
-            promises_by_idx,
+            metas,
+            id_to_idx,
             assess,
         };
     }
@@ -231,7 +233,7 @@ fn fmt_set(set: &BTreeSet<usize>) -> String {
     }
 }
 
-fn serialize_case(case: &GeneratedCase, strata: &BTreeMap<DrtPromise, usize>) -> String {
+fn serialize_case(case: &GeneratedCase, strata: &BTreeMap<PromiseId, usize>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "AGENTS {}", case.num_agents);
     for (child, parent) in case.graph.parents() {
@@ -240,37 +242,39 @@ fn serialize_case(case: &GeneratedCase, strata: &BTreeMap<DrtPromise, usize>) ->
     for op in case.graph.opaque_agents() {
         let _ = writeln!(out, "OPAQUE {op}");
     }
-    for pr in case.graph.promises() {
+    for m in &case.metas {
         let _ = writeln!(
             out,
             "PROMISE {} {} {} {} {} {} {} {}",
-            pr.idx,
-            pr.promiser,
-            pr.polarity,
-            fmt_set(&pr.target),
-            fmt_set(&pr.scope),
-            pr.seed,
-            pr.obs_mode,
-            fmt_set(&pr.obs_ids),
+            m.idx,
+            m.promiser,
+            m.polarity,
+            fmt_set(&m.target),
+            fmt_set(&m.scope),
+            m.seed,
+            m.obs_mode,
+            fmt_set(&m.obs_ids),
         );
     }
     for ((obs, pid), val) in &case.assess {
         let _ = writeln!(out, "ASSESS {obs} {pid} {val}");
     }
     let max_s = strata.values().copied().max().unwrap_or(0);
-    for (pr, r) in strata {
-        let _ = writeln!(out, "STRATUM {} {r}", pr.idx);
+    for m in &case.metas {
+        if let Some(r) = strata.get(&m.handle.id()) {
+            let _ = writeln!(out, "STRATUM {} {r}", m.idx);
+        }
     }
     let _ = writeln!(out, "MAX_STRATUM {max_s}");
     out.push_str("END_CASE\n");
     out
 }
 
-fn fmt_sst_node(n: &SstNode<usize, DrtPromise>) -> String {
+fn fmt_sst_node(n: &SstNode<usize, PromiseId>, id_to_idx: &BTreeMap<PromiseId, usize>) -> String {
     match n {
         SstNode::Agent(a) => format!("t:{a}"),
-        SstNode::Promise(p) => format!("e:{}", p.idx),
-        SstNode::Intent(p) => format!("c:{}", p.idx),
+        SstNode::Promise(p) => format!("e:{}", id_to_idx.get(p).copied().unwrap_or(usize::MAX)),
+        SstNode::Intent(p) => format!("c:{}", id_to_idx.get(p).copied().unwrap_or(usize::MAX)),
     }
 }
 
@@ -287,11 +291,13 @@ const fn fmt_sst_link(k: LinkKind) -> &'static str {
 }
 
 struct CheckedCase {
-    resolved: Resolved<DrtPromise>,
-    sst: baugr::SstGraph<SstNode<usize, DrtPromise>>,
+    metas: Vec<RawPromiseMeta>,
+    id_to_idx: BTreeMap<PromiseId, usize>,
+    resolved: Resolved<usize>,
+    sst: baugr::SstGraph<SstNode<usize, PromiseId>>,
 }
 
-fn check_opaque_boundary_ref(graph: &PromiseGraph<DrtPromise>, a: usize, b: usize) -> bool {
+fn check_opaque_boundary_ref(graph: &PromiseGraph<usize, usize>, a: usize, b: usize) -> bool {
     for s in graph.opaque_agents() {
         let a_strict = graph.is_strict_ancestor(s, &a);
         let b_strict = graph.is_strict_ancestor(s, &b);
@@ -307,8 +313,8 @@ fn check_opaque_boundary_ref(graph: &PromiseGraph<DrtPromise>, a: usize, b: usiz
 fn check_theorem_invariants(
     rng: &mut Rng,
     case: &GeneratedCase,
-    resolved: &Resolved<DrtPromise>,
-    sst: &baugr::SstGraph<SstNode<usize, DrtPromise>>,
+    resolved: &Resolved<usize>,
+    sst: &baugr::SstGraph<SstNode<usize, PromiseId>>,
 ) -> Result<(), String> {
     // Property 0 (T0 Opaque-Chamber Theorem): 3-comparison chamber check matches full quantifier!
     for a in 0..case.num_agents {
@@ -334,12 +340,14 @@ fn check_theorem_invariants(
         }
         if edge.kind == LinkKind::LeadsTo
             && let (SstNode::Promise(pd), SstNode::Promise(pp)) = (&edge.src, &edge.dst)
-            && !check_opaque_boundary_ref(&case.graph, pd.promiser, pp.promiser)
         {
-            return Err(format!(
-                "T7c violation: +LeadsTo edge {}->{} crossed an opaque wall!",
-                pd.idx, pp.idx
-            ));
+            let p_d = case.graph.promise(*pd).ok_or("missing dep promise")?;
+            let p_p = case.graph.promise(*pp).ok_or("missing target promise")?;
+            if !check_opaque_boundary_ref(&case.graph, *p_d.promiser(), *p_p.promiser()) {
+                return Err(format!(
+                    "T7c violation: +LeadsTo edge {pd:?}->{pp:?} crossed an opaque wall!"
+                ));
+            }
         }
     }
     if !sst
@@ -353,12 +361,12 @@ fn check_theorem_invariants(
     // Property 3 (T7a): `can_observe` never pierces an opaque boundary!
     for obs in 0..case.num_agents {
         for pr in case.graph.promises() {
-            if case.graph.can_observe(&obs, pr)
-                && !check_opaque_boundary_ref(&case.graph, obs, pr.promiser)
+            if case.graph.can_observe(&obs, pr.id())
+                && !check_opaque_boundary_ref(&case.graph, obs, *pr.promiser())
             {
                 return Err(format!(
-                    "T7a violation: agent {obs} observed promise {} across an opaque wall!",
-                    pr.idx
+                    "T7a violation: agent {obs} observed promise {:?} across an opaque wall!",
+                    pr.id()
                 ));
             }
         }
@@ -366,27 +374,27 @@ fn check_theorem_invariants(
 
     // Property 4 (T6 Law III over non-boolean `V = usize`):
     // Perturbing assessments OUTSIDE `J⁻(target)` never changes target's resolved `Option<usize>`!
-    let target_idx = rng.range(case.promises_by_idx.len());
-    let target_pr = case
-        .promises_by_idx
-        .get(target_idx)
-        .ok_or("missing target promise")?;
-    let rev_cone = sst.reverse_causal_cone(&SstNode::Promise(target_pr.clone()));
+    let target_idx = rng.range(case.metas.len());
+    let target_meta = case.metas.get(target_idx).ok_or("missing target promise")?;
+    let rev_cone = sst.reverse_causal_cone(&SstNode::Promise(target_meta.handle.id()));
     let mut perturbed = case.assess.clone();
     for obs in 0..case.num_agents {
-        for pr in &case.promises_by_idx {
-            if !rev_cone.contains(&SstNode::Promise(pr.clone())) {
-                let cur = perturbed.get(&(obs, pr.idx)).copied().unwrap_or(2);
+        for m in &case.metas {
+            if !rev_cone.contains(&SstNode::Promise(m.handle.id())) {
+                let cur = perturbed.get(&(obs, m.idx)).copied().unwrap_or(2);
                 let next = cur.saturating_add(1).checked_rem(4).unwrap_or(0);
-                perturbed.insert((obs, pr.idx), next);
+                perturbed.insert((obs, m.idx), next);
             }
         }
     }
     let resolved_perturbed = case
         .graph
-        .resolve(|obs, pr| perturbed.get(&(*obs, pr.idx)).copied().unwrap_or(2))
+        .resolve(|obs, pr| {
+            let idx = case.id_to_idx.get(&pr.id()).copied().unwrap_or(usize::MAX);
+            perturbed.get(&(*obs, idx)).copied().unwrap_or(2)
+        })
         .map_err(|e| format!("perturbed resolve failed: {e}"))?;
-    if resolved.get(target_pr) != resolved_perturbed.get(target_pr) {
+    if resolved.get(&target_meta.handle) != resolved_perturbed.get(&target_meta.handle) {
         return Err(
             "T6 violation: perturbation outside reverse light cone altered target body!"
                 .to_string(),
@@ -437,9 +445,9 @@ fn verify_against_lean_oracle(
         }
 
         let mut rust_bodies: BTreeSet<String> = BTreeSet::new();
-        for (pr, body_opt) in &checked.resolved.bodies {
-            if let Some(v) = body_opt {
-                rust_bodies.insert(format!("{}:{v}", pr.idx));
+        for m in &checked.metas {
+            if let Some(v) = checked.resolved.get(&m.handle) {
+                rust_bodies.insert(format!("{}:{v}", m.idx));
             }
         }
         let expected_b = format!(
@@ -456,9 +464,9 @@ fn verify_against_lean_oracle(
         for e in checked.sst.edges() {
             rust_sst.insert(format!(
                 "{}->{}->{}",
-                fmt_sst_node(&e.src),
+                fmt_sst_node(&e.src, &checked.id_to_idx),
                 fmt_sst_link(e.kind),
-                fmt_sst_node(&e.dst)
+                fmt_sst_node(&e.dst, &checked.id_to_idx)
             ));
         }
         let expected_s = format!("SST {}", rust_sst.into_iter().collect::<Vec<_>>().join(" "));
@@ -476,7 +484,7 @@ fn verify_against_lean_oracle(
 
 #[test]
 fn randomized_theorem_properties_and_optional_lean_drt() {
-    let mut rng = Rng::new(0xBA09_0006_CAFE_BABE);
+    let mut rng = Rng::new(0xBA09_0007_CAFE_BABE);
     let num_cases = 500;
     let mut cases = Vec::with_capacity(num_cases);
     let mut oracle_input = String::new();
@@ -485,12 +493,20 @@ fn randomized_theorem_properties_and_optional_lean_drt() {
         let case = generate_acyclic_case(&mut rng);
         let resolved = case
             .graph
-            .resolve(|obs, pr| case.assess.get(&(*obs, pr.idx)).copied().unwrap_or(2))
+            .resolve(|obs, pr| {
+                let idx = case.id_to_idx.get(&pr.id()).copied().unwrap_or(usize::MAX);
+                case.assess.get(&(*obs, idx)).copied().unwrap_or(2)
+            })
             .expect("acyclic case must resolve");
         let sst = project_sst(&case.graph);
         check_theorem_invariants(&mut rng, &case, &resolved, &sst).expect("theorem invariants");
         oracle_input.push_str(&serialize_case(&case, &resolved.strata));
-        cases.push(CheckedCase { resolved, sst });
+        cases.push(CheckedCase {
+            metas: case.metas,
+            id_to_idx: case.id_to_idx,
+            resolved,
+            sst,
+        });
     }
 
     if let Ok(oracle_path) = std::env::var("BAUGR_ORACLE") {

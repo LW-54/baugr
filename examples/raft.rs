@@ -1,5 +1,7 @@
-//! Opaque Raft consensus superagent with 2-of-3 emergent surface durability,
-//! blocked piercing, coarse-graining directory, and reverse light-cone isolation (`baugr` v0.6).
+//! Opaque 3-replica Raft cluster with emergent 2-of-3 durability quorum (`baugr` v0.7).
+//!
+//! Each promise is implemented separately with its own payload type (`ReplicaVote`,
+//! `DurableWrites`, `AppReady`) — zero central enum!
 //!
 //! Run with: `cargo run --example raft`
 
@@ -7,196 +9,116 @@ use std::collections::BTreeSet;
 
 use baugr::{Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum RaftAgent {
-    Cluster(&'static str),
-    Replica(&'static str),
-    Client(&'static str),
-    Metrics(&'static str),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplicaVote;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DurableWrites {
+    healthy_replicas: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum RaftKind {
-    Replicate,
-    DurableQuorum { min_replicas: usize },
-    UseDurable,
-    AppReady,
-    AttemptPierce,
-    ScrapeMetrics,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppReady;
+
+fn replica_vote_promise(
+    replica: &'static str,
+    cluster: &'static str,
+) -> Promise<&'static str, ReplicaVote, bool> {
+    Promise::fixed(
+        replica,
+        Polarity::Plus,
+        BTreeSet::from([cluster]),
+        BTreeSet::from([cluster]),
+        ReplicaVote,
+    )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RaftPromise {
-    promiser: RaftAgent,
-    polarity: Polarity,
-    target: BTreeSet<RaftAgent>,
-    scope: BTreeSet<RaftAgent>,
-    kind: RaftKind,
+fn cluster_durable_promise(
+    cluster: &'static str,
+    client: &'static str,
+    quorum: usize,
+) -> Promise<&'static str, DurableWrites, bool> {
+    Promise::new(
+        cluster,
+        Polarity::Plus,
+        BTreeSet::from([client]),
+        BTreeSet::from([client]),
+        move |other| {
+            other.polarity() == Polarity::Plus
+                && other.target().contains(&cluster)
+                && other.body_is::<ReplicaVote>()
+        },
+        move |observed| {
+            let healthy = observed
+                .iter()
+                .filter(|o| o.assessment && o.body::<ReplicaVote>().is_some())
+                .count();
+            (healthy >= quorum).then_some(DurableWrites {
+                healthy_replicas: healthy,
+            })
+        },
+    )
 }
 
-impl Promise for RaftPromise {
-    type Agent = RaftAgent;
-    type Body = &'static str;
-    type Assessment = bool;
-
-    fn promiser(&self) -> &RaftAgent {
-        &self.promiser
-    }
-
-    fn polarity(&self) -> Polarity {
-        self.polarity
-    }
-
-    fn target(&self) -> &BTreeSet<RaftAgent> {
-        &self.target
-    }
-
-    fn scope(&self) -> &BTreeSet<RaftAgent> {
-        &self.scope
-    }
-
-    fn observes(&self, other: &Self) -> bool {
-        if other == self {
-            return false;
-        }
-        match self.kind {
-            RaftKind::Replicate | RaftKind::ScrapeMetrics => false,
-            RaftKind::DurableQuorum { .. } => {
-                other.kind == RaftKind::Replicate && other.target.contains(&self.promiser)
-            }
-            RaftKind::UseDurable => {
-                other.polarity == Polarity::Plus
-                    && matches!(other.kind, RaftKind::DurableQuorum { .. })
-                    && self.target.contains(&other.promiser)
-            }
-            RaftKind::AppReady => {
-                other.promiser == self.promiser && other.kind == RaftKind::UseDurable
-            }
-            RaftKind::AttemptPierce => {
-                other.kind == RaftKind::Replicate && self.target.contains(&other.promiser)
-            }
-        }
-    }
-
-    fn eval(&self, observed: &[(&Self, Option<&&'static str>, bool)]) -> Option<&'static str> {
-        match self.kind {
-            RaftKind::Replicate => Some("log-replicated"),
-            RaftKind::ScrapeMetrics => Some("metrics-ok"),
-            RaftKind::DurableQuorum { min_replicas } => {
-                let kept = observed
-                    .iter()
-                    .filter(|(_, body, ok)| body.is_some() && *ok)
-                    .count();
-                (kept >= min_replicas).then_some("durable-kv")
-            }
-            RaftKind::UseDurable => observed
+fn app_ready_promise(
+    app: &'static str,
+    target: &'static str,
+) -> Promise<&'static str, AppReady, bool> {
+    Promise::new(
+        app,
+        Polarity::Minus,
+        BTreeSet::from([target]),
+        BTreeSet::from([target]),
+        move |other| {
+            other.polarity() == Polarity::Plus
+                && *other.promiser() == target
+                && other.target().contains(&app)
+                && (other.body_is::<DurableWrites>() || other.body_is::<ReplicaVote>())
+        },
+        |observed| {
+            observed
                 .iter()
-                .any(|(_, body, ok)| body.is_some() && *ok)
-                .then_some("using-kv"),
-            RaftKind::AppReady => observed
-                .iter()
-                .any(|(_, body, ok)| body.is_some() && *ok)
-                .then_some("app-ready"),
-            RaftKind::AttemptPierce => observed
-                .iter()
-                .any(|(_, body, ok)| body.is_some() && *ok)
-                .then_some("pierced"),
-        }
-    }
+                .any(|o| o.assessment && o.is_active())
+                .then_some(AppReady)
+        },
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let raft = RaftAgent::Cluster("raft");
-    let n1 = RaftAgent::Replica("n1");
-    let n2 = RaftAgent::Replica("n2");
-    let n3 = RaftAgent::Replica("n3");
-    let client = RaftAgent::Client("client");
-    let metrics = RaftAgent::Metrics("metrics");
-
-    let mut g = PromiseGraph::new();
-    g.set_opaque(raft.clone(), true);
-    for r in [&n1, &n2, &n3] {
-        g.contain(raft.clone(), r.clone())?;
-        g.add_promise(RaftPromise {
-            promiser: r.clone(),
-            polarity: Polarity::Plus,
-            target: BTreeSet::from([raft.clone()]),
-            scope: BTreeSet::from([raft.clone()]),
-            kind: RaftKind::Replicate,
-        });
+    let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    g.set_opaque("raft", true);
+    for replica in ["n1", "n2", "n3"] {
+        g.contain("raft", replica)?;
+        g.add_promise(replica_vote_promise(replica, "raft"));
     }
 
-    let surface_kv = RaftPromise {
-        promiser: raft.clone(),
-        polarity: Polarity::Plus,
-        target: BTreeSet::from([client.clone()]),
-        scope: BTreeSet::from([client.clone()]),
-        kind: RaftKind::DurableQuorum { min_replicas: 2 },
-    };
-    g.add_promise(surface_kv);
+    g.add_promise(cluster_durable_promise("raft", "app", 2));
+    let app_ready = g.add_promise(app_ready_promise("app", "raft"));
+    // External attempt to pierce opaque `raft` directly into `n1`:
+    let app_pierce = g.add_promise(app_ready_promise("app", "n1"));
 
-    let use_kv = RaftPromise {
-        promiser: client.clone(),
-        polarity: Polarity::Minus,
-        target: BTreeSet::from([raft.clone()]),
-        scope: BTreeSet::from([raft.clone()]),
-        kind: RaftKind::UseDurable,
-    };
-    g.add_promise(use_kv);
-
-    let app_ready = RaftPromise {
-        promiser: client.clone(),
-        polarity: Polarity::Plus,
-        target: BTreeSet::from([client.clone()]),
-        scope: BTreeSet::from([client.clone()]),
-        kind: RaftKind::AppReady,
-    };
-    g.add_promise(app_ready.clone());
-
-    let pierce = RaftPromise {
-        promiser: client,
-        polarity: Polarity::Minus,
-        target: BTreeSet::from([n1.clone()]),
-        scope: BTreeSet::from([n1.clone()]),
-        kind: RaftKind::AttemptPierce,
-    };
-    g.add_promise(pierce.clone());
-
-    let scrape = RaftPromise {
-        promiser: metrics.clone(),
-        polarity: Polarity::Plus,
-        target: BTreeSet::from([metrics.clone()]),
-        scope: BTreeSet::from([metrics]),
-        kind: RaftKind::ScrapeMetrics,
-    };
-    g.add_promise(scrape.clone());
-
-    // 2/3 replicas healthy (`n1` crashed) -> quorum holds, piercing blocked!
-    let two_of_three = g.resolve(|_, p| p.promiser != n1)?;
-    if !two_of_three.is_active(&app_ready) || two_of_three.is_active(&pierce) {
-        return Err("expected 2/3 quorum ready and piercing blocked".into());
+    // 1 replica down (2/3 alive) -> quorum survives, app ready, piercing blocked!
+    let one_down = g.resolve(|obs, p| !(*obs == "raft" && *p.promiser() == "n1"))?;
+    if one_down.get(&app_ready) != Some(&AppReady) || one_down.is_active(app_pierce) {
+        return Err("expected 2/3 quorum to hold and piercing to stay blocked".into());
     }
 
-    // 1/3 replicas healthy (`n1` and `n2` crashed) -> quorum fails!
-    let one_of_three = g.resolve(|_, p| p.promiser != n1 && p.promiser != n2)?;
-    if one_of_three.is_active(&app_ready) {
-        return Err("expected 1/3 quorum to fail".into());
+    // 2 replicas down (1/3 alive) -> quorum lost, app stops cleanly!
+    let two_down = g.resolve(|obs, p| !(*obs == "raft" && matches!(*p.promiser(), "n1" | "n2")))?;
+    if two_down.is_active(app_ready) {
+        return Err("expected 1/3 replicas to lose quorum".into());
     }
 
-    let sst = project_sst(&g);
-    let cone = sst.reverse_causal_cone(&SstNode::Promise(app_ready.clone()));
-    if cone.contains(&SstNode::Promise(scrape)) {
-        return Err("unrelated metrics entered reverse light cone".into());
-    }
-    let dir = directory_of(&g, &raft);
+    let dir = directory_of(&g, &"raft");
+    let cone = project_sst(&g).reverse_causal_cone(&SstNode::Promise(app_ready.id()));
 
     println!(
         "2/3 replicas up -> app ready: {}",
-        two_of_three.is_active(&app_ready)
+        one_down.is_active(app_ready)
     );
     println!(
         "1/3 replicas up -> app ready: {}",
-        one_of_three.is_active(&app_ready)
+        two_down.is_active(app_ready)
     );
     println!(
         "Superagent directory: opaque={}, interior_agents={}, interior_promises={}, surface_promises={}",

@@ -322,23 +322,24 @@ theorem opaque_interior_perturbation_contained {A P B V : Type} [DecidableEq A] 
 
 /-- T7c (STRONG LAW II — NO DIRECT CAUSAL CROSSING):
     Every `+LeadsTo` edge in `Φ(g)` respects `noOpaqueWall` between source and target promisers! -/
-theorem opaque_no_direct_causal_crossing {A P B V : Type} [DecidableEq A]
+theorem opaque_no_direct_causal_crossing {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (d p : P)
     (hedge : (projectSst g).hasEdge (.promise d) .leadsTo (.promise p)) :
     noOpaqueWall g.containment g.agents (g.promiser d) (g.promiser p) = true := by
   obtain ⟨pr, _, dep, hdep, hd_eq, hp_eq⟩ := leadsTo_gives_dep g hedge
   cases hd_eq; cases hp_eq
-  have hobs : (canObserve g (g.promiser p) d && g.observes p d) = true := (List.mem_filter.mp hdep).2
+  have hobs : ((d != p) && canObserve g (g.promiser p) d && g.observes p d) = true :=
+    (List.mem_filter.mp hdep).2
   simp only [canObserve, Bool.and_eq_true] at hobs
   rw [noOpaqueWall_symm]
-  exact hobs.1.2
+  exact hobs.1.2.2
 
 /-- T7d (TOPOLOGICAL EVENT-HORIZON VERTEX-CUT THEOREM):
     For any opaque superagent `s`, EVERY causal path in `Φ(g)` from any strict interior promise
     `p_in` (`s ≺⁺ promiser p_in`) to any exterior promise `p_out` (`¬(s ⪯ promiser p_out)`) —
     even an enclosing parent superagent above `s`! — MUST pass through an intermediate
     surface promise owned by `s`. -/
-theorem opaque_event_horizon_cut {A P B V : Type} [DecidableEq A]
+theorem opaque_event_horizon_cut {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V)
     (s : A) (hs_mem : s ∈ g.agents) (hs_op : g.containment.isOpaque s = true) :
     ∀ {x y : SstNode A P}, CausalReach (projectSst g) x y →

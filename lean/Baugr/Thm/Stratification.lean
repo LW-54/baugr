@@ -8,7 +8,7 @@ import Baugr.Thm.LightCone
 namespace Baugr
 
 /-- Executable `checkValidStratification` implies formal `ValidStratification`. -/
-theorem checkValidStratification_sound {A P B V : Type} [DecidableEq A]
+theorem checkValidStratification_sound {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (rank : P → Nat)
     (hchk : checkValidStratification g rank = true) :
     ValidStratification g rank := by
@@ -114,7 +114,7 @@ theorem stratification_independent {A P B V : Type} [DecidableEq A] [DecidableEq
 
 /-- Helper: causal reachability along `+LeadsTo` in `Φ(g)` is non-decreasing in any valid rank,
     and strictly increasing along any non-empty path. -/
-private theorem causalReach_rank_le {A P B V : Type} [DecidableEq A]
+private theorem causalReach_rank_le {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (rank : P → Nat) (hvalid : ValidStratification g rank) :
     ∀ {x y : SstNode A P}, CausalReach (projectSst g) x y →
       ∀ (a b : P), x = .promise a → y = .promise b → rank a ≤ rank b := by
@@ -134,7 +134,7 @@ private theorem causalReach_rank_le {A P B V : Type} [DecidableEq A]
 /-- F1 CAUSAL DAG THEOREM (Zero Closed Timelike Curves in Semantic Spacetime γ(3,4)):
     Under any valid stratification, no promise `p` can causally precede itself via a
     non-empty `+LeadsTo` path in `Φ(g)`. -/
-theorem causal_dag_no_closed_timelike_curve {A P B V : Type} [DecidableEq A]
+theorem causal_dag_no_closed_timelike_curve {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (rank : P → Nat) (hvalid : ValidStratification g rank)
     (p mid : P)
     (hstep : (projectSst g).hasEdge (.promise p) .leadsTo (.promise mid))

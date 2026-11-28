@@ -17,14 +17,14 @@ def extendPromise {A P B V : Type}
     Extending a PromiseGraph with any fresh promise `p_new` that promise `p` does not
     observe (`canObserve g (g.promiser p) p_new && g.observes p p_new = false`) leaves
     `deps` and `evalPromise` for `p` bit-for-bit identical — for ANY body `B` and ANY assessment `V`! -/
-theorem autonomy_unobserved_promise_inert {A P B V : Type} [DecidableEq A]
+theorem autonomy_unobserved_promise_inert {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (α : Assessment A P V) (S : State P B) (p p_new : P)
     (hunobs : (canObserve g (g.promiser p) p_new && g.observes p p_new) = false) :
     evalPromise (extendPromise g p_new) α S p = evalPromise g α S p := by
   have hdeps : deps (extendPromise g p_new) p = deps g p := by
     simp only [deps, extendPromise, canObserve, inScope, List.filter_cons]
     simp only [canObserve, inScope] at hunobs
-    rw [hunobs]
+    rw [Bool.and_assoc, hunobs, Bool.and_false]
     rfl
   unfold evalPromise
   rw [hdeps]
@@ -33,7 +33,7 @@ theorem autonomy_unobserved_promise_inert {A P B V : Type} [DecidableEq A]
 /-- Corollary (Out-of-Scope Imposition Inertness):
     Any promise `p_new` from another agent whose visibility scope excludes `p`'s promiser
     is unconditionally inert on `p`, even if `p.observes` were `fun _ _ => true`! -/
-theorem autonomy_out_of_scope_inert {A P B V : Type} [DecidableEq A]
+theorem autonomy_out_of_scope_inert {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (α : Assessment A P V) (S : State P B) (p p_new : P)
     (hne : g.promiser p ≠ g.promiser p_new)
     (hout : g.scope p_new (g.promiser p) = false) :

@@ -1,8 +1,8 @@
-//! Cross-domain integration tests & L0 purity boundary guards for `baugr` v0.6:
+//! Cross-domain integration tests & L0 purity boundary guards for `baugr` v0.7:
 //! 1. Bidirectional agent protocols (`A:net -> B:dns -> A:tls`, acyclic at promise level) & F1 cycle rejection
 //! 2. Nested Russian-doll opaque chambers, O(1) chamber queries, blocked piercing & event-horizon cuts
-//! 3. Non-boolean subjective assessments (`f32` trust), silent listeners (`scope \ target`), & `+`/`-` polarity
-//! 4. Voltage-aware N-priority microgrid with partial Priority-1 grant & multi-bank `merge`
+//! 3. Open heterogeneous per-promise payloads + non-boolean assessments (`Health`) + silent listeners (`scope \ target`)
+//! 4. Composable subgraph `merge` preserving typed `PromiseHandle<B>` & `by_agent` queries
 //! 5. Structural `lint()` diagnostics (`TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, `IncompleteInformation`)
 //! 6. Strict γ(3,4) Semantic Spacetime invariants, dual-link cones, kind-filtered sources/sinks & `coarse_grain`
 //! 7. L0 purity guard (zero domain leakage or OS I/O inside `src/`)
@@ -12,126 +12,112 @@ use std::fs;
 use std::path::Path;
 
 use baugr::{
-    ContainmentError, Diagnostic, LinkKind, NodeKind, Polarity, Promise, PromiseGraph, SstGraph,
-    SstNode, directory_of, project_sst,
+    ContainmentError, Diagnostic, LinkKind, NodeKind, Polarity, Promise, PromiseGraph,
+    PromiseHandle, SstGraph, SstNode, directory_of, project_sst,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SimplePromise {
+fn set(items: &[&'static str]) -> BTreeSet<&'static str> {
+    items.iter().copied().collect()
+}
+
+fn when_all<B: Clone + Send + Sync + 'static>(
     promiser: &'static str,
     polarity: Polarity,
-    target: BTreeSet<&'static str>,
-    scope: BTreeSet<&'static str>,
-    name: &'static str,
-    deps: BTreeSet<&'static str>,
-    invert: bool,
-}
-
-impl SimplePromise {
-    fn fixed(
-        promiser: &'static str,
-        polarity: Polarity,
-        target: &[&'static str],
-        scope: &[&'static str],
-        name: &'static str,
-    ) -> Self {
-        Self {
-            promiser,
-            polarity,
-            target: target.iter().copied().collect(),
-            scope: scope.iter().copied().collect(),
-            name,
-            deps: BTreeSet::new(),
-            invert: false,
-        }
-    }
-
-    fn when_all(mut self, deps: &[&'static str]) -> Self {
-        self.deps = deps.iter().copied().collect();
-        self
-    }
-
-    const fn inverted(mut self) -> Self {
-        self.invert = true;
-        self
-    }
-}
-
-impl Promise for SimplePromise {
-    type Agent = &'static str;
-    type Body = &'static str;
-    type Assessment = bool;
-
-    fn promiser(&self) -> &&'static str {
-        &self.promiser
-    }
-
-    fn polarity(&self) -> Polarity {
-        self.polarity
-    }
-
-    fn target(&self) -> &BTreeSet<&'static str> {
-        &self.target
-    }
-
-    fn scope(&self) -> &BTreeSet<&'static str> {
-        &self.scope
-    }
-
-    fn observes(&self, other: &Self) -> bool {
-        self.deps.contains(other.name)
-    }
-
-    fn eval(&self, observed: &[(&Self, Option<&&'static str>, bool)]) -> Option<&'static str> {
-        if self.deps.is_empty() {
-            return Some(self.name);
-        }
-        let all_kept = observed.len() == self.deps.len()
-            && observed.iter().all(|(_, b, ok)| b.is_some() && *ok);
-        let active = if self.invert { !all_kept } else { all_kept };
-        active.then_some(self.name)
-    }
+    target: &[&'static str],
+    scope: &[&'static str],
+    deps: Vec<baugr::PromiseId>,
+    body: B,
+) -> Promise<&'static str, B, bool> {
+    let dep_set: BTreeSet<baugr::PromiseId> = deps.into_iter().collect();
+    let expected = dep_set.len();
+    Promise::new(
+        promiser,
+        polarity,
+        set(target),
+        set(scope),
+        move |other| dep_set.contains(&other.id()),
+        move |obs| {
+            (obs.len() == expected && obs.iter().all(|o| o.assessment && o.is_active()))
+                .then(|| body.clone())
+        },
+    )
 }
 
 #[test]
 fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct NetLink;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DnsAnswer;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TlsSession;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CyclePayload;
+
     // Agent A <-> Agent B bidirectional protocol: `A:net -> B:dns -> A:tls` is a strict DAG!
-    let mut g = PromiseGraph::new();
-    let a_net = SimplePromise::fixed("A", Polarity::Plus, &["B"], &["B"], "A:net");
-    let b_dns =
-        SimplePromise::fixed("B", Polarity::Plus, &["A"], &["A"], "B:dns").when_all(&["A:net"]);
-    let a_tls =
-        SimplePromise::fixed("A", Polarity::Plus, &["B"], &["B"], "A:tls").when_all(&["B:dns"]);
-    g.add_promise(a_net.clone());
-    g.add_promise(b_dns.clone());
-    g.add_promise(a_tls.clone());
+    let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let a_net = g.add_promise(Promise::fixed(
+        "A",
+        Polarity::Plus,
+        set(&["B"]),
+        set(&["B"]),
+        NetLink,
+    ));
+    let b_dns = g.add_promise(when_all(
+        "B",
+        Polarity::Plus,
+        &["A"],
+        &["A"],
+        vec![a_net.id()],
+        DnsAnswer,
+    ));
+    let a_tls = g.add_promise(when_all(
+        "A",
+        Polarity::Plus,
+        &["B"],
+        &["B"],
+        vec![b_dns.id()],
+        TlsSession,
+    ));
 
     let res = g.resolve_optimistic().expect("DAG must resolve");
-    assert_eq!(res.strata.get(&a_net), Some(&0));
-    assert_eq!(res.strata.get(&b_dns), Some(&1));
-    assert_eq!(res.strata.get(&a_tls), Some(&2));
-    assert!(res.is_active(&a_tls));
+    assert_eq!(res.strata.get(&a_net.id()), Some(&0));
+    assert_eq!(res.strata.get(&b_dns.id()), Some(&1));
+    assert_eq!(res.strata.get(&a_tls.id()), Some(&2));
+    assert_eq!(res.get(&a_tls), Some(&TlsSession));
 
     // Perturbing A:net breaks B:dns and A:tls; reverse cone of A:tls contains A:net!
     let sst = project_sst(&g);
-    let cone = sst.reverse_causal_cone(&SstNode::Promise(a_tls.clone()));
-    assert!(cone.contains(&SstNode::Promise(a_net)));
-    let broken = g.resolve(|_, p| p.name != "A:net").expect("resolve");
-    assert!(!broken.is_active(&a_tls));
+    let cone = sst.reverse_causal_cone(&SstNode::Promise(a_tls.id()));
+    assert!(cone.contains(&SstNode::Promise(a_net.id())));
+    let broken = g.resolve(|_, p| !p.is(&a_net)).expect("resolve");
+    assert!(!broken.is_active(a_tls));
 
-    // Genuine promise-level cycle `x <-> y` is rejected under F1!
-    let mut cyc = PromiseGraph::new();
-    let x = SimplePromise::fixed("A", Polarity::Plus, &["B"], &["B"], "x").when_all(&["y"]);
-    let y = SimplePromise::fixed("B", Polarity::Plus, &["A"], &["A"], "y").when_all(&["x"]);
-    cyc.add_promise(x.clone());
-    cyc.add_promise(y.clone());
+    // Genuine 2-promise cycle `x <-> y` is rejected under F1!
+    let mut cyc: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let x = cyc.add_promise(Promise::new(
+        "A",
+        Polarity::Plus,
+        set(&["B"]),
+        set(&["B"]),
+        |other| other.body_is::<CyclePayload>(),
+        |obs| (!obs.is_empty()).then_some(CyclePayload),
+    ));
+    let y = cyc.add_promise(Promise::new(
+        "B",
+        Polarity::Plus,
+        set(&["A"]),
+        set(&["A"]),
+        |other| other.body_is::<CyclePayload>(),
+        |obs| (!obs.is_empty()).then_some(CyclePayload),
+    ));
     let err = cyc.stratify().expect_err("promise cycle must be rejected");
-    assert!(err.cycle.contains(&x) && err.cycle.contains(&y));
+    assert!(err.cycle.contains(&x.id()) && err.cycle.contains(&y.id()));
 }
 
 #[test]
 fn nested_opaque_chambers_block_piercing_and_enforce_containment_invariants() {
-    let mut g: PromiseGraph<SimplePromise> = PromiseGraph::new();
+    let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     g.set_opaque("dc", true);
     g.set_opaque("raft", true);
     g.contain("dc", "rack").expect("dc -> rack"); // transparent rack inside opaque dc
@@ -160,125 +146,109 @@ fn nested_opaque_chambers_block_piercing_and_enforce_containment_invariants() {
     assert_eq!(g.chamber_of("n1"), Some(&"raft"));
 
     // Enclosing `dc` can observe `raft` surface, but CANNOT pierce `raft`'s opaque wall to `n1`!
-    let n1_rep = SimplePromise::fixed(
+    let n1_rep = g.add_promise(Promise::fixed(
         "n1",
         Polarity::Plus,
-        &["raft", "dc"],
-        &["raft", "dc"],
+        set(&["raft", "dc"]),
+        set(&["raft", "dc"]),
         "n1:rep",
-    );
-    let raft_surf = SimplePromise::fixed("raft", Polarity::Plus, &["dc"], &["dc"], "raft:kv")
-        .when_all(&["n1:rep"]);
-    let dc_pierce = SimplePromise::fixed("dc", Polarity::Minus, &["n1"], &["n1"], "dc:pierce")
-        .when_all(&["n1:rep"]);
-    let dc_surface = SimplePromise::fixed("dc", Polarity::Minus, &["raft"], &["raft"], "dc:use")
-        .when_all(&["raft:kv"]);
+    ));
+    let raft_surf = g.add_promise(when_all(
+        "raft",
+        Polarity::Plus,
+        &["dc"],
+        &["dc"],
+        vec![n1_rep.id()],
+        "raft:kv",
+    ));
+    let dc_pierce = g.add_promise(when_all(
+        "dc",
+        Polarity::Minus,
+        &["n1"],
+        &["n1"],
+        vec![n1_rep.id()],
+        "dc:pierce",
+    ));
+    let dc_surface = g.add_promise(when_all(
+        "dc",
+        Polarity::Minus,
+        &["raft"],
+        &["raft"],
+        vec![raft_surf.id()],
+        "dc:use",
+    ));
 
-    g.add_promise(n1_rep.clone());
-    g.add_promise(raft_surf.clone());
-    g.add_promise(dc_pierce.clone());
-    g.add_promise(dc_surface.clone());
-
-    assert!(!g.can_observe(&"dc", &n1_rep));
-    assert!(g.can_observe(&"raft", &n1_rep));
-    assert!(g.can_observe(&"dc", &raft_surf));
+    assert!(!g.can_observe(&"dc", n1_rep));
+    assert!(g.can_observe(&"raft", n1_rep));
+    assert!(g.can_observe(&"dc", raft_surf));
 
     let res = g.resolve_optimistic().expect("resolve");
-    assert!(res.is_active(&dc_surface));
-    assert!(!res.is_active(&dc_pierce)); // blocked by opaque wall!
+    assert!(res.is_active(dc_surface));
+    assert!(!res.is_active(dc_pierce)); // blocked by opaque wall!
 
     let dir = directory_of(&g, &"raft");
     assert!(dir.is_opaque);
     assert_eq!(dir.interior_agents, BTreeSet::from(["n1", "n2"]));
-    assert_eq!(dir.interior_promises, BTreeSet::from([n1_rep]));
-    assert_eq!(dir.surface_promises, BTreeSet::from([raft_surf]));
+    assert_eq!(dir.interior_promises, BTreeSet::from([n1_rep.id()]));
+    assert_eq!(dir.surface_promises, BTreeSet::from([raft_surf.id()]));
 }
 
 #[test]
-fn non_boolean_assessment_and_silent_listener_scope_vs_target() {
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
     enum Health {
         Healthy,
         Degraded,
         Broken,
     }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ServiceOffer(&'static str);
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ClientBinding;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct AuditLog(&'static str);
 
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    struct HealthPromise {
-        promiser: &'static str,
-        polarity: Polarity,
-        target: BTreeSet<&'static str>,
-        scope: BTreeSet<&'static str>,
-        role: &'static str,
-    }
-
-    impl Promise for HealthPromise {
-        type Agent = &'static str;
-        type Body = &'static str;
-        type Assessment = Health;
-
-        fn promiser(&self) -> &&'static str {
-            &self.promiser
-        }
-        fn polarity(&self) -> Polarity {
-            self.polarity
-        }
-        fn target(&self) -> &BTreeSet<&'static str> {
-            &self.target
-        }
-        fn scope(&self) -> &BTreeSet<&'static str> {
-            &self.scope
-        }
-        fn observes(&self, other: &Self) -> bool {
-            self.role != "offer" && other.role == "offer"
-        }
-        fn eval(&self, obs: &[(&Self, Option<&&'static str>, Health)]) -> Option<&'static str> {
-            match self.role {
-                "offer" => Some("service-v2"),
-                "consumer" => obs
-                    .iter()
-                    .any(|(p, b, h)| {
-                        p.target.contains(self.promiser) && b.is_some() && *h == Health::Healthy
-                    })
-                    .then_some("bound"),
-                // Silent listener: NOT in `target`, observes via `scope` and logs degraded state!
-                "auditor" => obs.iter().find_map(|(_, b, h)| {
-                    b.is_some().then_some(match h {
-                        Health::Healthy => "log:healthy",
-                        Health::Degraded => "log:degraded",
-                        Health::Broken => "log:broken",
-                    })
-                }),
-                _ => None,
-            }
-        }
-    }
-
-    let mut g = PromiseGraph::new();
-    let offer = HealthPromise {
-        promiser: "svc",
-        polarity: Polarity::Plus,
-        target: BTreeSet::from(["app"]),
-        scope: BTreeSet::from(["app", "auditor"]),
-        role: "offer",
-    };
-    let consumer = HealthPromise {
-        promiser: "app",
-        polarity: Polarity::Minus,
-        target: BTreeSet::from(["svc"]),
-        scope: BTreeSet::from(["svc"]),
-        role: "consumer",
-    };
-    let auditor = HealthPromise {
-        promiser: "auditor",
-        polarity: Polarity::Plus,
-        target: BTreeSet::from(["auditor"]),
-        scope: BTreeSet::from(["auditor"]),
-        role: "auditor",
-    };
-    g.add_promise(offer);
-    g.add_promise(consumer.clone());
-    g.add_promise(auditor.clone());
+    let mut g: PromiseGraph<&'static str, Health> = PromiseGraph::new();
+    g.add_promise(Promise::fixed(
+        "svc",
+        Polarity::Plus,
+        set(&["app"]),
+        set(&["app", "auditor"]),
+        ServiceOffer("service-v2"),
+    ));
+    let consumer: PromiseHandle<ClientBinding> = g.add_promise(Promise::new(
+        "app",
+        Polarity::Minus,
+        set(&["svc"]),
+        set(&["svc"]),
+        |other| other.polarity() == Polarity::Plus && other.body_is::<ServiceOffer>(),
+        |obs| {
+            obs.iter()
+                .any(|o| {
+                    o.promise.target().contains(&"app")
+                        && o.body::<ServiceOffer>().is_some()
+                        && o.assessment == Health::Healthy
+                })
+                .then_some(ClientBinding)
+        },
+    ));
+    // Silent listener: NOT in `target`, observes via `scope` and emits its OWN `AuditLog` type!
+    let auditor: PromiseHandle<AuditLog> = g.add_promise(Promise::new(
+        "auditor",
+        Polarity::Plus,
+        set(&["auditor"]),
+        set(&["auditor"]),
+        |other| other.polarity() == Polarity::Plus && other.body_is::<ServiceOffer>(),
+        |obs| {
+            obs.iter().find_map(|o| {
+                o.body::<ServiceOffer>().map(|_| match o.assessment {
+                    Health::Healthy => AuditLog("log:healthy"),
+                    Health::Degraded => AuditLog("log:degraded"),
+                    Health::Broken => AuditLog("log:broken"),
+                })
+            })
+        },
+    ));
     assert_eq!(g.lint().len(), 0);
 
     // Subjective disagreement: `app` sees Degraded (refuses!), `auditor` sees Broken (logs it!).
@@ -292,35 +262,47 @@ fn non_boolean_assessment_and_silent_listener_scope_vs_target() {
         })
         .expect("resolve");
     assert_eq!(r.get(&consumer), None);
-    assert_eq!(r.get(&auditor), Some(&"log:broken"));
+    assert_eq!(r.get(&auditor), Some(&AuditLog("log:broken")));
 }
 
 #[test]
 fn static_lint_catches_scope_wall_unknown_agent_and_incomplete_info() {
-    let mut g = PromiseGraph::new();
+    let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     g.set_opaque("vault", true);
     g.contain("vault", "secret_worker").expect("contain");
 
     // 1. Target outside scope + unknown agent
-    let bad_scope = SimplePromise::fixed("a", Polarity::Plus, &["b", "ghost"], &["a"], "p_bad");
+    g.add_promise(Promise::fixed(
+        "a",
+        Polarity::Plus,
+        set(&["b", "ghost"]),
+        set(&["a"]),
+        "p_bad",
+    ));
     // 2. Target behind opaque wall
-    let bad_wall = SimplePromise::fixed(
+    g.add_promise(Promise::fixed(
         "a",
         Polarity::Minus,
-        &["secret_worker"],
-        &["secret_worker"],
+        set(&["secret_worker"]),
+        set(&["secret_worker"]),
         "p_wall",
-    );
+    ));
     // 3. Complete information: `b:dep` is private to `b`, while `b:surf` depends on `b:dep` and targets `a`!
-    let b_dep = SimplePromise::fixed("b", Polarity::Minus, &["b"], &["b"], "b:dep");
-    let b_surf = SimplePromise::fixed("b", Polarity::Plus, &["a"], &["a"], "b:surf")
-        .when_all(&["b:dep"])
-        .inverted();
-
-    g.add_promise(bad_scope);
-    g.add_promise(bad_wall);
-    g.add_promise(b_dep);
-    g.add_promise(b_surf);
+    let b_dep = g.add_promise(Promise::fixed(
+        "b",
+        Polarity::Minus,
+        set(&["b"]),
+        set(&["b"]),
+        "b:dep",
+    ));
+    g.add_promise(Promise::new(
+        "b",
+        Polarity::Plus,
+        set(&["a"]),
+        set(&["a"]),
+        move |other| other.is(&b_dep),
+        |obs| (!obs.iter().any(|o| o.assessment && o.is_active())).then_some("b:surf"),
+    ));
 
     let diags = g.lint();
     assert!(
@@ -350,22 +332,44 @@ fn static_lint_catches_scope_wall_unknown_agent_and_incomplete_info() {
 }
 
 #[test]
-fn graph_merge_and_by_agent_queries() {
-    let mut g1 = PromiseGraph::new();
+fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CellCharge(u32);
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct BankOutput(u32);
+
+    let mut g1: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     g1.set_opaque("bank", true);
     g1.contain("bank", "c1").expect("contain");
-    let p1 = SimplePromise::fixed("c1", Polarity::Plus, &["bank"], &["bank"], "c1:chg");
-    g1.add_promise(p1);
+    let h_cell = g1.add_promise(Promise::fixed(
+        "c1",
+        Polarity::Plus,
+        set(&["bank"]),
+        set(&["bank"]),
+        CellCharge(800),
+    ));
 
-    let mut g2 = PromiseGraph::new();
-    let p2 = SimplePromise::fixed("bank", Polarity::Plus, &["load"], &["load"], "bank:pwr")
-        .when_all(&["c1:chg"]);
-    g2.add_promise(p2.clone());
+    let mut g2: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let h_bank = g2.add_promise(Promise::new(
+        "bank",
+        Polarity::Plus,
+        set(&["load"]),
+        set(&["load"]),
+        |other| other.body_is::<CellCharge>(),
+        |obs: &[baugr::Observed<'_, _, bool>]| {
+            let sum: u32 = obs
+                .iter()
+                .filter_map(|o| o.assessment.then(|| o.body::<CellCharge>().map(|c| c.0))?)
+                .sum();
+            (sum > 0).then_some(BankOutput(sum))
+        },
+    ));
     g2.add_agent("load");
 
     g1.merge(g2).expect("merge subgraphs");
     let res = g1.resolve_optimistic().expect("resolve merged");
-    assert!(res.is_active(&p2));
+    assert_eq!(res.get(&h_cell), Some(&CellCharge(800)));
+    assert_eq!(res.get(&h_bank), Some(&BankOutput(800)));
     assert_eq!(res.by_agent(&"bank").count(), 1);
 }
 

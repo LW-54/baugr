@@ -105,7 +105,7 @@
   #v(0.45em)
   #text(size: 9.8pt, fill: luma(75))[
     Promise Theory, Strict $gamma(3,4)$ Causal Geometry, and Four Universal Laws \
-    `baugr` v0.6 — `https://github.com/LW-54/baugr`
+    `baugr` v0.7 — `https://github.com/LW-54/baugr`
   ]
 ]
 
@@ -123,7 +123,7 @@
   #set text(size: 9.2pt)
   Decentralized systems—from electrical microgrids and fault-tolerant consensus clusters to multi-tenant cloud fabrics—are composed of autonomous actors that cannot coerce one another and rarely agree on a single global view of the world. Yet most formal modeling tools inherit two centralizing fictions: top-down *obligation* (where an environment or authority compels behavior) and *global objective truth* (where every component shares one view of what is working). Conversely, unrestricted rule languages such as raw Datalog can encode decentralized systems, but offer no structural guarantee that a model respects autonomy, abstraction boundaries, or blast-radius locality.
 
-  *Baugr* is a minimal, domain-agnostic mathematical model—and machine-checked formal library—of *voluntary coordination in causal spacetime*, derived directly from the Promise Theory and Semantic Spacetime $gamma(3,4)$ foundations of Jan Bergstra and Mark Burgess. Centering the entire algebra directly on a single promise abstraction (`trait Promise`)—carrying an autonomous promiser, algebraic polarity (`Plus` `+` or `Minus` `-`), plain agent-set `target` (who can act) and `scope` (who can observe), a voluntary observation filter `observes`, and a pure evaluation function `eval` over arbitrary payload $B$ and arbitrary subjective observer assessment $alpha : A times P -> V$ (booleans, continuous trust scores, or multi-valued lattices)—Baugr eliminates central body algebras, embedded condition DSLs, and visibility special cases alike in favor of *one uniform visibility law* (`inScope && noOpaqueWall`) and *pure acyclic causal stratification* (zero closed timelike curves in $gamma(3,4)$). Canonically projecting every `PromiseGraph` into strict Semantic Spacetime turns four foundational guarantees of decentralized engineering into *universal theorems* holding automatically for every expressible system, payload $B$, and assessment space $V$: *Non-Coercion* (unobserved or out-of-scope promises are unconditionally inert), *Boundary Integrity* (opaque superagents partition containment into $O(1)$-checkable chambers forming topological event-horizon vertex cuts), *Causal Locality* (assessment perturbations outside a promise's reverse causal light cone cannot alter its resolved body), and *Order Independence* (every valid causal stratification evaluates in a single pass to the exact same canonical fixed point). We machine-check all 25 theorems in pure Lean 4 (`0 sorryAx`, zero `Mathlib`), position Baugr against adjacent formalisms, and realize the calculus as a zero-dependency `#![no_std]` Rust library mechanically locked to its Lean 4 specification via 500-case non-boolean differential testing.
+  *Baugr* is a minimal, domain-agnostic mathematical model—and machine-checked formal library—of *voluntary coordination in causal spacetime*, derived directly from the Promise Theory and Semantic Spacetime $gamma(3,4)$ foundations of Jan Bergstra and Mark Burgess. Centering the entire algebra directly on a concrete promise type (`Promise<A, B, V>`)—so each promise is constructed independently with its own payload type $B$, autonomous promiser, algebraic polarity (`Plus` `+` or `Minus` `-`), plain agent-set `target` (who can act) and `scope` (who can observe), voluntary observation filter `observes`, and pure evaluation function `eval` over arbitrary subjective observer assessment $alpha : A times P -> V$ (booleans, continuous trust scores, or multi-valued lattices)—Baugr eliminates central body algebras, monolithic `PromiseKind` / domain `Body` enums, embedded condition DSLs, and visibility special cases alike in favor of *one uniform visibility law* (`inScope && noOpaqueWall`), compile-time typed handles (`PromiseHandle<B>`), and *pure acyclic causal stratification* (zero closed timelike curves in $gamma(3,4)$). Canonically projecting every `PromiseGraph<A, V>` into strict Semantic Spacetime turns four foundational guarantees of decentralized engineering into *universal theorems* holding automatically for every expressible system, open payload universe $B$, and assessment space $V$: *Non-Coercion* (unobserved or out-of-scope promises are unconditionally inert), *Boundary Integrity* (opaque superagents partition containment into $O(1)$-checkable chambers forming topological event-horizon vertex cuts), *Causal Locality* (assessment perturbations outside a promise's reverse causal light cone cannot alter its resolved body), and *Order Independence* (every valid causal stratification evaluates in a single pass to the exact same canonical fixed point). We machine-check all 25 theorems in pure Lean 4 (`0 sorryAx`, zero `Mathlib`), position Baugr against adjacent formalisms, and realize the calculus as a zero-dependency `#![no_std]` Rust library mechanically locked to its Lean 4 specification via 500-case non-boolean differential testing.
 ]
 
 #v(0.45em)
@@ -317,8 +317,8 @@ This reflexive, symmetric relation captures exact Russian-doll encapsulation: op
 How may a promise observe other promises in the graph? Rather than splitting self-observation, superagent interior emergence, and partner bindings into special-case AST variants, Baugr governs *all* visibility by a *single uniform law*:
 $ "canObserve"(cal(G), "obs", d) quad <=> quad "inScope"(d, "obs") and "noOpaqueWall"(cal(C), "obs", "promiser"(d)). $
 Every promise $p in P$ then supplies two pure local methods:
-+ *Voluntary observation filter* $"observes"(p, d) in \{bot, top\}$: declares which visible promises $d$ promise $p$ chooses to observe (e.g., filtering by `polarity`, `target.contains(p.promiser())`, or promise kind). The kernel filters strictly by visibility first, defining $p$'s exact causal dependencies:
-  $ "deps"(cal(G), p) = [thin d in P mid(|) "canObserve"(cal(G), "promiser"(p), d) and "observes"(p, d) thin]. $
++ *Voluntary observation filter* $"observes"(p, d) in \{bot, top\}$: declares which other visible promises $d != p$ promise $p$ chooses to observe (e.g., filtering by `polarity`, `target`, promised payload type `body_is::<AcPower>()`, or exact handle `is(&h)`). The kernel filters strictly by visibility first, defining $p$'s exact causal dependencies:
+  $ "deps"(cal(G), p) = [thin d in P mid(|) d != p and "canObserve"(cal(G), "promiser"(p), d) and "observes"(p, d) thin]. $
 + *Pure local evaluation* $"eval"(p, "obs") -> "Option"(B)$: given the list of triples $(d, S(d), alpha("promiser"(p), d))$ for every $d in "deps"(cal(G), p)$—pairing each observed promise $d$ with its already-resolved body $S(d) in "Option"(B)$ and $p$'s promiser's *subjective assessment* $alpha("promiser"(p), d) in V$—`eval` returns `some(b)` if $p$ activates with resolved body $b in B$, or `none` if $p$ remains inactive.
 
 *Why generic $V$ instead of booleans?* Burgess's Quantitative Promise Theory @burgess2026quantitative explicitly models assessments as continuous probabilities, trust intervals, or multi-valued confidence scores—not merely binary bits. Because Baugr's kernel never hardcodes boolean evaluation logic into `eval`, every single Lean 4 theorem holds *universally over any type $V$*: boolean kept/broken (`bool`), continuous trust (`f32` $in [0, 1]$, as in `examples/tenancy.rs`), integer quality tiers (`usize`, exercised in our 500-case Lean 4 DRT), or Kleene three-valued logic.
@@ -630,7 +630,7 @@ Does anything like Baugr already exist? To answer accurately, we surveyed five n
       stroke: (x: none, y: 0.4pt + luma(200)),
       fill: (_, row) => if row == 0 { softbg } else { none },
       [*System / Paradigm*], [*Voluntary `+`/`-` & Autonomy*], [*Observer Subjectivity*], [*Opaque Walls*], [*SST $gamma(3,4)$*], [*Machine Proofs*], [*Where It Beats Baugr*],
-      [*Baugr v0.6*], [*Yes* (Law I)], [*Yes* (any $V$)], [*Yes* (Law II)], [*Yes* (strict)], [Lean 4 (25 thms) + DRT], [Minimal `trait Promise`, generic $V$, single-pass F1 DAG, strict SST],
+      [*Baugr v0.7*], [*Yes* (Law I)], [*Yes* (any $V$)], [*Yes* (Law II)], [*Yes* (strict)], [Lean 4 (25 thms) + DRT], [Concrete `Promise<A, B, V>`, open payloads, generic $V$, F1 DAG, strict SST],
       [*SSTorytime / N4L* @burgess2025sstorytime], [No], [No], [Partial (`+C`)], [*Yes* (relaxed)], [No], [Human N4L authoring, PostgreSQL knowledge graphs, fuzzy search],
       [*CFEngine* @burgess1995cfengine], [Yes (OS domain)], [Local host], [Bundles (informal)], [No], [No], [Battle-tested Linux convergence runtime across millions of hosts],
       [*Assume–Guarantee / Pacti* @benveniste2018contracts @incer2025pacti], [No (global $A => G$)], [No], [Composition $times.o$], [No], [Algebraic solvers], [Continuous/hybrid CPS synthesis, polyhedral quotients & refinement],
@@ -672,131 +672,104 @@ Turning an informal decentralized architecture into a formally checked Baugr mod
 
 == The Four-Step Practitioner Workflow
 
-+ *Implement `trait Promise` directly for your domain.* Choose your own concrete `Agent`, `Body`, and `Assessment` types (`bool`, `f32`, enums, structs—zero forced `id` fields and zero central `BodyAlgebra`). Return `promiser()`, `polarity()` (`Plus` or `Minus`), plain `BTreeSet<Agent>` `target()` and `scope()`, voluntary filter `observes(&self, other)`, and pure `eval(&self, observed) -> Option<Body>`.
-+ *Compose agents and superagents into a `PromiseGraph<P>`.* Build independent reusable subsystems (such as individual battery banks or consensus clusters) with `set_opaque(superagent, true)`, `contain(superagent, child)`, and `add_promise(p)`, then compose them freely via `PromiseGraph::merge`.
++ *Construct each promise independently (`Promise::fixed` / `Promise::new`).* Give every promise its own concrete payload struct (`DcPower`, `AcPower`, `PowerRequest`, `LocalDiesel`, `AuditSummary`—zero monolithic `PromiseKind` enum, zero monolithic domain `Body` enum, zero central `BodyAlgebra`). Supply `promiser`, `Polarity::{Plus, Minus}`, plain `BTreeSet<A>` `target` and `scope`, voluntary filter `observes` (matching promised payload types via `other.body_is::<AcPower>()` or exact handles via `other.is(&h)`), and pure `eval(&[Observed<A, V>]) -> Option<B>`.
++ *Compose heterogeneous promises into a `PromiseGraph<A, V>`.* Build independent reusable subsystems (such as individual battery banks or consensus clusters) with `set_opaque(superagent, true)`, `contain(superagent, child)`, and `add_promise(p) -> PromiseHandle<B>`, then compose them freely via `PromiseGraph::merge` while preserving every typed handle.
 + *Run static diagnostics (`lint()`).* Before evaluating any scenario, catch targets omitted from visibility `scope` (`TargetOutsideScope`), targets blocked by an opaque wall (`TargetBehindOpaqueWall`), unregistered agent references (`UnknownAgent`), and incomplete surface information (`IncompleteInformation`).
-+ *Resolve observer-local scenarios and query causal geometry.* Pass any subjective closure `graph.resolve(|observer, promise| ...)` (returning `P::Assessment`) to inspect `resolved.get(&p)` and `resolved.by_agent(&a)`, project via `project_sst(&graph)` for `forward_causal_cone()` ($J^+$) and `reverse_causal_cone()` ($J^-$), and inspect superagent boundaries via `directory_of(&graph, &superagent)`.
++ *Resolve observer-local scenarios and query causal geometry.* Pass any subjective closure `graph.resolve(|observer, promise| ...)` (returning `V`) to inspect strongly typed bodies via `resolved.get(&handle) -> Option<&B>` (zero caller downcasting), project via `project_sst(&graph)` for `forward_causal_cone()` ($J^+$) and `reverse_causal_cone()` ($J^-$), and inspect superagent boundaries via `directory_of(&graph, &superagent)`.
 
-== Worked Showcase: Voltage-Aware Multi-Bank Microgrid
+== Worked Showcase: Modular Voltage-Aware Multi-Bank Microgrid
 
-Below is an excerpt of the verified Rust realization in `examples/microgrid.rs`, exercising `trait Promise`, `Polarity::{Plus, Minus}`, plain `BTreeSet` targets and scopes, explicit voltages across cells/power/requests/diesel, arbitrary $N$-request priority allocation with partial Priority-1 grants (`wanted.min(remaining)`), composable opaque banks via `PromiseGraph::merge`, silent-listener auditing, reverse light cones $J^-$, and `directory_of`:
+Below is an excerpt of the verified Rust realization in `examples/microgrid.rs`, where every promise is a completely separate standalone constructor with its own payload type (`DcPower`, `AcPower`, `PowerRequest`, `DrawnPower`, `ResidualPower`, `LocalDiesel`, `AuditSummary`) composed inside one `PromiseGraph<&'static str, bool>` via `PromiseGraph::merge`:
 
 ```rust
 use std::collections::BTreeSet;
-use baugr::{Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
+use baugr::{Polarity, Promise, PromiseGraph, PromiseHandle, SstNode, directory_of, project_sst};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GridAgent {
-    Mains(&'static str), Aux(&'static str), Auditor(&'static str),
-    Cell { bank: &'static str, slot: u8, voltage: u16, watts: u32 },
-    Bank { name: &'static str, bus_voltage: u16, output_voltage: u16, min_cells: usize },
-    Load { name: &'static str, voltage: u16, wanted_watts: u32, min_watts: u32, priority: u8 },
+// Independent payload structs (can live in separate crates — zero central GridBody enum!):
+#[derive(Clone, Debug, PartialEq, Eq)] struct DcPower { voltage: u16, watts: u32 }
+#[derive(Clone, Debug, PartialEq, Eq)] struct AcPower { voltage: u16, watts: u32 }
+#[derive(Clone, Debug, PartialEq, Eq)] struct PowerRequest { voltage: u16, watts: u32, priority: u8 }
+#[derive(Clone, Debug, PartialEq, Eq)] struct DrawnPower { voltage: u16, watts: u32 }
+#[derive(Clone, Debug, PartialEq, Eq)] struct LocalDiesel { voltage: u16, watts: u32 }
+
+// Independent promise #1: battery cell (48 V DC)
+fn cell_power(
+    cell: &'static str, bank: &'static str, watts: u32,
+) -> Promise<&'static str, DcPower, bool> {
+    Promise::fixed(cell, Polarity::Plus, BTreeSet::from([bank]), BTreeSet::from([bank]),
+        DcPower { voltage: 48, watts })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GridBody {
-    CellPower { voltage: u16, watts: u32 },
-    Power { voltage: u16, watts: u32 },
-    Request { voltage: u16, watts: u32, priority: u8 },
-    LocalDiesel { voltage: u16, watts: u32 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct GridPromise {
-    promiser: GridAgent,
-    polarity: Polarity,
-    target: BTreeSet<GridAgent>,
-    scope: BTreeSet<GridAgent>,
-    kind: PromiseKind, // Fixed | PriorityGrant | DrawPower | ResidualDraw | FailoverDiesel
-}
-
-impl Promise for GridPromise {
-    type Agent = GridAgent;
-    type Body = GridBody;
-    type Assessment = bool;
-
-    fn promiser(&self) -> &GridAgent { &self.promiser }
-    fn polarity(&self) -> Polarity { self.polarity }
-    fn target(&self) -> &BTreeSet<GridAgent> { &self.target }
-    fn scope(&self) -> &BTreeSet<GridAgent> { &self.scope }
-
-    fn observes(&self, other: &Self) -> bool {
-        if other == self { return false; }
-        match &self.kind {
-            PromiseKind::Fixed(_) => false,
-            PromiseKind::PriorityGrant { .. } =>
-                other.polarity == Polarity::Plus && other.target.contains(&self.promiser)
-                && matches!(other.kind, PromiseKind::Fixed(
-                    GridBody::CellPower { .. } | GridBody::Power { .. } | GridBody::Request { .. })),
-            PromiseKind::DrawPower { .. } =>
-                other.polarity == Polarity::Plus && other.target.contains(&self.promiser)
-                && self.target.contains(&other.promiser),
-            PromiseKind::ResidualDraw { .. } =>
-                (other.promiser == self.promiser && matches!(other.kind, PromiseKind::DrawPower { .. }))
-                || (other.polarity == Polarity::Plus && other.target.contains(&self.promiser)
-                    && self.target.contains(&other.promiser)),
-            PromiseKind::FailoverDiesel { .. } =>
-                other.promiser == self.promiser && matches!(other.kind, PromiseKind::DrawPower { .. }),
-        }
-    }
-
-    fn eval(&self, observed: &[(&Self, Option<&GridBody>, bool)]) -> Option<GridBody> {
-        match &self.kind {
-            PromiseKind::Fixed(b) => Some(b.clone()),
-            PromiseKind::PriorityGrant { output_voltage, bus_voltage, min_cells, recipient } => {
-                // Standby if mains at `output_voltage` is assessed healthy
-                let mains_live = observed.iter().any(|(_, b, k)| {
-                    *k && matches!(
-                        b, Some(GridBody::Power { voltage, watts })
-                            if *voltage == *output_voltage && *watts > 0
-                    )
-                });
-                if mains_live { return None; }
-                // Sum healthy interior cells matching this bank's DC bus voltage
-                let (cells, cap) = observed.iter().fold((0usize, 0u32), |(c, w), (_, b, k)| {
-                    match (*k, b) {
-                        (true, Some(GridBody::CellPower { voltage, watts }))
-                            if *voltage == *bus_voltage => (c + 1, w.saturating_add(*watts)),
-                        _ => (c, w),
-                    }
-                });
-                if cells < *min_cells { return None; }
-                // General N-priority allocation (`wanted.min(remaining)`); ignores mismatched voltages
-                let mut reqs: Vec<_> = observed.iter().filter_map(|(pr, b, k)| match (*k, b) {
-                    (true, Some(GridBody::Request { voltage, watts, priority }))
-                        if *voltage == *output_voltage => Some((*priority, &pr.promiser, *watts)),
-                    _ => None,
-                }).collect();
-                reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
-                let mut rem = cap;
-                for (_, agent, want) in reqs {
-                    let g = want.min(rem);
-                    rem = rem.saturating_sub(g);
-                    if *agent == *recipient {
-                        return (g > 0).then_some(GridBody::Power { voltage: *output_voltage, watts: g });
-                    }
+// Independent promise #2: bank priority grant (230 V AC, N-priority partial allocation)
+fn priority_grant(
+    bank: &'static str, min_cells: usize, recipient: &'static str, auditor: &'static str,
+) -> Promise<&'static str, AcPower, bool> {
+    Promise::new(
+        bank, Polarity::Plus, BTreeSet::from([recipient]), BTreeSet::from([recipient, auditor]),
+        // Bind to WHAT is promised (`DcPower`, `AcPower`, `PowerRequest`) — pure Promise Theory!
+        move |other| other.polarity() == Polarity::Plus && other.target().contains(&bank)
+            && (other.body_is::<DcPower>()
+                || other.body_is::<AcPower>()
+                || other.body_is::<PowerRequest>()),
+        move |observed| {
+            let mains_live = observed.iter().any(|o| {
+                o.assessment && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
+            });
+            if mains_live { return None; }
+            let (cells, cap) = observed.iter().fold((0usize, 0u32), |(c, w), o| {
+                match (o.assessment, o.body::<DcPower>()) {
+                    (true, Some(dc)) if dc.voltage == 48 => (c + 1, w.saturating_add(dc.watts)),
+                    _ => (c, w),
                 }
-                None
+            });
+            if cells < min_cells { return None; }
+            let mut reqs: Vec<_> = observed.iter().filter_map(|o| {
+                match (o.assessment, o.body::<PowerRequest>()) {
+                    (true, Some(r)) if r.voltage == 230 => Some((r.priority, *o.promise.promiser(), r.watts)),
+                    _ => None,
+                }
+            }).collect();
+            reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
+            let mut rem = cap;
+            for (_, agent, want) in reqs {
+                let g = want.min(rem);
+                rem = rem.saturating_sub(g);
+                if agent == recipient {
+                    return (g > 0).then_some(AcPower { voltage: 230, watts: g });
+                }
             }
-            // ... DrawPower, ResidualDraw, FailoverDiesel omitted for brevity (see examples/microgrid.rs)
-            _ => None,
-        }
-    }
+            None
+        },
+    )
 }
 
-// Compose two independent opaque banks via `merge`, resolve blackout & degraded scenarios:
-let mut graph = PromiseGraph::new();
+// Independent promise #3: local diesel failover referencing its own `PromiseHandle<DrawnPower>`
+fn failover_diesel(
+    load: &'static str, primary_draw: PromiseHandle<DrawnPower>, watts: u32,
+) -> Promise<&'static str, LocalDiesel, bool> {
+    Promise::new(
+        load, Polarity::Plus, BTreeSet::from([load]), BTreeSet::from([load]),
+        move |other| other.is(&primary_draw),
+        move |obs| (!obs.iter().any(|o| o.assessment && o.is_active()))
+            .then_some(LocalDiesel { voltage: 230, watts }),
+    )
+}
+
+// Compose independent opaque banks via `merge` and read strongly typed handles:
+let mut graph: PromiseGraph<&'static str, bool> = PromiseGraph::new();
 graph.merge(east_bank_subgraph)?; // 3 x 48V cells -> 230V grants (scope includes silent `auditor`)
 graph.merge(west_bank_subgraph)?; // 1 x 48V cell  -> 230V grant for `lab`
-let r = graph.resolve(|obs, p| !(p.promiser == mains || (*obs == bank_east && p.promiser == cell1)))?;
-assert_eq!(r.get(&grant_hosp),   Some(&GridBody::Power { voltage: 230, watts: 1000 }));
-assert_eq!(r.get(&grant_clinic), Some(&GridBody::Power { voltage: 230, watts: 600 }));
-assert_eq!(r.get(&grant_dc_12v), None); // 12V request ignored by 230V bank
-assert_eq!(r.get(&clinic_aux),   Some(&GridBody::Power { voltage: 230, watts: 200 }));
-assert_eq!(r.get(&west_grant),   Some(&GridBody::Power { voltage: 230, watts: 500 }));
-assert!(!r.is_active(&pierce_cell1));   // opaque wall blocks external cell piercing
-let cone = project_sst(&graph).reverse_causal_cone(&SstNode::Promise(clinic_aux)); // 12 nodes
-let dir  = directory_of(&graph, &bank_east);                                       // 3 int / 4 surf
+let r = graph.resolve(|obs, p| {
+    !(*p.promiser() == "mains" || (*obs == "bank_east" && *p.promiser() == "east_cell1"))
+})?;
+assert_eq!(r.get(&grant_hosp),   Some(&AcPower { voltage: 230, watts: 1000 }));
+assert_eq!(r.get(&grant_clinic), Some(&AcPower { voltage: 230, watts: 600 }));
+assert_eq!(r.get(&grant_dc_12v), None);                                       // 12V ignored
+assert_eq!(r.get(&clinic_aux),   Some(&ResidualPower { voltage: 230, watts: 200 }));
+assert_eq!(r.get(&west_grant),   Some(&AcPower { voltage: 230, watts: 500 }));
+assert!(!r.is_active(pierce_cell1));                                          // opaque wall!
+let cone = project_sst(&graph).reverse_causal_cone(&SstNode::Promise(clinic_aux.id())); // 12 nodes
+let dir  = directory_of(&graph, &"bank_east");                                           // 3 int / 4 surf
 ```
 
 == Three Practical Deployment Patterns
@@ -815,9 +788,9 @@ Because Baugr imposes no runtime framework or domain schema, teams embed it in o
 To keep the executable library practical without sacrificing formal certainty, Baugr follows the *Verification-Guided Development* (VGD) methodology popularized by AWS Cedar @cutler2024cedar: rather than relying on fragile automated code extraction, we maintain two clean, mirroring artifacts mechanically locked together by differential testing.
 
 - *Formal Kernel (Lean 4):* Three small specification modules mirroring §§3–4 (`Spacetime`, `Promise`, `Projection`) and five proof modules verifying all 25 theorems of @tab-theorems with zero `Mathlib` and zero `sorryAx`, compiled offline into an executable reference oracle whose tabulated evaluator `evalGraphTbl` carries its own machine-checked extensional equivalence proof (`lookupTbl_evalGraphTbl_eq`) against `evalGraph`.
-- *Executable Library (Rust):* A zero-runtime-dependency, `#![no_std]` (`alloc`), `#![forbid(unsafe_code)]` Rust crate exposing `trait Promise`, `Polarity::{Plus, Minus}`, `PromiseGraph<P>`, `ContainmentError<A>`, `SstGraph`, `project_sst`, and `directory_of`. Opaque boundary checks use the proved $O(1)$ chamber cache (`chamber_map`), containment invariants are enforced at mutation time, and `lint()` reports `TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, and `IncompleteInformation`.
+- *Executable Library (Rust):* A zero-runtime-dependency, `#![no_std]` (`alloc`), `#![forbid(unsafe_code)]` Rust crate exposing the concrete type `Promise<A, B, V>`, `Polarity::{Plus, Minus}`, typed `PromiseHandle<B>`, `PromiseRef<'_, A>`, `Observed<'_, A, V>`, open-body `PromiseGraph<A, V>`, `ContainmentError<A>`, `SstGraph`, `project_sst`, and `directory_of`. Opaque boundary checks use the proved $O(1)$ chamber cache (`chamber_map`), containment invariants are enforced at mutation time, `PromiseGraph::merge` preserves all handles losslessly, and `lint()` reports `TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, and `IncompleteInformation`.
 - *Closing the Verification Loop via 500-Case Non-Boolean DRT:* In execution, Rust computes minimal strata via Kahn's topological sort. Rather than trusting that implementation blindly, our differential test suite generates *500 randomized Promise Graphs*—mixing `Plus` and `Minus` polarities, randomized plain-set `target` and `scope` sets, random nested opaque/transparent containment forests, voluntary `observes` filters, non-monotonic XOR/OR `eval` rules, *non-boolean assessments $V = "usize" in \{0, 1, 2, 3\}$*, and intentional promise-level cycles—and sends every acyclic graph together with Rust's computed stratification to the compiled Lean 4 oracle. On every case, Lean mechanically executes our proved-sound `checkValidStratification` validator before checking bit-for-bit agreement across all resolved bodies, projected $gamma(3,4)$ edges, $O(1)$ Opaque-Chamber equivalence, and zero direct `+LeadsTo` crossings across any opaque wall (`0` divergences across 500/500 cases in `< 1 s`). Notably, during v0.6 development this exact oracle gate immediately caught a subtle cycle-accounting bug in Rust's Kahn implementation on case 0—demonstrating the concrete engineering value of VGD.
-- *Cross-Domain Validation:* Three self-contained runnable examples exercise the library across unrelated domains—the *Voltage-Aware Multi-Bank Microgrid* (`examples/microgrid.rs`), the *Opaque Raft Cluster* (`examples/raft.rs`), and *Multi-Tenant Cloud Tenancy* (`examples/tenancy.rs`, featuring continuous `type Assessment = f32` trust scores, exclusive port leasing, and silent-listener auditing)—alongside an automated purity check confirming zero domain-specific terms or OS I/O inside the core library.
+- *Cross-Domain Validation:* Three self-contained runnable examples exercise the library across unrelated domains—the *Modular Voltage-Aware Multi-Bank Microgrid* (`examples/microgrid.rs`, with independent payload structs and silent-listener `SiteAuditor`), the *Opaque Raft Cluster* (`examples/raft.rs`), and *Multi-Tenant Cloud Tenancy* (`examples/tenancy.rs`, featuring continuous `V = f32` trust scores, independent lease payloads, and silent-listener auditing)—alongside an automated purity check confirming zero domain-specific terms or OS I/O inside the core library.
 
 @tab-lineage records the exact traceability from the seven foundational papers to Baugr's formal definitions.
 
@@ -849,14 +822,14 @@ To keep the executable library practical without sacrificing formal certainty, B
 
 = Scope Boundaries and Future Directions
 
-Keeping a mathematical kernel deep means knowing precisely where it stops. Baugr v0.6 deliberately leaves four adjacent concerns to composable layers or a dedicated second phase:
+Keeping a mathematical kernel deep means knowing precisely where it stops. Baugr v0.7 deliberately leaves four adjacent concerns to composable layers or a dedicated second phase:
 
 + *Multi-step temporal dynamics:* Baugr analyzes voluntary activation and causal geometry at any observer-local snapshot $alpha : A times P -> V$. Time-evolving protocols, asynchronous message queues, and liveness under fairness belong in a temporal specification layer (such as TLA+ or Quint) whose state invariants may invoke Baugr.
 + *Cyclic promise-level fixed points:* Baugr enforces pure acyclic causal stratification (F1) so users write ordinary host functions in `eval` without an embedded monotonicity DSL and with zero closed timelike curves in $gamma(3,4)$. Domains requiring genuine cyclic positive recursion (Tarski least fixed points @tarski1955fixedpoint) or unstratified negative equilibria (multiple stable models) can either unroll cycles into distinct event promises or delegate cyclic subgraphs to Datalog (`Soufflé`) or ASP (`Clingo`).
-+ *Representation-level performance optimization (Phase 2):* Baugr v0.6 keeps the mathematical core free of forced ID schemes, arena allocators, or index indirection so the base semantics remain pure and auditable. Arena-backed zero-heap (`no_alloc`) execution, bitset scopes, and compile-time specialization can now be built *locally* behind the exact same proved semantics, escaping to the general model only when needed.
++ *Representation-level performance optimization (Phase 2):* Baugr v0.7 keeps the mathematical core maximally modular (concrete `Promise<A, B, V>` with open payloads and opaque `PromiseId` handles) while preserving a clean local optimization path: pre-compiled dense arena plans (`CompiledGraph` eliminating per-sweep `observes`, `BTreeSet`, and `BTreeMap` lookups), `TypeId`-bucketed edge discovery, and compile-time monomorphized zero-heap (`no_alloc`) code generation for static topologies—escaping to general `PromiseGraph<A, V>` only when dynamic runtime graphs are needed.
 + *Domain syntax and authorization policy:* Schema desugaring, declarative configuration languages, and capability/policy engines compose naturally *above* Baugr without leaking domain ontology into the domain-agnostic mathematical core.
 
-By centering directly on `trait Promise`, uniform visibility, arbitrary subjective assessments $V$, and acyclic causal spacetime, Baugr provides a minimal, auditable algebraic bedrock where autonomy, encapsulation, order independence, and causal locality are not aspirations—they are proved theorems.
+By centering directly on concrete independent `Promise<A, B, V>` values, uniform visibility, arbitrary subjective assessments $V$, and acyclic causal spacetime, Baugr provides a minimal, auditable algebraic bedrock where autonomy, encapsulation, order independence, and causal locality are not aspirations—they are proved theorems.
 
 #v(0.35em)
 #show bibliography: set text(size: 8.6pt)
