@@ -12,6 +12,7 @@ Baugr models voluntary coordination between autonomous agents directly around th
 cargo run --example microgrid  # voltage-aware multi-bank N-priority microgrid (Conditional Promise Law, partial P1 grant, failover, silent auditor)
 cargo run --example raft       # opaque Raft superagent 2-of-3 quorum emergence, blocked piercing & light cone
 cargo run --example tenancy    # exclusive port leasing with continuous trust α ∈ [0,1], bilateral binding & blocked untargeted hijack
+just demo                      # interactive GPUI 8-chapter tutorial & microgrid studio where the UI itself runs as Agent::UiConsole
 ```
 
 ## Verify & Docs

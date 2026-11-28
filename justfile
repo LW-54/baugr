@@ -26,6 +26,10 @@ paper:
 check:
     nix flake check -L
 
+# Launch interactive GPUI microgrid tutorial & studio (UI runs as its own Baugr agent)
+demo:
+    nix develop .#ui -c cargo run --manifest-path demo/Cargo.toml --release
+
 # Format Rust and Nix sources
 fmt:
     cargo fmt

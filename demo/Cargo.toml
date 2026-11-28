@@ -1,0 +1,34 @@
+[package]
+name = "baugr-demo"
+version = "0.8.0"
+edition = "2024"
+license = "MIT"
+description = "Interactive GPUI microgrid showcase & philosophical tutorial for baugr (UI as an autonomous agent)"
+publish = false
+
+[dependencies]
+baugr = { path = ".." }
+gpui = "0.2.2"
+# gpui 0.2.2 pulls zed-async-tar 0.5.0-zed -> xattr 0.2.3 which references
+# libc::ENOATTR on Linux (removed in newer libc 0.2.19x releases).
+libc = ">=0.2.155, <=0.2.177"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+string_slice = "deny"
+panic_in_result_fn = "deny"
+panic = "deny"
+exit = "deny"
+as_conversions = "deny"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

@@ -162,6 +162,38 @@
           pkgs.just
         ];
       };
+      ui = let
+        uiLibs = [
+          pkgs.wayland
+          pkgs.vulkan-loader
+          pkgs.libxkbcommon
+          pkgs.libglvnd
+          pkgs.fontconfig
+          pkgs.freetype
+          pkgs.libxcb
+          pkgs.libX11
+          pkgs.libXcursor
+          pkgs.libXi
+          pkgs.libXrandr
+          pkgs.libXext
+          pkgs.openssl
+          pkgs.zlib
+        ];
+      in
+        pkgs.mkShell {
+          nativeBuildInputs = [pkgs.pkg-config];
+          buildInputs = uiLibs;
+          packages = [
+            pkgs.rustc
+            pkgs.cargo
+            pkgs.rustfmt
+            pkgs.clippy
+            pkgs.just
+          ];
+          shellHook = ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath uiLibs}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          '';
+        };
     });
 
     formatter = forAllSystems ({pkgs, ...}: pkgs.alejandra);
