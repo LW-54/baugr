@@ -214,6 +214,69 @@ pub fn tag(text: impl Into<SharedString>, color: impl Into<Hsla>) -> Div {
         .child(text.into())
 }
 
+/// Crisp math symbol span rendered with bundled `DejaVu` Sans (complete Greek & math coverage).
+#[must_use]
+pub fn math_sym(sym: &'static str, size: f32, color: impl Into<Hsla>) -> Div {
+    div()
+        .font_family("DejaVu Sans")
+        .text_size(px(size))
+        .text_color(color.into())
+        .child(sym)
+}
+
+/// Crisp superscript notation (`J−` or `J+`) built with GPUI layout rather than missing Unicode superscripts.
+#[must_use]
+pub fn sup_symbol(base: &'static str, sup: &'static str, size: f32, color: impl Into<Hsla>) -> Div {
+    let c = color.into();
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .child(
+            div()
+                .text_size(px(size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c)
+                .child(base),
+        )
+        .child(
+            div()
+                .font_family("DejaVu Sans")
+                .mt(px(-2.0))
+                .text_size(px(size * 0.78))
+                .font_weight(FontWeight::BOLD)
+                .text_color(c)
+                .child(sup),
+        )
+}
+
+/// Crisp pill tag for causal light cone badges (`J− causes: N`, `J+ effects: N`).
+#[must_use]
+pub fn cone_tag(
+    sign: &'static str,
+    suffix: impl Into<SharedString>,
+    color: impl Into<Hsla>,
+) -> Div {
+    let c = color.into();
+    div()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(c.opacity(0.14))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(sup_symbol("J", sign, 11.0, c))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c)
+                .child(suffix.into()),
+        )
+}
+
 /// Crisp floating label placed cleanly along a Bézier wire.
 #[must_use]
 pub fn wire_label(

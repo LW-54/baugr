@@ -14,11 +14,14 @@ use gpui::{
     rgb,
 };
 
+use crate::bridge::{
+    BridgeCommand, install_message_listener, notify_host_step, read_startup_config,
+};
 use crate::diagram::{
     Wire, ZED_AMBER, ZED_BG, ZED_BLUE, ZED_BORDER, ZED_BORDER_STRONG, ZED_CHROME, ZED_GREEN,
     ZED_PANEL, ZED_PURPLE, ZED_RED, ZED_SURFACE, ZED_SURFACE_HOVER, ZED_TEXT, ZED_TEXT_MUTED,
-    ZED_TEXT_SUBTLE, ghost_button, power_bar, primary_button, switch_pill, tag, wire_label,
-    wires_layer,
+    ZED_TEXT_SUBTLE, cone_tag, ghost_button, math_sym, power_bar, primary_button, sup_symbol,
+    switch_pill, tag, wire_label, wires_layer,
 };
 use crate::grid::{Agent, PromiseKey, WorldConfig};
 use crate::tutorial::ChapterId;
@@ -48,6 +51,7 @@ enum InspectorTab {
 
 pub struct MicrogridStudio {
     focus_handle: FocusHandle,
+    embedded: bool,
     chapter: ChapterId,
     world: WorldConfig,
     proposals: UiProposals,
@@ -64,11 +68,29 @@ impl MicrogridStudio {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let chapter = ChapterId::AutonomyAndUiAgent;
-        let (world, proposals, selected, xray_enabled) = chapter.preset();
+        let startup = read_startup_config();
+        let chapter = startup.initial_step;
+        let (world, proposals, selected, xray_enabled) =
+            chapter.preset_named(startup.initial_preset.as_deref());
         let (snapshot, eval_error) = Self::compute(&world, proposals, selected, xray_enabled);
+
+        if let Some(rx) = install_message_listener() {
+            #[cfg(target_family = "wasm")]
+            cx.spawn(async move |this, cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let _ = this.update(cx, |studio, cx| {
+                        studio.apply_bridge_command(&cmd, cx);
+                    });
+                }
+            })
+            .detach();
+            #[cfg(not(target_family = "wasm"))]
+            let _ = rx;
+        }
+
         Self {
             focus_handle,
+            embedded: startup.embedded,
             chapter,
             world,
             proposals,
@@ -79,6 +101,18 @@ impl MicrogridStudio {
             snapshot,
             eval_error,
         }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    fn apply_bridge_command(&mut self, cmd: &BridgeCommand, cx: &mut Context<Self>) {
+        self.chapter = cmd.step;
+        let (world, proposals, selected, xray_enabled) =
+            cmd.step.preset_named(cmd.preset.as_deref());
+        self.world = world;
+        self.proposals = proposals;
+        self.selected = selected;
+        self.xray_enabled = xray_enabled;
+        self.recompute(cx);
     }
 
     fn compute(
@@ -131,6 +165,8 @@ impl MicrogridStudio {
                             selected_j_minus_count: 0,
                             selected_j_plus_count: 0,
                             metrics: crate::ui_agent::LiveOutcomeMetrics {
+                                alice_offer_watts: 0,
+                                bob_drawn_watts: 0,
                                 hospital_req_watts: 0,
                                 hospital_grant_watts: 0,
                                 hospital_drawn_watts: 0,
@@ -175,6 +211,7 @@ impl MicrogridStudio {
         self.proposals = proposals;
         self.selected = selected;
         self.xray_enabled = xray_enabled;
+        notify_host_step(chapter, false, self.embedded);
         self.recompute(cx);
     }
 
@@ -348,16 +385,24 @@ impl MicrogridStudio {
                             cx.notify();
                         })),
                     )
-                    .child(
+                    .child(if self.embedded {
+                        ghost_button("top-paper", "◂ Read in Paper", false, rgb(ZED_GREEN))
+                            .on_click(cx.listener(|this, _, _, _| {
+                                notify_host_step(this.chapter, true, true);
+                            }))
+                    } else {
                         ghost_button("top-paper", "Paper ↗", false, rgb(ZED_GREEN)).on_click(
-                            cx.listener(|_, _, _, cx| {
+                            cx.listener(|this, _, _, cx| {
                                 #[cfg(target_family = "wasm")]
-                                cx.open_url("baugr.pdf");
+                                cx.open_url(&format!("../#step-{}", this.chapter.number()));
                                 #[cfg(not(target_family = "wasm"))]
-                                cx.open_url("https://lw-54.github.io/baugr/baugr.pdf");
+                                cx.open_url(&format!(
+                                    "https://lw-54.github.io/baugr/#step-{}",
+                                    this.chapter.number()
+                                ));
                             }),
-                        ),
-                    ),
+                        )
+                    }),
             )
     }
 
@@ -374,12 +419,14 @@ impl MicrogridStudio {
         };
 
         let diagram = match self.chapter {
-            ChapterId::AutonomyAndUiAgent => self.stage_1_autonomy(cx),
-            ChapterId::ConditionalLawAndLint => self.stage_2_conditional(cx),
-            ChapterId::SubjectiveAssessments => self.stage_3_subjective(cx),
-            ChapterId::EmergentAllocation => self.stage_4_emergent(cx),
+            ChapterId::OnePromise => self.stage_01_atom(cx),
+            ChapterId::BilateralBinding => self.stage_02_bilateral(cx),
+            ChapterId::UiAsAgent => self.stage_1_autonomy(cx),
+            ChapterId::SubjectiveAlpha => self.stage_3_subjective(cx),
+            ChapterId::ConditionalLaw => self.stage_2_conditional(cx),
             ChapterId::OpaqueHorizons => self.stage_5_opaque(cx),
             ChapterId::TargetVsScope => self.stage_6_scope(cx),
+            ChapterId::EmergentMicrogrid => self.stage_4_emergent(cx),
             ChapterId::CausalLightCones => self.stage_7_cones(cx),
             ChapterId::FreeSandbox => self.stage_8_sandbox(cx),
         };
@@ -387,19 +434,20 @@ impl MicrogridStudio {
         div()
             .id("stage-scroll")
             .flex_1()
+            .min_w(px(0.0))
             .h_full()
-            .overflow_y_scroll()
+            .overflow_scroll()
             .px_6()
-            .py_6()
+            .py_5()
             .flex()
             .flex_col()
             .items_center()
-            .gap_5()
+            .gap_4()
             // Calm centered editorial header
             .child(
                 div()
                     .w_full()
-                    .max_w(px(740.0))
+                    .max_w(px(720.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -415,7 +463,7 @@ impl MicrogridStudio {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(ZED_BLUE))
-                                    .child(format!("STEP {} OF 08", self.chapter.number())),
+                                    .child(format!("STEP {} OF 10", self.chapter.number())),
                             )
                             .child(
                                 div()
@@ -432,7 +480,7 @@ impl MicrogridStudio {
                     )
                     .child(
                         div()
-                            .text_size(px(22.0))
+                            .text_size(px(21.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(ZED_TEXT))
                             .text_center()
@@ -459,13 +507,7 @@ impl MicrogridStudio {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hint_color)
-                                    .child(if goal_hit { "✓" } else { "→" }),
-                            )
+                            .child(math_sym(if goal_hit { "✓" } else { "→" }, 12.0, hint_color))
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -488,6 +530,258 @@ impl MicrogridStudio {
             })
             // The bespoke interactive visual diagram for this step!
             .child(diagram)
+    }
+
+    // ========================================================================
+    // STEP 01 · Atom — Literally 1 Agent, 1 Promise (`Alice +230V -> Bob`)
+    // ========================================================================
+
+    fn stage_01_atom(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.world.alice_offers_power;
+        let wire_color = if on {
+            rgb(ZED_GREEN)
+        } else {
+            rgb(ZED_TEXT_SUBTLE)
+        };
+        let wire = if on {
+            Wire::solid((300.0, 160.0), (490.0, 160.0), wire_color).with_width(2.6)
+        } else {
+            Wire::dotted((300.0, 160.0), (490.0, 160.0), wire_color)
+        };
+
+        stage_frame(780.0, 330.0)
+            .child(wires_layer(vec![wire]))
+            .child(wire_label(
+                395.0,
+                160.0,
+                148.0,
+                if self.snapshot.metrics.alice_offer_watts > 0 {
+                    format!("+230V · {}W", self.snapshot.metrics.alice_offer_watts)
+                } else {
+                    String::from("no promise")
+                },
+                wire_color,
+            ))
+            // Left node: Alice (Promiser)
+            .child(
+                node_box(
+                    "s01-alice",
+                    40.0,
+                    78.0,
+                    260.0,
+                    if on {
+                        rgb(ZED_GREEN)
+                    } else {
+                        rgb(ZED_BORDER_STRONG)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::AliceOffer, false, cx);
+                }))
+                .child(node_header(
+                    "Alice",
+                    "Autonomous promiser",
+                    Some(("THING", rgb(ZED_BLUE).into())),
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(ZED_TEXT_MUTED))
+                        .child("Promises only her own behavior. Never commands Bob."),
+                )
+                .child(
+                    switch_pill("s01-offer", "Offer +230V (500W)", on, rgb(ZED_GREEN)).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.world.alice_offers_power = !this.world.alice_offers_power;
+                            this.recompute(cx);
+                        }),
+                    ),
+                ),
+            )
+            // Right node: Bob (Intended target, passive)
+            .child(
+                node_box("s01-bob", 490.0, 88.0, 250.0, rgb(ZED_BORDER_STRONG), false)
+                    .child(node_header(
+                        "Bob",
+                        "Target agent (passive)",
+                        Some(("TARGET", rgb(ZED_TEXT_MUTED).into())),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .child(if on {
+                                "Sees Alice's voluntary +230V offer in scope, yet remains completely free."
+                            } else {
+                                "No active offers addressed to Bob."
+                            }),
+                    ),
+            )
+            // Minimal γ(3,4) readout strip
+            .child(
+                div()
+                    .absolute()
+                    .left(px(40.0))
+                    .top(px(268.0))
+                    .w(px(700.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(ZED_CHROME))
+                            .border_1()
+                            .border_color(rgb(ZED_BORDER))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(math_sym("γ", 12.0, rgb(ZED_PURPLE)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(ZED_TEXT_MUTED))
+                                    .child(format!(
+                                        "(3,4) projection:  {} Thing  ·  {} Event  ·  {} Concept  ·  {} +L edges",
+                                        self.snapshot.sst.things,
+                                        self.snapshot.sst.events,
+                                        self.snapshot.sst.concepts,
+                                        self.snapshot.sst.leads_to_edges
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
+    // ========================================================================
+    // STEP 02 · Productive Failure: Imposition Fails (`+` Needs `−`)
+    // ========================================================================
+
+    fn stage_02_bilateral(&self, cx: &mut Context<Self>) -> Div {
+        let offer_on = self.world.alice_offers_power;
+        let accepted = self.world.bob_accepts_alice;
+        let bound = self.snapshot.metrics.bob_drawn_watts > 0;
+
+        let wire_color = if bound {
+            rgb(ZED_GREEN)
+        } else if offer_on {
+            rgb(ZED_AMBER)
+        } else {
+            rgb(ZED_TEXT_SUBTLE)
+        };
+        let wire = if bound {
+            Wire::solid((300.0, 158.0), (480.0, 158.0), wire_color).with_width(2.8)
+        } else if offer_on {
+            Wire::dashed((300.0, 158.0), (480.0, 158.0), wire_color)
+        } else {
+            Wire::dotted((300.0, 158.0), (480.0, 158.0), wire_color)
+        };
+        let wire_txt = if bound {
+            "+ / − bilateral · 500W"
+        } else if offer_on {
+            "imposition · 0W drawn"
+        } else {
+            "no offer"
+        };
+
+        stage_frame(780.0, 340.0)
+            .child(wires_layer(vec![wire]))
+            .child(wire_label(390.0, 158.0, 156.0, wire_txt, wire_color))
+            // Alice
+            .child(
+                node_box("s02-alice", 40.0, 74.0, 260.0, rgb(ZED_BLUE), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_and_inspect(PromiseKey::AliceOffer, false, cx);
+                    }))
+                    .child(node_header(
+                        "Alice",
+                        "Donor (+ offer)",
+                        Some(("+500W", rgb(ZED_BLUE).into())),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .child("Emits +AcPower(230V, 500W) targeting Bob."),
+                    )
+                    .child(
+                        switch_pill("s02-offer", "Emit +230V offer", offer_on, rgb(ZED_BLUE))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.world.alice_offers_power = !this.world.alice_offers_power;
+                                this.recompute(cx);
+                            })),
+                    ),
+            )
+            // Bob
+            .child(
+                node_box(
+                    "s02-bob",
+                    480.0,
+                    66.0,
+                    260.0,
+                    if bound {
+                        rgb(ZED_GREEN)
+                    } else {
+                        rgb(ZED_AMBER)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::BobAccept, false, cx);
+                }))
+                .child(node_header(
+                    "Bob",
+                    "Autonomous recipient",
+                    Some((
+                        if bound { "500 W" } else { "0 W" },
+                        if bound {
+                            rgb(ZED_GREEN).into()
+                        } else {
+                            rgb(ZED_AMBER).into()
+                        },
+                    )),
+                ))
+                .child(power_bar(
+                    self.snapshot.metrics.bob_drawn_watts,
+                    500,
+                    rgb(ZED_GREEN),
+                    226.0,
+                ))
+                .child(
+                    switch_pill("s02-accept", "Accept (− promise)", accepted, rgb(ZED_GREEN))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.bob_accepts_alice = !this.world.bob_accepts_alice;
+                            this.recompute(cx);
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(40.0))
+                    .top(px(276.0))
+                    .w(px(700.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(ZED_CHROME))
+                            .border_1()
+                            .border_color(rgb(ZED_BORDER))
+                            .text_size(px(12.0))
+                            .text_color(rgb(ZED_TEXT_MUTED))
+                            .child(format!(
+                                "Graph:  {} promise(s)  ·  {} causal +L edge(s)  ·  Law I-c enforced by kernel",
+                                self.snapshot.total_promises, self.snapshot.sst.leads_to_edges
+                            )),
+                    ),
+            )
     }
 
     // ========================================================================
@@ -639,8 +933,8 @@ impl MicrogridStudio {
                             .text_size(px(12.0))
                             .text_color(rgb(ZED_TEXT_MUTED))
                             .child(format!(
-                                "Downstream ripple:  Clinic {}W  ·  Aux {}W  ·  Lab (East) {}W",
-                                m.clinic_grant_watts, m.clinic_aux_watts, m.lab_east_watts
+                                "Downstream ripple:  Clinic {}W  ·  Aux {}W  ·  {} promises in graph",
+                                m.clinic_grant_watts, m.clinic_aux_watts, self.snapshot.total_promises
                             )),
                     ),
             )
@@ -989,18 +1283,18 @@ impl MicrogridStudio {
                     this.select_and_inspect(PromiseKey::EastSenseMains, false, cx);
                 }))
                 .child(node_header(
-                    "Bank East → Hospital",
+                    "Hospital Feeder",
                     if h_up {
-                        "Senses mains LIVE — bank on standby"
+                        "Assesses mains LIVE (α = true)"
                     } else {
-                        "Senses OUTAGE — battery backup active"
+                        "Assesses mains OUTAGE (α = false)"
                     },
                     None,
                 ))
                 .child(power_bar(
                     m.hospital_drawn_watts,
                     1000,
-                    if h_up { rgb(ZED_GREEN) } else { rgb(ZED_AMBER) },
+                    if h_up { rgb(ZED_GREEN) } else { rgb(ZED_RED) },
                     250.0,
                 ))
                 .child(
@@ -1013,10 +1307,7 @@ impl MicrogridStudio {
                                 m.hospital_drawn_watts
                             )
                         } else {
-                            format!(
-                                "Bank East supplies {}W emergency AC",
-                                m.hospital_grant_watts
-                            )
+                            String::from("0W from Mains — BankEast senses OUTAGE (needs backup!)")
                         }),
                 ),
             )
@@ -2010,14 +2301,30 @@ impl MicrogridStudio {
     ) -> Stateful<Div> {
         let (x, y, w) = rect;
         let cone = self.cone_of(key);
-        let (border, pill): (Hsla, Option<(&'static str, Hsla)>) = match cone {
-            ConeRelation::Selected => (rgb(ZED_BLUE).into(), Some(("SEL", rgb(ZED_BLUE).into()))),
-            ConeRelation::ReverseCause => {
-                (rgb(ZED_AMBER).into(), Some(("J⁻", rgb(ZED_AMBER).into())))
-            }
-            ConeRelation::ForwardEffect => {
-                (rgb(ZED_PURPLE).into(), Some(("J⁺", rgb(ZED_PURPLE).into())))
-            }
+        let (border, pill): (Hsla, Option<Div>) = match cone {
+            ConeRelation::Selected => (rgb(ZED_BLUE).into(), Some(tag("SEL", rgb(ZED_BLUE)))),
+            ConeRelation::ReverseCause => (
+                rgb(ZED_AMBER).into(),
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(Hsla::from(rgb(ZED_AMBER)).opacity(0.14))
+                        .child(sup_symbol("J", "−", 11.0, rgb(ZED_AMBER))),
+                ),
+            ),
+            ConeRelation::ForwardEffect => (
+                rgb(ZED_PURPLE).into(),
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(Hsla::from(rgb(ZED_PURPLE)).opacity(0.14))
+                        .child(sup_symbol("J", "+", 11.0, rgb(ZED_PURPLE))),
+                ),
+            ),
             ConeRelation::Outside | ConeRelation::NoneSelected => (rgb(ZED_BORDER).into(), None),
         };
         let dimmed = cone == ConeRelation::Outside;
@@ -2054,7 +2361,7 @@ impl MicrogridStudio {
                             .text_color(rgb(ZED_TEXT))
                             .child(title),
                     )
-                    .when_some(pill, |el, (txt, col)| el.child(tag(txt, col))),
+                    .when_some(pill, gpui::ParentElement::child),
             )
             .child(
                 div()
@@ -2584,12 +2891,14 @@ impl MicrogridStudio {
                             .flex_row()
                             .gap_2()
                             .pt_1()
-                            .child(tag(
-                                format!("J⁻ causes: {}", self.snapshot.selected_j_minus_count),
+                            .child(cone_tag(
+                                "−",
+                                format!("causes: {}", self.snapshot.selected_j_minus_count),
                                 rgb(ZED_AMBER),
                             ))
-                            .child(tag(
-                                format!("J⁺ effects: {}", self.snapshot.selected_j_plus_count),
+                            .child(cone_tag(
+                                "+",
+                                format!("effects: {}", self.snapshot.selected_j_plus_count),
                                 rgb(ZED_PURPLE),
                             )),
                     ),
@@ -2943,7 +3252,7 @@ impl MicrogridStudio {
     // ========================================================================
 
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Div {
-        let is_first = self.chapter == ChapterId::AutonomyAndUiAgent;
+        let is_first = self.chapter == ChapterId::OnePromise;
         let is_last = self.chapter == ChapterId::FreeSandbox;
 
         div()

@@ -6,12 +6,12 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 mod app;
+mod bridge;
 mod diagram;
 mod grid;
 mod tutorial;
 mod ui_agent;
 
-#[cfg(target_family = "wasm")]
 use std::borrow::Cow;
 
 use app::{
@@ -22,22 +22,20 @@ use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 
-#[cfg(target_family = "wasm")]
-fn load_web_fonts(cx: &App) -> bool {
+fn load_studio_fonts(cx: &App) -> bool {
     let fonts = vec![
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice()),
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf").as_slice()),
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/DejaVuSans.ttf").as_slice()),
     ];
     if let Err(err) = cx.text_system().add_fonts(fonts) {
+        #[cfg(target_family = "wasm")]
         web_sys::console::error_1(&format!("failed to load Baugr studio fonts: {err:#}").into());
+        #[cfg(not(target_family = "wasm"))]
+        eprintln!("failed to load Baugr studio fonts: {err:#}");
         return false;
     }
-    true
-}
-
-#[cfg(not(target_family = "wasm"))]
-const fn load_web_fonts(_cx: &App) -> bool {
     true
 }
 
@@ -48,11 +46,11 @@ fn run_studio() {
     let app = gpui_platform::application();
 
     app.run(|cx: &mut App| {
-        if !load_web_fonts(cx) {
+        if !load_studio_fonts(cx) {
             return;
         }
 
-        let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1360.0), px(880.0)), cx);
 
         cx.bind_keys([
             KeyBinding::new("]", NextChapter, None),
@@ -75,11 +73,9 @@ fn run_studio() {
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1120.0), px(680.0))),
+                window_min_size: Some(size(px(640.0), px(520.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(
-                        "Baugr · Autonomous Microgrid Studio (UI = Agent::UiConsole)".into(),
-                    ),
+                    title: Some("Baugr · Interactive Promise Theory Studio".into()),
                     ..Default::default()
                 }),
                 app_id: Some(String::from("dev.baugr.microgrid-studio")),

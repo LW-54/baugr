@@ -19,8 +19,8 @@ use baugr::{
 };
 
 use crate::grid::{
-    Agent, PromiseKey, PromiseRegistry, UiBankReserve, UiClinicStrict, UiShedHospital, WorldConfig,
-    build_grid_subgraph,
+    Agent, PromiseKey, PromiseRegistry, ScenarioScope, UiBankReserve, UiClinicStrict,
+    UiShedHospital, WorldConfig, build_grid_subgraph,
 };
 
 // ============================================================================
@@ -46,61 +46,64 @@ pub enum ProposalStatus {
 
 /// Builds `Agent::UiConsole`'s standalone subgraph containing ONLY the UI's own `+` proposals.
 pub fn build_ui_subgraph(
+    scope: ScenarioScope,
     proposals: UiProposals,
     registry: &mut PromiseRegistry,
 ) -> PromiseGraph<Agent, bool> {
     let mut g = PromiseGraph::new();
     g.add_agent(Agent::UiConsole);
 
-    if proposals.shed_hospital_600w {
+    let has_auditor = matches!(
+        scope,
+        ScenarioScope::Step07Scope | ScenarioScope::FullMicrogrid
+    );
+    let has_hospital_ui = matches!(
+        scope,
+        ScenarioScope::Step03UiAgent | ScenarioScope::FullMicrogrid
+    );
+    let has_full_site = scope == ScenarioScope::FullMicrogrid;
+
+    if has_hospital_ui && proposals.shed_hospital_600w {
+        let mut p_scope = BTreeSet::from([Agent::Hospital, Agent::UiConsole]);
+        if has_auditor {
+            p_scope.insert(Agent::SiteAuditor);
+        }
         let h = g.add_promise(
             Promise::fixed(
                 Agent::UiConsole,
                 Polarity::Plus,
-                BTreeSet::from([Agent::Hospital]),
+                [Agent::Hospital],
                 UiShedHospital { target_watts: 600 },
             )
-            .with_scope(BTreeSet::from([
-                Agent::Hospital,
-                Agent::SiteAuditor,
-                Agent::UiConsole,
-            ])),
+            .with_scope(p_scope),
         );
         registry.register_id(PromiseKey::UiShedHospital, h.id());
         registry.ui_shed = Some(h);
     }
 
-    if proposals.clinic_strict_800w {
+    if has_full_site && proposals.clinic_strict_800w {
         let h = g.add_promise(
             Promise::fixed(
                 Agent::UiConsole,
                 Polarity::Plus,
-                BTreeSet::from([Agent::Clinic]),
+                [Agent::Clinic],
                 UiClinicStrict,
             )
-            .with_scope(BTreeSet::from([
-                Agent::Clinic,
-                Agent::SiteAuditor,
-                Agent::UiConsole,
-            ])),
+            .with_scope([Agent::Clinic, Agent::SiteAuditor, Agent::UiConsole]),
         );
         registry.register_id(PromiseKey::UiClinicStrict, h.id());
         registry.ui_strict = Some(h);
     }
 
-    if proposals.bank_east_reserve_3 {
+    if has_full_site && proposals.bank_east_reserve_3 {
         let h = g.add_promise(
             Promise::fixed(
                 Agent::UiConsole,
                 Polarity::Plus,
-                BTreeSet::from([Agent::BankEast]),
+                [Agent::BankEast],
                 UiBankReserve { min_cells: 3 },
             )
-            .with_scope(BTreeSet::from([
-                Agent::BankEast,
-                Agent::SiteAuditor,
-                Agent::UiConsole,
-            ])),
+            .with_scope([Agent::BankEast, Agent::SiteAuditor, Agent::UiConsole]),
         );
         registry.register_id(PromiseKey::UiBankReserve, h.id());
         registry.ui_reserve = Some(h);
@@ -179,6 +182,8 @@ pub struct SstSummary {
 
 #[derive(Clone, Debug)]
 pub struct LiveOutcomeMetrics {
+    pub alice_offer_watts: u32,
+    pub bob_drawn_watts: u32,
     pub hospital_req_watts: u32,
     pub hospital_grant_watts: u32,
     pub hospital_drawn_watts: u32,
@@ -232,7 +237,7 @@ pub fn evaluate_world(
 ) -> Result<UiSnapshot, String> {
     // 1. Build autonomous grid + standalone UiConsole subgraph and compose via `merge`.
     let mut grid = build_grid_subgraph(cfg).map_err(|e| format!("grid build error: {e}"))?;
-    let ui_sub = build_ui_subgraph(proposals, &mut grid.registry);
+    let ui_sub = build_ui_subgraph(cfg.scope, proposals, &mut grid.registry);
     grid.graph
         .merge(ui_sub)
         .map_err(|e| format!("graph merge error: {e}"))?;
@@ -454,6 +459,8 @@ pub fn evaluate_world(
         .is_some_and(|h| resolved.is_active(*h));
 
     let metrics = LiveOutcomeMetrics {
+        alice_offer_watts: reg.ac_watts(PromiseKey::AliceOffer, &resolved),
+        bob_drawn_watts: reg.drawn_watts(PromiseKey::BobAccept, &resolved),
         hospital_req_watts,
         hospital_grant_watts: reg.ac_watts(PromiseKey::EastGrantHospital, &resolved),
         hospital_drawn_watts: reg.drawn_watts(PromiseKey::HospitalDraw, &resolved),

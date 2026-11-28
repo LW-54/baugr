@@ -517,9 +517,11 @@ version = "0.8.0"
 name = "baugr-demo"
 version = "0.8.0"
 dependencies = [
+ "async-channel",
  "baugr",
  "gpui",
  "gpui_platform",
+ "js-sys",
  "wasm-bindgen",
  "web-sys",
 ]
