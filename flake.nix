@@ -122,16 +122,39 @@
           cp baugr.pdf $out/baugr.pdf
         '';
       };
+
+    mkPaperHtml = pkgs:
+      pkgs.stdenvNoCC.mkDerivation {
+        pname = "baugr-paper-html";
+        version = "0.8.0";
+        src = lib.fileset.toSource {
+          root = ./paper;
+          fileset = lib.fileset.unions [
+            ./paper/baugr.typ
+            ./paper/refs.bib
+          ];
+        };
+        nativeBuildInputs = [pkgs.typst];
+        buildPhase = ''
+          typst compile --features html --format html baugr.typ paper.html
+        '';
+        installPhase = ''
+          mkdir -p $out
+          cp paper.html $out/paper.html
+        '';
+      };
   in {
     packages = forAllSystems ({pkgs, ...}: {
       baugr-oracle = mkOracle pkgs;
       paper = mkPaper pkgs;
+      paper-html = mkPaperHtml pkgs;
     });
 
     checks = forAllSystems ({pkgs, ...}: let
       rust = mkRust pkgs;
       oracle = mkOracle pkgs;
       paper = mkPaper pkgs;
+      paper-html = mkPaperHtml pkgs;
     in {
       fmt = rust.fmt;
       clippy = rust.clippy;
@@ -139,7 +162,7 @@
       test = rust.test;
       lean-audit = oracle;
       drt = rust.drt oracle;
-      inherit paper;
+      inherit paper paper-html;
     });
 
     devShells = forAllSystems ({pkgs, ...}: {
