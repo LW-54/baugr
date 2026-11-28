@@ -1,18 +1,22 @@
 /-
-  Baugr.Promise — Minimal Pure Promise Theory Core (Baugr v0.7, F1 Acyclic Stratified)
+  Baugr.Promise — Minimal Pure Promise Theory Core (Baugr v0.8, F1 Acyclic Stratified)
   Derived directly from Bergstra & Burgess:
     - 0810.3294v5 (Promise Graph, Polarity, Target vs. Scope, Subjective Assessment α)
     - 1401.3381v1 (Plus/Minus Polarity, Scope ∋ Promiser, Autonomy / Non-Coercion)
-    - 1505.01716v1 (Dressed Superagents, Opaque Chambers, Irreducible Emergence)
+    - 1411.5563   (Bilateral + / - Binding, Conditional Promise Law +b | -c)
+    - 1505.01716v1 (Dressed Superagents, Opaque Chambers, Irreducible Emergence Lemma L1975)
     - 2606.08552v1 (Observer-Local Assessment α_a(π) -> V over Arbitrary Assessment Space V)
 
   Zero BodyAlgebra, zero Cond/Obs/Spec DSL:
-    - Polarity: `plus` (+) / `minus` (-)
+    - Polarity: `plus` (+) / `minus` (-) — mechanically enforced on cross-agent binding!
     - Containment: acyclic superagent forest + opaque event horizons (`noOpaqueWall`)
     - PromiseGraph: agents, containment, promises `P` (each with its own open payload in `B`),
-      target/scope predicates, voluntary `observes : P → P → Bool`, and pure
-      `eval : P → List (P × Option B × V) → Option B`
-    - One uniform visibility law: `canObserve g obs p := inScope g p obs && noOpaqueWall ...`
+      target (who can bind/act) & scope (who can observe/assess), voluntary `observes : P → P → Bool`,
+      and pure `eval : P → List (P × Option B × V) → Option B`
+    - Uniform visibility law: `canObserve g obs p := inScope g p obs && noOpaqueWall ...`
+    - Bilateral Promise Law: `canDepend g p d` requires `d ≠ p ∧ canObserve` AND either
+      `inBoundary(promiser p, promiser d)` (own promise / superagent interior emergence) OR
+      `bilateralBinding(p, d)` (`polarity p ≠ polarity d ∧ promiser p ∈ target d ∧ promiser d ∈ target p`)
     - Pure F1 strict DAG stratification: single-pass deterministic evaluation over any `B` and `V`!
 -/
 
@@ -95,16 +99,39 @@ def inScope {A P B V : Type} [DecidableEq A]
     (g : PromiseGraph A P B V) (pr : P) (obs : A) : Bool :=
   (obs == g.promiser pr) || g.scope pr obs
 
-/-- Single uniform visibility law: `obs` can observe `pr` iff `obs` is in `pr`'s scope
-    and no opaque boundary separates `obs` from `pr`'s promiser. Zero special cases! -/
+/-- Uniform epistemic visibility law: `obs` can observe and assess `pr` iff `obs` is in
+    `pr`'s scope and no opaque boundary separates `obs` from `pr`'s promiser. -/
 def canObserve {A P B V : Type} [DecidableEq A]
     (g : PromiseGraph A P B V) (obs : A) (pr : P) : Bool :=
   inScope g pr obs && noOpaqueWall g.containment g.agents obs (g.promiser pr)
 
-/-- Exact autonomy- and boundary-guarded static dependencies of promise `p` (excluding self). -/
+/-- Reflexive containment boundary: `a` owns `b` (`a = b`, self-reliance / assisted reliance
+    via own `-` promise) or `a` is a containing superagent of `b` (`a ≺⁺ b`, irreducible
+    emergence per Burgess `arXiv:1505.01716v1` Lemma L1975). -/
+def inBoundary {A P B V : Type} [DecidableEq A]
+    (g : PromiseGraph A P B V) (a b : A) : Bool :=
+  (a == b) || isStrictAncAux g.containment g.agents.length a b
+
+/-- Bilateral Promise Binding (`arXiv:1401.3381v1`, `1411.5563` §4.1):
+    cross-agent causal binding requires opposite polarities (`+` meets `-`) AND mutual
+    targeting (`promiser p ∈ target d` and `promiser d ∈ target p`). -/
+def bilateralBinding {A P B V : Type}
+    (g : PromiseGraph A P B V) (p d : P) : Bool :=
+  (g.polarity p != g.polarity d) && g.target d (g.promiser p) && g.target p (g.promiser d)
+
+/-- Exact Promise Theory causal dependency admissibility:
+    `p` may causally depend on `d` iff `d ≠ p`, `d` is visible to `promiser p` under `scope`
+    and opaque walls (`canObserve`), AND either `d` lies inside `promiser p`'s boundary
+    (`inBoundary`) or `(p, d)` form a bilateral opposite-polarity binding (`bilateralBinding`). -/
+def canDepend {A P B V : Type} [DecidableEq A] [DecidableEq P]
+    (g : PromiseGraph A P B V) (p d : P) : Bool :=
+  (d != p) && canObserve g (g.promiser p) d &&
+    (inBoundary g (g.promiser p) (g.promiser d) || bilateralBinding g p d)
+
+/-- Exact autonomy-, polarity-, target-, and boundary-guarded static dependencies of `p`. -/
 def deps {A P B V : Type} [DecidableEq A] [DecidableEq P]
     (g : PromiseGraph A P B V) (p : P) : List P :=
-  g.promises.filter fun d => (d != p) && canObserve g (g.promiser p) d && g.observes p d
+  g.promises.filter fun d => canDepend g p d && g.observes p d
 
 /-- Pure F1 acyclic stratification: every observed dependency lies strictly in a lower stratum. -/
 def ValidStratification {A P B V : Type} [DecidableEq A] [DecidableEq P]

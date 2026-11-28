@@ -1,13 +1,13 @@
-//! Opaque 3-replica Raft cluster with emergent 2-of-3 durability quorum (`baugr` v0.7).
+//! Opaque 3-replica Raft cluster with emergent 2-of-3 durability quorum (`baugr` v0.8).
 //!
-//! Each promise is implemented separately with its own payload type (`ReplicaVote`,
-//! `DurableWrites`, `AppReady`) — zero central enum!
+//! Demonstrates Burgess Lemma L1975 (`inBoundary` superagent emergence) paired with
+//! bilateral `+` / `-` external client binding and blocked opaque-wall piercing.
 //!
 //! Run with: `cargo run --example raft`
 
 use std::collections::BTreeSet;
 
-use baugr::{Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
+use baugr::{Observed, Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReplicaVote;
@@ -28,7 +28,6 @@ fn replica_vote_promise(
         replica,
         Polarity::Plus,
         BTreeSet::from([cluster]),
-        BTreeSet::from([cluster]),
         ReplicaVote,
     )
 }
@@ -38,17 +37,13 @@ fn cluster_durable_promise(
     client: &'static str,
     quorum: usize,
 ) -> Promise<&'static str, DurableWrites, bool> {
+    // Superagent `cluster` observes interior replicas via `inBoundary` emergence (`raft ≺⁺ n_i`).
     Promise::new(
         cluster,
         Polarity::Plus,
         BTreeSet::from([client]),
-        BTreeSet::from([client]),
-        move |other| {
-            other.polarity() == Polarity::Plus
-                && other.target().contains(&cluster)
-                && other.body_is::<ReplicaVote>()
-        },
-        move |observed| {
+        |other| other.body_is::<ReplicaVote>(),
+        move |observed: &[Observed<'_, _, bool>]| {
             let healthy = observed
                 .iter()
                 .filter(|o| o.assessment && o.body::<ReplicaVote>().is_some())
@@ -64,18 +59,13 @@ fn app_ready_promise(
     app: &'static str,
     target: &'static str,
 ) -> Promise<&'static str, AppReady, bool> {
+    // Bilateral `+` / `-` binding enforced mechanically by the kernel!
     Promise::new(
         app,
         Polarity::Minus,
         BTreeSet::from([target]),
-        BTreeSet::from([target]),
-        move |other| {
-            other.polarity() == Polarity::Plus
-                && *other.promiser() == target
-                && other.target().contains(&app)
-                && (other.body_is::<DurableWrites>() || other.body_is::<ReplicaVote>())
-        },
-        |observed| {
+        |other| other.body_is::<DurableWrites>() || other.body_is::<ReplicaVote>(),
+        |observed: &[Observed<'_, _, bool>]| {
             observed
                 .iter()
                 .any(|o| o.assessment && o.is_active())

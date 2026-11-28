@@ -89,7 +89,9 @@
   radius: 2pt,
   breakable: false,
   [
-    #text(weight: "bold", fill: greenedge)[Law #num — #name.] #body
+    #par(justify: false)[#text(weight: "bold", fill: greenedge)[Law #num — #name.]]
+    #v(-0.25em)
+    #body
   ],
 )
 
@@ -105,7 +107,7 @@
   #v(0.45em)
   #text(size: 9.8pt, fill: luma(75))[
     Promise Theory, Strict $gamma(3,4)$ Causal Geometry, and Four Universal Laws \
-    `baugr` v0.7 — `https://github.com/LW-54/baugr`
+    `baugr` v0.8 — `https://github.com/LW-54/baugr`
   ]
 ]
 
@@ -123,7 +125,7 @@
   #set text(size: 9.2pt)
   Decentralized systems—from electrical microgrids and fault-tolerant consensus clusters to multi-tenant cloud fabrics—are composed of autonomous actors that cannot coerce one another and rarely agree on a single global view of the world. Yet most formal modeling tools inherit two centralizing fictions: top-down *obligation* (where an environment or authority compels behavior) and *global objective truth* (where every component shares one view of what is working). Conversely, unrestricted rule languages such as raw Datalog can encode decentralized systems, but offer no structural guarantee that a model respects autonomy, abstraction boundaries, or blast-radius locality.
 
-  *Baugr* is a minimal, domain-agnostic mathematical model—and machine-checked formal library—of *voluntary coordination in causal spacetime*, derived directly from the Promise Theory and Semantic Spacetime $gamma(3,4)$ foundations of Jan Bergstra and Mark Burgess. Centering the entire algebra directly on a concrete promise type (`Promise<A, B, V>`)—so each promise is constructed independently with its own payload type $B$, autonomous promiser, algebraic polarity (`Plus` `+` or `Minus` `-`), plain agent-set `target` (who can act) and `scope` (who can observe), voluntary observation filter `observes`, and pure evaluation function `eval` over arbitrary subjective observer assessment $alpha : A times P -> V$ (booleans, continuous trust scores, or multi-valued lattices)—Baugr eliminates central body algebras, monolithic `PromiseKind` / domain `Body` enums, embedded condition DSLs, and visibility special cases alike in favor of *one uniform visibility law* (`inScope && noOpaqueWall`), compile-time typed handles (`PromiseHandle<B>`), and *pure acyclic causal stratification* (zero closed timelike curves in $gamma(3,4)$). Canonically projecting every `PromiseGraph<A, V>` into strict Semantic Spacetime turns four foundational guarantees of decentralized engineering into *universal theorems* holding automatically for every expressible system, open payload universe $B$, and assessment space $V$: *Non-Coercion* (unobserved or out-of-scope promises are unconditionally inert), *Boundary Integrity* (opaque superagents partition containment into $O(1)$-checkable chambers forming topological event-horizon vertex cuts), *Causal Locality* (assessment perturbations outside a promise's reverse causal light cone cannot alter its resolved body), and *Order Independence* (every valid causal stratification evaluates in a single pass to the exact same canonical fixed point). We machine-check all 25 theorems in pure Lean 4 (`0 sorryAx`, zero `Mathlib`), position Baugr against adjacent formalisms, and realize the calculus as a zero-dependency `#![no_std]` Rust library mechanically locked to its Lean 4 specification via 500-case non-boolean differential testing.
+  *Baugr* is a minimal, domain-agnostic mathematical model—and machine-checked formal library—of *voluntary coordination in causal spacetime*, derived directly from the Promise Theory and Semantic Spacetime $gamma(3,4)$ foundations of Jan Bergstra and Mark Burgess. Centering the entire algebra directly on a concrete open-body promise type (`Promise<A, B, V>`)—so each promise is constructed independently with its own payload type $B$, autonomous promiser, algebraic polarity (`Plus` `+` or `Minus` `-`), plain agent-set `target` (who can bind/act) and `scope` (who can observe/assess), voluntary observation filter `observes`, and pure evaluation function `eval` over arbitrary subjective observer assessment $alpha : A times P -> V$ (booleans, continuous trust scores, or multi-valued lattices)—Baugr eliminates central body algebras, monolithic `PromiseKind` / domain `Body` enums, and embedded condition DSLs alike while mechanically enforcing the *Bilateral Promise Law* (opposite-polarity mutual targeting on cross-agent bindings plus the Conditional Promise Law `+b | -c`), *uniform epistemic visibility* (`canObserve = inScope && noOpaqueWall`), compile-time typed handles (`PromiseHandle<B>`), and *pure acyclic causal stratification* (zero closed timelike curves in $gamma(3,4)$). Canonically projecting every `PromiseGraph<A, V>` into strict Semantic Spacetime turns four foundational guarantees of decentralized engineering into *universal theorems* holding automatically for every expressible system, open payload universe $B$, and assessment space $V$: *Non-Coercion & Target Enforcement* (external same-polarity impositions, out-of-scope announcements, and untargeted promises are unconditionally inert—even if `observes` returns `true`), *Boundary Integrity* (opaque superagents partition containment into $O(1)$-checkable chambers forming topological event-horizon vertex cuts), *Causal Locality* (assessment perturbations outside a promise's reverse causal light cone cannot alter its resolved body), and *Order Independence* (every valid causal stratification evaluates in a single pass to the exact same canonical fixed point). We machine-check all 27 theorems in pure Lean 4 (`0 sorryAx`, zero `Mathlib`), position Baugr against adjacent formalisms, and realize the calculus as a zero-dependency `#![no_std]` Rust library mechanically locked to its Lean 4 specification via 500-case non-boolean differential testing.
 ]
 
 #v(0.45em)
@@ -158,7 +160,7 @@ Baugr takes the opposite approach. Instead of inventing a heavy embedded conditi
   #set par(justify: false)
   #text(weight: "bold", fill: deep)[The Four Universal Laws of Baugr]
   #v(0.25em)
-  + *Non-Coercion (Autonomy):* Adding an external promise not voluntarily observed—or whose visibility scope excludes an agent—can never alter any existing promise's evaluation, unconditionally for any $B$ and $V$.
+  + *Non-Coercion & Target Enforcement (Autonomy):* External same-polarity impositions (`+` vs. `+`), out-of-scope announcements, and promises lacking mutual targeting (`scope \ target` hijacks or unsolicited impositions) are unconditionally inert—even if `observes` returns `true`—for any $B$ and $V$.
   + *Boundary Integrity (Event-Horizon Vertex Cut):* An opaque superagent forms a hermetic event horizon: no observation or `+LeadsTo` causal edge can cross its wall (outward or inward, even from an enclosing parent), and every causal path across it must pass through an explicit surface promise.
   + *Causal Locality (Light-Cone Containment):* No observer-local assessment perturbation outside a promise's reverse causal light cone $J^-_Phi (pi)$ can change $pi$'s resolved body—for arbitrary evaluation logic and arbitrary assessment type $V$.
   + *Order Independence & Acyclicity (Canonicality):* Every valid causal stratification evaluates in a single topological pass to the exact same canonical fixed point, and admits zero closed timelike curves in $Phi(cal(G))$.
@@ -312,13 +314,21 @@ Write $s #splus a$ if $s$ is a strict containing ancestor of $a$ in $cal(C)$, an
 
 This reflexive, symmetric relation captures exact Russian-doll encapsulation: opaque superagents partition the forest into nested *chambers* separated by their surface boundaries, allowing agents inside a chamber to coordinate freely with one another and with their enclosing chamber's surface while blocking any direct observation across the wall—even from an enclosing grandparent superagent above it. The chamber equivalence reduces wall checks from an $O(|A| dot "depth")$ universal quantifier to an exact $O(1)$ three-comparison test.
 
-== One Uniform Visibility Law, `observes`, and Generic Assessments $alpha : A times P -> V$
+== Epistemic Visibility, Bilateral Promise Law, and Generic Assessments $alpha : A times P -> V$
 
-How may a promise observe other promises in the graph? Rather than splitting self-observation, superagent interior emergence, and partner bindings into special-case AST variants, Baugr governs *all* visibility by a *single uniform law*:
-$ "canObserve"(cal(G), "obs", d) quad <=> quad "inScope"(d, "obs") and "noOpaqueWall"(cal(C), "obs", "promiser"(d)). $
-Every promise $p in P$ then supplies two pure local methods:
-+ *Voluntary observation filter* $"observes"(p, d) in \{bot, top\}$: declares which other visible promises $d != p$ promise $p$ chooses to observe (e.g., filtering by `polarity`, `target`, promised payload type `body_is::<AcPower>()`, or exact handle `is(&h)`). The kernel filters strictly by visibility first, defining $p$'s exact causal dependencies:
-  $ "deps"(cal(G), p) = [thin d in P mid(|) d != p and "canObserve"(cal(G), "promiser"(p), d) and "observes"(p, d) thin]. $
+Following Bergstra and Burgess @bergstra2008static @bergstra2014impositions @burgess2014spacetimes1 @burgess2015spacetimes2, Baugr separates *epistemic observation* (`scope`) from *operational causal binding* (`target` + `Polarity`) via two crisp laws:
++ *Uniform epistemic visibility (`canObserve`):* An agent $"obs"$ can observe and subjectively assess promise $d$ ($alpha("obs", d) in V$) if and only if $"obs"$ is in $d$'s visibility `scope` and no opaque wall separates them:
+  $ "canObserve"(cal(G), "obs", d) quad <=> quad "inScope"(d, "obs") and "noOpaqueWall"(cal(C), "obs", "promiser"(d)). $
++ *Bilateral Promise Law (`canDepend`):* Letting $a = "promiser"(p)$ and $b = "promiser"(d)$, promise $p$ may causally depend on another promise $d != p$ if and only if $d$ is visible to $a$ (`canObserve`) *and* either:
+  - *Containment boundary (`inBoundary`)*: $a = b$ (self-reliance or assisted reliance via $a$'s own `-` promise—realizing Burgess's *Conditional Promise Law* `+b | -c` @burgess2014spacetimes1 @burgess2026quantitative) or $a #splus b$ (superagent irreducible emergence @burgess2015spacetimes2, Lemma L1975); or
+  - *Bilateral opposite-polarity binding (`bilateralBinding`)*: $"polarity"(p) != "polarity"(d) and a in "target"(d) and b in "target"(p)$ (a voluntary `-` acceptance binding to a `+` offer mutually addressing one another, or symmetric provider tenancy `+f(R) | -R`).
+  $ "canDepend"(cal(G), p, d) quad <=> quad d != p and "canObserve"(cal(G), a, d) and ("inBoundary"(cal(G), a, b) or "bilateralBinding"(cal(G), p, d)). $
+
+Consequently, a `+` offer can *never* silently depend directly on another external agent's `+` offer—forcing an agent to declare an explicit `-` acceptance promise on its boundary first—and a silent observer in $"scope" without "target"$ can witness and assess promises passively (`canObserve`) without ever hijacking a binding addressed to someone else!
+
+Every promise $p in P$ then supplies two pure local functions:
++ *Voluntary observation filter* $"observes"(p, d) in \{bot, top\}$: narrows which admissible promises $d$ promise $p$ chooses to read (typically just payload type `body_is::<AcPower>()` or exact handle `is(&h)`—with polarity and mutual targeting already enforced by the kernel!):
+  $ "deps"(cal(G), p) = [thin d in P mid(|) "canDepend"(cal(G), p, d) and "observes"(p, d) thin]. $
 + *Pure local evaluation* $"eval"(p, "obs") -> "Option"(B)$: given the list of triples $(d, S(d), alpha("promiser"(p), d))$ for every $d in "deps"(cal(G), p)$—pairing each observed promise $d$ with its already-resolved body $S(d) in "Option"(B)$ and $p$'s promiser's *subjective assessment* $alpha("promiser"(p), d) in V$—`eval` returns `some(b)` if $p$ activates with resolved body $b in B$, or `none` if $p$ remains inactive.
 
 *Why generic $V$ instead of booleans?* Burgess's Quantitative Promise Theory @burgess2026quantitative explicitly models assessments as continuous probabilities, trust intervals, or multi-valued confidence scores—not merely binary bits. Because Baugr's kernel never hardcodes boolean evaluation logic into `eval`, every single Lean 4 theorem holds *universally over any type $V$*: boolean kept/broken (`bool`), continuous trust (`f32` $in [0, 1]$, as in `examples/tenancy.rs`), integer quality tiers (`usize`, exercised in our 500-case Lean 4 DRT), or Kleene three-valued logic.
@@ -529,17 +539,18 @@ Complementing $Phi$, every superagent $S$ also induces a *coarse-graining direct
 
 = The Four Universal Laws (Machine-Checked in Lean 4)
 
-We now state the four universal laws guaranteed for *every* `PromiseGraph` expressible in Baugr—over *any* payload type $B$ and *any* assessment type $V$—and catalog all *25 machine-checked theorems* proved in pure Lean 4 (zero `Mathlib`, zero `sorryAx`).
+We now state the four universal laws guaranteed for *every* `PromiseGraph` expressible in Baugr—over *any* payload type $B$ and *any* assessment type $V$—and catalog all *27 machine-checked theorems* proved in pure Lean 4 (zero `Mathlib`, zero `sorryAx`).
 
-== Law I — Non-Coercion (Axiom of Autonomy)
+== Law I — Non-Coercion, Polarity, and Bilateral Target Enforcement
 
-#lawbox("I", [Non-Coercion (`autonomy_unobserved_promise_inert`, `autonomy_out_of_scope_inert`)])[
-  Let $cal(G)$ be any `PromiseGraph`, $alpha : A times P -> V$ any assessment, and $S : P -> "Option"(B)$ any state. Extend $cal(G)$ with any new promise $pi_"new"$ (`extendPromise g p_new`).
-  + Whenever $"canObserve"(cal(G), "promiser"(pi), pi_"new") and "observes"(pi, pi_"new") = bot$, evaluating $pi$ in $cal(G) union \{pi_"new"\}$ yields the exact same `Option(B)` as in $cal(G)$ (`autonomy_unobserved_promise_inert`).
-  + As an unconditional corollary, any promise $pi_"new"$ from another agent whose visibility `scope` excludes $"promiser"(pi)$ is inert on $pi$—even if $"observes"(pi, -)$ were identically `true` (`autonomy_out_of_scope_inert`).
+#lawbox("I", [Non-Coercion & Target Enforcement (`autonomy_unobserved_promise_inert`, `autonomy_out_of_scope_inert`, `autonomy_unaccepted_offer_inert`, `autonomy_untargeted_imposition_inert`)])[
+  Let $cal(G)$ be any `PromiseGraph`, $alpha : A times P -> V$ any assessment, and $S : P -> "Option"(B)$ any state. Extend $cal(G)$ with any new promise $pi_"new"$ (`extendPromise g p_new`). Even if $"observes"(pi, -)$ were identically `true`:
+  + *Scope autonomy:* If $"promiser"(pi) != "promiser"(pi_"new")$ and $"promiser"(pi) in.not "scope"(pi_"new")$, then $pi_"new"$ is inert on $pi$ (`autonomy_out_of_scope_inert`).
+  + *True non-coercion & Conditional Promise Law:* If $pi_"new"$ comes from outside $"promiser"(pi)$'s containment boundary (`inBoundary = false`) and has the *same polarity* as $pi$ (e.g., an external `+` imposition vs. any `+` promise of $"promiser"(pi)$), then $pi_"new"$ is *unconditionally inert* on $pi$—even in full `scope` and even targeting $"promiser"(pi)$ (`autonomy_unaccepted_offer_inert`).
+  + *Bilateral target enforcement:* If $pi_"new"$ comes from outside $"promiser"(pi)$'s containment boundary and either $"promiser"(pi) in.not "target"(pi_"new")$ (preventing a `scope \ target` witness from hijacking a promise addressed to someone else) or $"promiser"(pi_"new") in.not "target"(pi)$ (preventing unsolicited impositions from an untargeted agent), then $pi_"new"$ is *unconditionally inert* on $pi$ (`autonomy_untargeted_imposition_inert`).
 ]
 
-*Why it holds:* Every observation passes through `deps(g, p)`, which filters strictly by `canObserve` and `observes`. An external unaccepted or out-of-scope imposition never enters `deps(g, p)`, leaving `evalPromise` bit-for-bit identical for arbitrary $B$ and $V$.
+*Why it holds:* Every causal dependency passes through `canDepend(g, p, d)`, which mechanically enforces `canObserve` *and* `(inBoundary || bilateralBinding)` before `observes` is consulted. Thus unsolicited impositions, same-polarity external offers, out-of-scope announcements, and untargeted promises can never enter `deps(g, p)`, leaving `evalPromise` bit-for-bit identical for arbitrary $B$ and $V$.
 
 == Law II — Boundary Integrity (Opaque Chambers & Event-Horizon Cut)
 
@@ -575,7 +586,7 @@ We now state the four universal laws guaranteed for *every* `PromiseGraph` expre
 
 == Complete Machine-Checked Theorem Catalog
 
-@tab-theorems lists all *25 audited theorems* verified in pure Lean 4 (zero `Mathlib`, `0` warnings, `0 sorryAx`). Every theorem depends strictly on Lean's standard logical foundations (`propext`, `Quot.sound`, and on 3 theorems `Classical.choice`).
+@tab-theorems lists all *27 audited theorems* verified in pure Lean 4 (zero `Mathlib`, `0` warnings, `0 sorryAx`). Every theorem depends strictly on Lean's standard logical foundations (`propext`, `Quot.sound`, and on 3 theorems `Classical.choice`).
 
 #figure(
   {
@@ -598,8 +609,10 @@ We now state the four universal laws guaranteed for *every* `PromiseGraph` expre
       [Law IV], [`evalGraph_fixed_point`], [Single-pass evaluation yields an exact global fixed point $F(p) = "evalPromise"(F, p)$.], [`P, Q`],
       [Law IV], [`stratification_independent`], [*Order Independence*: any two valid stratifications yield identical bodies for all $B, V$.], [`P, C, Q`],
       [Law IV], [`causal_dag_no_closed_` \ `timelike_curve`], [*Causal Acyclicity*: no promise causally precedes itself along $+L$ in $Phi(cal(G))$.], [`P, Q`],
-      [Law I], [`autonomy_unobserved_` \ `promise_inert`], [*Non-Coercion*: unobserved added promises are unconditionally inert for any $B, V$.], [`P`],
+      [Law I], [`autonomy_unobserved_` \ `promise_inert`], [*Non-Coercion*: inadmissible or unobserved added promises are inert for any $B, V$.], [`P`],
       [Law I], [`autonomy_out_of_scope_inert`], [*Scope Autonomy*: external out-of-scope promises are unconditionally inert.], [`P`],
+      [Law I], [`autonomy_unaccepted_` \ `offer_inert`], [*Polarity & Conditional Law*: external same-polarity impositions are unconditionally inert.], [`P`],
+      [Law I], [`autonomy_untargeted_` \ `imposition_inert`], [*Target Enforcement*: external promises lacking mutual `target` are unconditionally inert.], [`P`],
       [Law III], [`projectSst_wellFormed`], [Canonical functor $Phi : "PromiseGraph" -> gamma(3,4)$ is always well-formed.], [`P, Q`],
       [Law III], [`perturbation_in_reverse_cone`], [*Causal Locality*: perturbations outside $J^-_Phi (pi)$ leave $pi$'s body invariant for any $V$.], [`P, Q`],
       [Law II], [`noOpaqueWall_refl`, `noOpaqueWall_symm`], [Opaque boundary non-piercing predicate is reflexive and symmetric.], [`P, Q`],
@@ -609,7 +622,7 @@ We now state the four universal laws guaranteed for *every* `PromiseGraph` expre
       [Law II], [`opaque_no_direct_causal_crossing`, \ `opaque_event_horizon_cut`], [*Event-Horizon Vertex Cut*: no $+L$ crosses a wall; every path hits a surface promise.], [`P, Q`],
     )
   },
-  caption: [Complete catalog of all 25 audited Lean 4 theorems (`0 sorryAx`, zero `Mathlib`). Axioms: `P` = `propext`, `Q` = `Quot.sound`, `C` = `Classical.choice`.],
+  caption: [Complete catalog of all 27 audited Lean 4 theorems (`0 sorryAx`, zero `Mathlib`). Axioms: `P` = `propext`, `Q` = `Quot.sound`, `C` = `Classical.choice`.],
 ) <tab-theorems>
 
 // ============================================================================
@@ -630,7 +643,7 @@ Does anything like Baugr already exist? To answer accurately, we surveyed five n
       stroke: (x: none, y: 0.4pt + luma(200)),
       fill: (_, row) => if row == 0 { softbg } else { none },
       [*System / Paradigm*], [*Voluntary `+`/`-` & Autonomy*], [*Observer Subjectivity*], [*Opaque Walls*], [*SST $gamma(3,4)$*], [*Machine Proofs*], [*Where It Beats Baugr*],
-      [*Baugr v0.7*], [*Yes* (Law I)], [*Yes* (any $V$)], [*Yes* (Law II)], [*Yes* (strict)], [Lean 4 (25 thms) + DRT], [Concrete `Promise<A, B, V>`, open payloads, generic $V$, F1 DAG, strict SST],
+      [*Baugr v0.8*], [*Yes* (Law I)], [*Yes* (any $V$)], [*Yes* (Law II)], [*Yes* (strict)], [Lean 4 (27 thms) + DRT], [Concrete `Promise<A, B, V>`, Bilateral Law, open payloads, generic $V$, F1 DAG, strict SST],
       [*SSTorytime / N4L* @burgess2025sstorytime], [No], [No], [Partial (`+C`)], [*Yes* (relaxed)], [No], [Human N4L authoring, PostgreSQL knowledge graphs, fuzzy search],
       [*CFEngine* @burgess1995cfengine], [Yes (OS domain)], [Local host], [Bundles (informal)], [No], [No], [Battle-tested Linux convergence runtime across millions of hosts],
       [*Assume–Guarantee / Pacti* @benveniste2018contracts @incer2025pacti], [No (global $A => G$)], [No], [Composition $times.o$], [No], [Algebraic solvers], [Continuous/hybrid CPS synthesis, polyhedral quotients & refinement],
@@ -672,14 +685,14 @@ Turning an informal decentralized architecture into a formally checked Baugr mod
 
 == The Four-Step Practitioner Workflow
 
-+ *Construct each promise independently (`Promise::fixed` / `Promise::new`).* Give every promise its own concrete payload struct (`DcPower`, `AcPower`, `PowerRequest`, `LocalDiesel`, `AuditSummary`—zero monolithic `PromiseKind` enum, zero monolithic domain `Body` enum, zero central `BodyAlgebra`). Supply `promiser`, `Polarity::{Plus, Minus}`, plain `BTreeSet<A>` `target` and `scope`, voluntary filter `observes` (matching promised payload types via `other.body_is::<AcPower>()` or exact handles via `other.is(&h)`), and pure `eval(&[Observed<A, V>]) -> Option<B>`.
++ *Construct each promise independently (`Promise::fixed` / `Promise::new`).* Give every promise its own concrete payload struct (`DcPower`, `AcPower`, `PowerRequest`, `MainsSense`, `LocalDiesel`—zero monolithic `PromiseKind` enum, zero monolithic domain `Body` enum, zero central `BodyAlgebra`). Supply `promiser`, `Polarity::{Plus, Minus}`, plain `BTreeSet<A>` `target` (defaulting `scope = target`, overridable via `.with_scope(scope)`), voluntary filter `observes` (typically just `other.body_is::<T>()` or `other.is(&h)`—polarity and mutual targeting are enforced by the kernel!), and pure `eval(&[Observed<A, V>]) -> Option<B>`.
 + *Compose heterogeneous promises into a `PromiseGraph<A, V>`.* Build independent reusable subsystems (such as individual battery banks or consensus clusters) with `set_opaque(superagent, true)`, `contain(superagent, child)`, and `add_promise(p) -> PromiseHandle<B>`, then compose them freely via `PromiseGraph::merge` while preserving every typed handle.
 + *Run static diagnostics (`lint()`).* Before evaluating any scenario, catch targets omitted from visibility `scope` (`TargetOutsideScope`), targets blocked by an opaque wall (`TargetBehindOpaqueWall`), unregistered agent references (`UnknownAgent`), and incomplete surface information (`IncompleteInformation`).
 + *Resolve observer-local scenarios and query causal geometry.* Pass any subjective closure `graph.resolve(|observer, promise| ...)` (returning `V`) to inspect strongly typed bodies via `resolved.get(&handle) -> Option<&B>` (zero caller downcasting), project via `project_sst(&graph)` for `forward_causal_cone()` ($J^+$) and `reverse_causal_cone()` ($J^-$), and inspect superagent boundaries via `directory_of(&graph, &superagent)`.
 
 == Worked Showcase: Modular Voltage-Aware Multi-Bank Microgrid
 
-Below is an excerpt of the verified Rust realization in `examples/microgrid.rs`, where every promise is a completely separate standalone constructor with its own payload type (`DcPower`, `AcPower`, `PowerRequest`, `DrawnPower`, `ResidualPower`, `LocalDiesel`, `AuditSummary`) composed inside one `PromiseGraph<&'static str, bool>` via `PromiseGraph::merge`:
+Below is an excerpt of the verified Rust realization in `examples/microgrid.rs`, enforcing the true Conditional Promise Law (`-sense_mains` and `-recv_reqs` declared once on the bank, feeding independent `+priority_grant` offers and passive `scope \ target` auditing while mechanically blocking untargeted power hijacking):
 
 ```rust
 use std::collections::BTreeSet;
@@ -689,49 +702,66 @@ use baugr::{Polarity, Promise, PromiseGraph, PromiseHandle, SstNode, directory_o
 #[derive(Clone, Debug, PartialEq, Eq)] struct DcPower { voltage: u16, watts: u32 }
 #[derive(Clone, Debug, PartialEq, Eq)] struct AcPower { voltage: u16, watts: u32 }
 #[derive(Clone, Debug, PartialEq, Eq)] struct PowerRequest { voltage: u16, watts: u32, priority: u8 }
-#[derive(Clone, Debug, PartialEq, Eq)] struct DrawnPower { voltage: u16, watts: u32 }
-#[derive(Clone, Debug, PartialEq, Eq)] struct LocalDiesel { voltage: u16, watts: u32 }
+#[derive(Clone, Debug, PartialEq, Eq)] struct MainsSense;
+#[derive(Clone, Debug, PartialEq, Eq)] struct AcceptedRequests(Vec<(u8, &'static str, u32)>);
 
-// Independent promise #1: battery cell (48 V DC)
-fn cell_power(
-    cell: &'static str, bank: &'static str, watts: u32,
-) -> Promise<&'static str, DcPower, bool> {
-    Promise::fixed(cell, Polarity::Plus, BTreeSet::from([bank]), BTreeSet::from([bank]),
-        DcPower { voltage: 48, watts })
+// 1. Bank's explicit `-` acceptance sensing upstream mains (Conditional Promise Law + Complete Info)
+fn sense_mains(bank: &'static str, mains: &'static str, recipients: &[&'static str])
+    -> Promise<&'static str, MainsSense, bool>
+{
+    let mut scope: BTreeSet<&'static str> = recipients.iter().copied().collect();
+    scope.insert(mains);
+    Promise::new(
+        bank, Polarity::Minus, BTreeSet::from([mains]),
+        move |other| *other.promiser() == mains && other.body_is::<AcPower>(),
+        |obs| obs.iter().any(|o| {
+            o.assessment && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
+        }).then_some(MainsSense),
+    ).with_scope(scope)
 }
 
-// Independent promise #2: bank priority grant (230 V AC, N-priority partial allocation)
+// 2. Bank's explicit `-` acceptance collecting & sorting voltage-matching requests ONCE
+fn recv_requests(bank: &'static str, recipients: &[&'static str])
+    -> Promise<&'static str, AcceptedRequests, bool>
+{
+    Promise::new(
+        bank, Polarity::Minus, recipients.iter().copied().collect(),
+        |other| other.body_is::<PowerRequest>(), // polarity & mutual target enforced by kernel!
+        |obs| {
+            let mut reqs: Vec<_> = obs.iter().filter_map(|o| {
+                match (o.assessment, o.body::<PowerRequest>()) {
+                    (true, Some(r)) if r.voltage == 230 => {
+                        Some((r.priority, *o.promise.promiser(), r.watts))
+                    }
+                    _ => None,
+                }
+            }).collect();
+            reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
+            Some(AcceptedRequests(reqs))
+        },
+    )
+}
+
+// 3. Bank's `+` priority grant conditioned strictly on OWN `-sense`, OWN `-recv`, & interior `48V` cells
 fn priority_grant(
-    bank: &'static str, min_cells: usize, recipient: &'static str, auditor: &'static str,
+    bank: &'static str, min_cells: usize, sense: PromiseHandle<MainsSense>,
+    recv: PromiseHandle<AcceptedRequests>, recipient: &'static str, auditor: &'static str,
 ) -> Promise<&'static str, AcPower, bool> {
     Promise::new(
-        bank, Polarity::Plus, BTreeSet::from([recipient]), BTreeSet::from([recipient, auditor]),
-        // Bind to WHAT is promised (`DcPower`, `AcPower`, `PowerRequest`) — pure Promise Theory!
-        move |other| other.polarity() == Polarity::Plus && other.target().contains(&bank)
-            && (other.body_is::<DcPower>()
-                || other.body_is::<AcPower>()
-                || other.body_is::<PowerRequest>()),
-        move |observed| {
-            let mains_live = observed.iter().any(|o| {
-                o.assessment && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
-            });
-            if mains_live { return None; }
-            let (cells, cap) = observed.iter().fold((0usize, 0u32), |(c, w), o| {
+        bank, Polarity::Plus, BTreeSet::from([recipient]),
+        move |other| other.is(&sense) || other.is(&recv) || other.body_is::<DcPower>(),
+        move |obs| {
+            if obs.iter().any(|o| o.assessment && o.body::<MainsSense>().is_some()) { return None; }
+            let (cells, cap) = obs.iter().fold((0usize, 0u32), |(c, w), o| {
                 match (o.assessment, o.body::<DcPower>()) {
                     (true, Some(dc)) if dc.voltage == 48 => (c + 1, w.saturating_add(dc.watts)),
                     _ => (c, w),
                 }
             });
             if cells < min_cells { return None; }
-            let mut reqs: Vec<_> = observed.iter().filter_map(|o| {
-                match (o.assessment, o.body::<PowerRequest>()) {
-                    (true, Some(r)) if r.voltage == 230 => Some((r.priority, *o.promise.promiser(), r.watts)),
-                    _ => None,
-                }
-            }).collect();
-            reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
+            let reqs = obs.iter().find_map(|o| o.assessment.then(|| o.body::<AcceptedRequests>())?)?;
             let mut rem = cap;
-            for (_, agent, want) in reqs {
+            for &(_, agent, want) in &reqs.0 {
                 let g = want.min(rem);
                 rem = rem.saturating_sub(g);
                 if agent == recipient {
@@ -740,36 +770,21 @@ fn priority_grant(
             }
             None
         },
-    )
+    ).with_scope(BTreeSet::from([recipient, auditor])) // auditor witnesses `scope` but cannot bind!
 }
 
-// Independent promise #3: local diesel failover referencing its own `PromiseHandle<DrawnPower>`
-fn failover_diesel(
-    load: &'static str, primary_draw: PromiseHandle<DrawnPower>, watts: u32,
-) -> Promise<&'static str, LocalDiesel, bool> {
-    Promise::new(
-        load, Polarity::Plus, BTreeSet::from([load]), BTreeSet::from([load]),
-        move |other| other.is(&primary_draw),
-        move |obs| (!obs.iter().any(|o| o.assessment && o.is_active()))
-            .then_some(LocalDiesel { voltage: 230, watts }),
-    )
-}
-
-// Compose independent opaque banks via `merge` and read strongly typed handles:
+// Compose two opaque banks via `merge`; verify partial grants, passive audit & blocked hijack:
 let mut graph: PromiseGraph<&'static str, bool> = PromiseGraph::new();
-graph.merge(east_bank_subgraph)?; // 3 x 48V cells -> 230V grants (scope includes silent `auditor`)
-graph.merge(west_bank_subgraph)?; // 1 x 48V cell  -> 230V grant for `lab`
+graph.merge(east_bank_subgraph)?; // 3 x 48V cells -> `-sense`, `-recv`, `+priority_grant`
+graph.merge(west_bank_subgraph)?; // 1 x 48V cell  -> independent 230V grant for `lab`
 let r = graph.resolve(|obs, p| {
     !(*p.promiser() == "mains" || (*obs == "bank_east" && *p.promiser() == "east_cell1"))
 })?;
 assert_eq!(r.get(&grant_hosp),   Some(&AcPower { voltage: 230, watts: 1000 }));
 assert_eq!(r.get(&grant_clinic), Some(&AcPower { voltage: 230, watts: 600 }));
-assert_eq!(r.get(&grant_dc_12v), None);                                       // 12V ignored
 assert_eq!(r.get(&clinic_aux),   Some(&ResidualPower { voltage: 230, watts: 200 }));
-assert_eq!(r.get(&west_grant),   Some(&AcPower { voltage: 230, watts: 500 }));
-assert!(!r.is_active(pierce_cell1));                                          // opaque wall!
-let cone = project_sst(&graph).reverse_causal_cone(&SstNode::Promise(clinic_aux.id())); // 12 nodes
-let dir  = directory_of(&graph, &"bank_east");                                           // 3 int / 4 surf
+assert!(!r.is_active(pierce_cell1) && !r.is_active(auditor_hijack)); // wall & target enforced!
+assert!(graph.can_observe(&"site_auditor", grant_hosp));             // passive witness works!
 ```
 
 == Three Practical Deployment Patterns
@@ -787,10 +802,10 @@ Because Baugr imposes no runtime framework or domain schema, teams embed it in o
 
 To keep the executable library practical without sacrificing formal certainty, Baugr follows the *Verification-Guided Development* (VGD) methodology popularized by AWS Cedar @cutler2024cedar: rather than relying on fragile automated code extraction, we maintain two clean, mirroring artifacts mechanically locked together by differential testing.
 
-- *Formal Kernel (Lean 4):* Three small specification modules mirroring §§3–4 (`Spacetime`, `Promise`, `Projection`) and five proof modules verifying all 25 theorems of @tab-theorems with zero `Mathlib` and zero `sorryAx`, compiled offline into an executable reference oracle whose tabulated evaluator `evalGraphTbl` carries its own machine-checked extensional equivalence proof (`lookupTbl_evalGraphTbl_eq`) against `evalGraph`.
+- *Formal Kernel (Lean 4):* Three small specification modules mirroring §§3–4 (`Spacetime`, `Promise`, `Projection`) and five proof modules verifying all 27 theorems of @tab-theorems with zero `Mathlib` and zero `sorryAx`, compiled offline into an executable reference oracle whose tabulated evaluator `evalGraphTbl` carries its own machine-checked extensional equivalence proof (`lookupTbl_evalGraphTbl_eq`) against `evalGraph`.
 - *Executable Library (Rust):* A zero-runtime-dependency, `#![no_std]` (`alloc`), `#![forbid(unsafe_code)]` Rust crate exposing the concrete type `Promise<A, B, V>`, `Polarity::{Plus, Minus}`, typed `PromiseHandle<B>`, `PromiseRef<'_, A>`, `Observed<'_, A, V>`, open-body `PromiseGraph<A, V>`, `ContainmentError<A>`, `SstGraph`, `project_sst`, and `directory_of`. Opaque boundary checks use the proved $O(1)$ chamber cache (`chamber_map`), containment invariants are enforced at mutation time, `PromiseGraph::merge` preserves all handles losslessly, and `lint()` reports `TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, and `IncompleteInformation`.
 - *Closing the Verification Loop via 500-Case Non-Boolean DRT:* In execution, Rust computes minimal strata via Kahn's topological sort. Rather than trusting that implementation blindly, our differential test suite generates *500 randomized Promise Graphs*—mixing `Plus` and `Minus` polarities, randomized plain-set `target` and `scope` sets, random nested opaque/transparent containment forests, voluntary `observes` filters, non-monotonic XOR/OR `eval` rules, *non-boolean assessments $V = "usize" in \{0, 1, 2, 3\}$*, and intentional promise-level cycles—and sends every acyclic graph together with Rust's computed stratification to the compiled Lean 4 oracle. On every case, Lean mechanically executes our proved-sound `checkValidStratification` validator before checking bit-for-bit agreement across all resolved bodies, projected $gamma(3,4)$ edges, $O(1)$ Opaque-Chamber equivalence, and zero direct `+LeadsTo` crossings across any opaque wall (`0` divergences across 500/500 cases in `< 1 s`). Notably, during v0.6 development this exact oracle gate immediately caught a subtle cycle-accounting bug in Rust's Kahn implementation on case 0—demonstrating the concrete engineering value of VGD.
-- *Cross-Domain Validation:* Three self-contained runnable examples exercise the library across unrelated domains—the *Modular Voltage-Aware Multi-Bank Microgrid* (`examples/microgrid.rs`, with independent payload structs and silent-listener `SiteAuditor`), the *Opaque Raft Cluster* (`examples/raft.rs`), and *Multi-Tenant Cloud Tenancy* (`examples/tenancy.rs`, featuring continuous `V = f32` trust scores, independent lease payloads, and silent-listener auditing)—alongside an automated purity check confirming zero domain-specific terms or OS I/O inside the core library.
+- *Cross-Domain Validation:* Three self-contained runnable examples exercise the library across unrelated domains—the *Modular Voltage-Aware Multi-Bank Microgrid* (`examples/microgrid.rs`, realizing the Conditional Promise Law `-sense_mains`/`-recv_reqs` $arrow.r$ `+priority_grant`, passive `can_observe` auditing, and blocked untargeted hijacking), the *Opaque Raft Cluster* (`examples/raft.rs`), and *Multi-Tenant Cloud Tenancy* (`examples/tenancy.rs`, featuring continuous `V = f32` trust scores, bilateral binding, and blocked untargeted lease hijacking)—alongside an automated purity check confirming zero domain-specific terms or OS I/O inside the core library.
 
 @tab-lineage records the exact traceability from the seven foundational papers to Baugr's formal definitions.
 
@@ -822,11 +837,11 @@ To keep the executable library practical without sacrificing formal certainty, B
 
 = Scope Boundaries and Future Directions
 
-Keeping a mathematical kernel deep means knowing precisely where it stops. Baugr v0.7 deliberately leaves four adjacent concerns to composable layers or a dedicated second phase:
+Keeping a mathematical kernel deep means knowing precisely where it stops. Baugr v0.8 deliberately leaves four adjacent concerns to composable layers or a dedicated second phase:
 
 + *Multi-step temporal dynamics:* Baugr analyzes voluntary activation and causal geometry at any observer-local snapshot $alpha : A times P -> V$. Time-evolving protocols, asynchronous message queues, and liveness under fairness belong in a temporal specification layer (such as TLA+ or Quint) whose state invariants may invoke Baugr.
 + *Cyclic promise-level fixed points:* Baugr enforces pure acyclic causal stratification (F1) so users write ordinary host functions in `eval` without an embedded monotonicity DSL and with zero closed timelike curves in $gamma(3,4)$. Domains requiring genuine cyclic positive recursion (Tarski least fixed points @tarski1955fixedpoint) or unstratified negative equilibria (multiple stable models) can either unroll cycles into distinct event promises or delegate cyclic subgraphs to Datalog (`Soufflé`) or ASP (`Clingo`).
-+ *Representation-level performance optimization (Phase 2):* Baugr v0.7 keeps the mathematical core maximally modular (concrete `Promise<A, B, V>` with open payloads and opaque `PromiseId` handles) while preserving a clean local optimization path: pre-compiled dense arena plans (`CompiledGraph` eliminating per-sweep `observes`, `BTreeSet`, and `BTreeMap` lookups), `TypeId`-bucketed edge discovery, and compile-time monomorphized zero-heap (`no_alloc`) code generation for static topologies—escaping to general `PromiseGraph<A, V>` only when dynamic runtime graphs are needed.
++ *Representation-level performance optimization (Phase 2):* Baugr v0.8 keeps the mathematical core maximally modular (concrete `Promise<A, B, V>` with open payloads and opaque `PromiseId` handles) while preserving a clean local optimization path: pre-compiled dense arena plans (`CompiledGraph` eliminating per-sweep `observes`, `BTreeSet`, and `BTreeMap` lookups), `TypeId`-bucketed edge discovery, and compile-time monomorphized zero-heap (`no_alloc`) code generation for static topologies—escaping to general `PromiseGraph<A, V>` only when dynamic runtime graphs are needed.
 + *Domain syntax and authorization policy:* Schema desugaring, declarative configuration languages, and capability/policy engines compose naturally *above* Baugr without leaking domain ontology into the domain-agnostic mathematical core.
 
 By centering directly on concrete independent `Promise<A, B, V>` values, uniform visibility, arbitrary subjective assessments $V$, and acyclic causal spacetime, Baugr provides a minimal, auditable algebraic bedrock where autonomy, encapsulation, order independence, and causal locality are not aspirations—they are proved theorems.

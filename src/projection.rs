@@ -16,14 +16,12 @@
 //!     "a",
 //!     Polarity::Plus,
 //!     BTreeSet::from(["b"]),
-//!     BTreeSet::from(["b"]),
 //!     "p1",
 //! ));
 //! let p2 = g.add_promise(Promise::new(
 //!     "b",
-//!     Polarity::Plus,
-//!     BTreeSet::from(["c"]),
-//!     BTreeSet::from(["c"]),
+//!     Polarity::Minus,
+//!     BTreeSet::from(["a"]),
 //!     move |other| other.is(&p1),
 //!     |obs| obs.iter().any(|o| o.assessment && o.is_active()).then_some("p2"),
 //! ));

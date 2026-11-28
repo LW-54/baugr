@@ -1,5 +1,5 @@
 /-
-  Baugr.Oracle.Main — Dev/CI Executable DRT Oracle (Cedar VGD, Baugr v0.7)
+  Baugr.Oracle.Main — Dev/CI Executable DRT Oracle (Cedar VGD, Baugr v0.8)
   Reads compact CASE blocks from stdin, evaluates them using the EXACT Lean 4
   specification (`evalGraph`, `projectSst`) with:
     - Plus/Minus Polarity, explicit BTreeSet-mirrored `target` & `scope`

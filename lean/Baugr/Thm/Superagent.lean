@@ -328,11 +328,10 @@ theorem opaque_no_direct_causal_crossing {A P B V : Type} [DecidableEq A] [Decid
     noOpaqueWall g.containment g.agents (g.promiser d) (g.promiser p) = true := by
   obtain ⟨pr, _, dep, hdep, hd_eq, hp_eq⟩ := leadsTo_gives_dep g hedge
   cases hd_eq; cases hp_eq
-  have hobs : ((d != p) && canObserve g (g.promiser p) d && g.observes p d) = true :=
-    (List.mem_filter.mp hdep).2
-  simp only [canObserve, Bool.and_eq_true] at hobs
+  have hobs : (canDepend g p d && g.observes p d) = true := (List.mem_filter.mp hdep).2
+  simp only [canDepend, canObserve, Bool.and_eq_true] at hobs
   rw [noOpaqueWall_symm]
-  exact hobs.1.2.2
+  exact hobs.1.1.2.2
 
 /-- T7d (TOPOLOGICAL EVENT-HORIZON VERTEX-CUT THEOREM):
     For any opaque superagent `s`, EVERY causal path in `Φ(g)` from any strict interior promise

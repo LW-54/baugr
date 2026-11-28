@@ -1,5 +1,5 @@
 /-
-  Baugr.Audit — Mechanical Axiom Verification Gate (25 Audited Theorems, Zero sorryAx!)
+  Baugr.Audit — Mechanical Axiom Verification Gate (27 Audited Theorems, Zero sorryAx!)
 -/
 import Baugr
 
@@ -20,9 +20,11 @@ import Baugr
 #print axioms Baugr.stratification_independent
 #print axioms Baugr.causal_dag_no_closed_timelike_curve
 
--- Law I: Non-Coercion / Axiom of Autonomy (2 theorems)
+-- Law I: Non-Coercion / Axiom of Autonomy, Polarity & Bilateral Target Enforcement (4 theorems)
 #print axioms Baugr.autonomy_unobserved_promise_inert
 #print axioms Baugr.autonomy_out_of_scope_inert
+#print axioms Baugr.autonomy_unaccepted_offer_inert
+#print axioms Baugr.autonomy_untargeted_imposition_inert
 
 -- Law III: Canonical Functor Φ & Reverse Light-Cone Locality over Arbitrary Assessment V (2 theorems)
 #print axioms Baugr.projectSst_wellFormed

@@ -1,19 +1,20 @@
-//! Cross-domain integration tests & L0 purity boundary guards for `baugr` v0.7:
-//! 1. Bidirectional agent protocols (`A:net -> B:dns -> A:tls`, acyclic at promise level) & F1 cycle rejection
-//! 2. Nested Russian-doll opaque chambers, O(1) chamber queries, blocked piercing & event-horizon cuts
-//! 3. Open heterogeneous per-promise payloads + non-boolean assessments (`Health`) + silent listeners (`scope \ target`)
-//! 4. Composable subgraph `merge` preserving typed `PromiseHandle<B>` & `by_agent` queries
-//! 5. Structural `lint()` diagnostics (`TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, `IncompleteInformation`)
-//! 6. Strict γ(3,4) Semantic Spacetime invariants, dual-link cones, kind-filtered sources/sinks & `coarse_grain`
-//! 7. L0 purity guard (zero domain leakage or OS I/O inside `src/`)
+//! Cross-domain integration tests & L0 purity boundary guards for `baugr` v0.8:
+//! 1. Bilateral Promise Law: polarity (`+`/`-`) & mutual `target` enforcement (even when `observes = |_| true` and inside `scope`)
+//! 2. Bidirectional agent protocols (`A:+net -> B:-use_net -> B:+dns -> A:-use_dns -> A:+tls`) & F1 cycle rejection
+//! 3. Nested Russian-doll opaque chambers, O(1) chamber queries, blocked piercing & event-horizon cuts
+//! 4. Open heterogeneous per-promise payloads + non-boolean assessments (`Health`) + passive `scope \ target` witness
+//! 5. Composable subgraph `merge` preserving typed `PromiseHandle<B>` & `by_agent` queries
+//! 6. Structural `lint()` diagnostics (`TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, `IncompleteInformation`)
+//! 7. Strict γ(3,4) Semantic Spacetime invariants, dual-link cones, kind-filtered sources/sinks & `coarse_grain`
+//! 8. L0 purity guard (zero domain leakage or OS I/O inside `src/`)
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use baugr::{
-    ContainmentError, Diagnostic, LinkKind, NodeKind, Polarity, Promise, PromiseGraph,
-    PromiseHandle, SstGraph, SstNode, directory_of, project_sst,
+    ContainmentError, Diagnostic, LinkKind, NodeKind, Observed, Polarity, Promise, PromiseGraph,
+    PromiseHandle, PromiseId, SstGraph, SstNode, directory_of, project_sst,
 };
 
 fn set(items: &[&'static str]) -> BTreeSet<&'static str> {
@@ -25,22 +26,91 @@ fn when_all<B: Clone + Send + Sync + 'static>(
     polarity: Polarity,
     target: &[&'static str],
     scope: &[&'static str],
-    deps: Vec<baugr::PromiseId>,
+    deps: Vec<PromiseId>,
     body: B,
 ) -> Promise<&'static str, B, bool> {
-    let dep_set: BTreeSet<baugr::PromiseId> = deps.into_iter().collect();
+    let dep_set: BTreeSet<PromiseId> = deps.into_iter().collect();
     let expected = dep_set.len();
     Promise::new(
         promiser,
         polarity,
         set(target),
-        set(scope),
         move |other| dep_set.contains(&other.id()),
-        move |obs| {
+        move |obs: &[Observed<'_, _, bool>]| {
             (obs.len() == expected && obs.iter().all(|o| o.assessment && o.is_active()))
                 .then(|| body.clone())
         },
     )
+    .with_scope(set(scope))
+}
+
+#[test]
+fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Offer;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Triggered;
+
+    let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    // 1. External `+` offer from B targeting A:
+    let b_offer_a = g.add_promise(Promise::fixed("B", Polarity::Plus, set(&["A"]), Offer));
+    // 2. External `+` offer from B targeting C ONLY, with A as silent listener in `scope`:
+    let b_gift_c = g.add_promise(
+        Promise::fixed("B", Polarity::Plus, set(&["C"]), Offer).with_scope(set(&["C", "A"])),
+    );
+
+    // Law I-c (Polarity / Conditional Promise Law):
+    // A's `+` promise trying to observe EVERY promise from B CANNOT depend directly on B's `+` offer!
+    let a_plus_greedy = g.add_promise(Promise::new(
+        "A",
+        Polarity::Plus,
+        set(&["B"]),
+        |other| *other.promiser() == "B",
+        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+    ));
+
+    // Law I-d (Target Enforcement — unsolicited imposition):
+    // A's `-` promise targeting C ONLY (not B), trying to observe EVERY promise from B,
+    // CANNOT be coerced by `b_offer_a`!
+    let a_minus_targets_c = g.add_promise(Promise::new(
+        "A",
+        Polarity::Minus,
+        set(&["C"]),
+        |other| *other.promiser() == "B",
+        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+    ));
+
+    // Law I-d (Target Enforcement — scope \ target hijack blocked):
+    // A's `-` promise targeting B specifically watching `b_gift_c` CANNOT hijack C's gift,
+    // even though A CAN passively observe `b_gift_c` via `can_observe`!
+    let a_hijack_gift = g.add_promise(Promise::new(
+        "A",
+        Polarity::Minus,
+        set(&["B"]),
+        move |other| other.is(&b_gift_c),
+        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+    ));
+
+    // Valid bilateral `+` / `-` mutual-target binding succeeds cleanly:
+    let a_accept_b = g.add_promise(Promise::new(
+        "A",
+        Polarity::Minus,
+        set(&["B"]),
+        move |other| other.is(&b_offer_a),
+        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+    ));
+
+    assert!(g.can_observe(&"A", b_gift_c));
+    assert!(!g.can_depend(a_plus_greedy, b_offer_a));
+    assert!(!g.can_depend(a_minus_targets_c, b_offer_a));
+    assert!(!g.can_depend(a_hijack_gift, b_gift_c));
+    assert!(g.can_depend(a_accept_b, b_offer_a));
+
+    let res = g.resolve_optimistic().expect("resolve");
+    assert!(!res.is_active(a_plus_greedy));
+    assert!(!res.is_active(a_minus_targets_c));
+    assert!(!res.is_active(a_hijack_gift));
+    assert_eq!(res.get(&a_accept_b), Some(&Triggered));
 }
 
 #[test]
@@ -48,68 +118,83 @@ fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct NetLink;
     #[derive(Clone, Debug, PartialEq, Eq)]
+    struct NetUse;
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct DnsAnswer;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DnsUse;
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct TlsSession;
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct CyclePayload;
 
-    // Agent A <-> Agent B bidirectional protocol: `A:net -> B:dns -> A:tls` is a strict DAG!
+    // Agent A <-> Agent B bidirectional protocol obeying the Conditional Promise Law:
+    // `A:+net -> B:-use_net -> B:+dns -> A:-use_dns -> A:+tls` is a strict DAG (strata 0..4)!
     let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
-    let a_net = g.add_promise(Promise::fixed(
-        "A",
-        Polarity::Plus,
-        set(&["B"]),
-        set(&["B"]),
-        NetLink,
+    let a_net = g.add_promise(Promise::fixed("A", Polarity::Plus, set(&["B"]), NetLink));
+    let b_use_net = g.add_promise(when_all(
+        "B",
+        Polarity::Minus,
+        &["A"],
+        &["A"],
+        vec![a_net.id()],
+        NetUse,
     ));
     let b_dns = g.add_promise(when_all(
         "B",
         Polarity::Plus,
         &["A"],
         &["A"],
-        vec![a_net.id()],
+        vec![b_use_net.id()],
         DnsAnswer,
+    ));
+    let a_use_dns = g.add_promise(when_all(
+        "A",
+        Polarity::Minus,
+        &["B"],
+        &["B"],
+        vec![b_dns.id()],
+        DnsUse,
     ));
     let a_tls = g.add_promise(when_all(
         "A",
         Polarity::Plus,
         &["B"],
         &["B"],
-        vec![b_dns.id()],
+        vec![a_use_dns.id()],
         TlsSession,
     ));
 
     let res = g.resolve_optimistic().expect("DAG must resolve");
     assert_eq!(res.strata.get(&a_net.id()), Some(&0));
-    assert_eq!(res.strata.get(&b_dns.id()), Some(&1));
-    assert_eq!(res.strata.get(&a_tls.id()), Some(&2));
+    assert_eq!(res.strata.get(&b_use_net.id()), Some(&1));
+    assert_eq!(res.strata.get(&b_dns.id()), Some(&2));
+    assert_eq!(res.strata.get(&a_use_dns.id()), Some(&3));
+    assert_eq!(res.strata.get(&a_tls.id()), Some(&4));
     assert_eq!(res.get(&a_tls), Some(&TlsSession));
 
-    // Perturbing A:net breaks B:dns and A:tls; reverse cone of A:tls contains A:net!
+    // Perturbing A:+net breaks A:+tls; reverse cone of A:+tls contains A:+net!
     let sst = project_sst(&g);
     let cone = sst.reverse_causal_cone(&SstNode::Promise(a_tls.id()));
     assert!(cone.contains(&SstNode::Promise(a_net.id())));
     let broken = g.resolve(|_, p| !p.is(&a_net)).expect("resolve");
     assert!(!broken.is_active(a_tls));
 
-    // Genuine 2-promise cycle `x <-> y` is rejected under F1!
+    // Genuine bilateral 2-promise cycle (`A:+x <-> B:-y` both observing each other) is rejected!
     let mut cyc: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     let x = cyc.add_promise(Promise::new(
         "A",
         Polarity::Plus,
         set(&["B"]),
-        set(&["B"]),
         |other| other.body_is::<CyclePayload>(),
-        |obs| (!obs.is_empty()).then_some(CyclePayload),
+        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(CyclePayload),
     ));
     let y = cyc.add_promise(Promise::new(
         "B",
-        Polarity::Plus,
-        set(&["A"]),
+        Polarity::Minus,
         set(&["A"]),
         |other| other.body_is::<CyclePayload>(),
-        |obs| (!obs.is_empty()).then_some(CyclePayload),
+        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(CyclePayload),
     ));
     let err = cyc.stratify().expect_err("promise cycle must be rejected");
     assert!(err.cycle.contains(&x.id()) && err.cycle.contains(&y.id()));
@@ -149,7 +234,6 @@ fn nested_opaque_chambers_block_piercing_and_enforce_containment_invariants() {
     let n1_rep = g.add_promise(Promise::fixed(
         "n1",
         Polarity::Plus,
-        set(&["raft", "dc"]),
         set(&["raft", "dc"]),
         "n1:rep",
     ));
@@ -205,53 +289,42 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
     struct ServiceOffer(&'static str);
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct ClientBinding;
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct AuditLog(&'static str);
 
     let mut g: PromiseGraph<&'static str, Health> = PromiseGraph::new();
-    g.add_promise(Promise::fixed(
-        "svc",
-        Polarity::Plus,
-        set(&["app"]),
-        set(&["app", "auditor"]),
-        ServiceOffer("service-v2"),
-    ));
+    g.add_agent("auditor");
+    let offer = g.add_promise(
+        Promise::fixed(
+            "svc",
+            Polarity::Plus,
+            set(&["app"]),
+            ServiceOffer("service-v2"),
+        )
+        .with_scope(set(&["app", "auditor"])),
+    );
     let consumer: PromiseHandle<ClientBinding> = g.add_promise(Promise::new(
         "app",
         Polarity::Minus,
         set(&["svc"]),
-        set(&["svc"]),
-        |other| other.polarity() == Polarity::Plus && other.body_is::<ServiceOffer>(),
-        |obs| {
+        |other| other.body_is::<ServiceOffer>(),
+        |obs: &[Observed<'_, _, Health>]| {
             obs.iter()
-                .any(|o| {
-                    o.promise.target().contains(&"app")
-                        && o.body::<ServiceOffer>().is_some()
-                        && o.assessment == Health::Healthy
-                })
+                .any(|o| o.body::<ServiceOffer>().is_some() && o.assessment == Health::Healthy)
                 .then_some(ClientBinding)
         },
     ));
-    // Silent listener: NOT in `target`, observes via `scope` and emits its OWN `AuditLog` type!
-    let auditor: PromiseHandle<AuditLog> = g.add_promise(Promise::new(
+    // Silent listener in `scope \ target`: CAN observe via `can_observe`, CANNOT bind via `-`!
+    let auditor_bind: PromiseHandle<ClientBinding> = g.add_promise(Promise::new(
         "auditor",
-        Polarity::Plus,
-        set(&["auditor"]),
-        set(&["auditor"]),
-        |other| other.polarity() == Polarity::Plus && other.body_is::<ServiceOffer>(),
-        |obs| {
-            obs.iter().find_map(|o| {
-                o.body::<ServiceOffer>().map(|_| match o.assessment {
-                    Health::Healthy => AuditLog("log:healthy"),
-                    Health::Degraded => AuditLog("log:degraded"),
-                    Health::Broken => AuditLog("log:broken"),
-                })
-            })
-        },
+        Polarity::Minus,
+        set(&["svc"]),
+        |other| other.body_is::<ServiceOffer>(),
+        |obs: &[Observed<'_, _, Health>]| (!obs.is_empty()).then_some(ClientBinding),
     ));
     assert_eq!(g.lint().len(), 0);
+    assert!(g.can_observe(&"auditor", offer));
+    assert!(!g.can_depend(auditor_bind, offer));
 
-    // Subjective disagreement: `app` sees Degraded (refuses!), `auditor` sees Broken (logs it!).
+    // Subjective assessment: `app` sees Degraded (refuses!), `auditor` sees Broken passively.
     let r = g
         .resolve(|obs, _| {
             if *obs == "auditor" {
@@ -261,8 +334,9 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
             }
         })
         .expect("resolve");
+    assert_eq!(r.get(&offer), Some(&ServiceOffer("service-v2")));
     assert_eq!(r.get(&consumer), None);
-    assert_eq!(r.get(&auditor), Some(&AuditLog("log:broken")));
+    assert_eq!(r.get(&auditor_bind), None);
 }
 
 #[test]
@@ -272,36 +346,26 @@ fn static_lint_catches_scope_wall_unknown_agent_and_incomplete_info() {
     g.contain("vault", "secret_worker").expect("contain");
 
     // 1. Target outside scope + unknown agent
-    g.add_promise(Promise::fixed(
-        "a",
-        Polarity::Plus,
-        set(&["b", "ghost"]),
-        set(&["a"]),
-        "p_bad",
-    ));
+    g.add_promise(
+        Promise::fixed("a", Polarity::Plus, set(&["b", "ghost"]), "p_bad").with_scope(set(&["a"])),
+    );
     // 2. Target behind opaque wall
     g.add_promise(Promise::fixed(
         "a",
         Polarity::Minus,
         set(&["secret_worker"]),
-        set(&["secret_worker"]),
         "p_wall",
     ));
     // 3. Complete information: `b:dep` is private to `b`, while `b:surf` depends on `b:dep` and targets `a`!
-    let b_dep = g.add_promise(Promise::fixed(
-        "b",
-        Polarity::Minus,
-        set(&["b"]),
-        set(&["b"]),
-        "b:dep",
-    ));
+    let b_dep = g.add_promise(Promise::fixed("b", Polarity::Minus, set(&["b"]), "b:dep"));
     g.add_promise(Promise::new(
         "b",
         Polarity::Plus,
         set(&["a"]),
-        set(&["a"]),
         move |other| other.is(&b_dep),
-        |obs| (!obs.iter().any(|o| o.assessment && o.is_active())).then_some("b:surf"),
+        |obs: &[Observed<'_, _, bool>]| {
+            (!obs.iter().any(|o| o.assessment && o.is_active())).then_some("b:surf")
+        },
     ));
 
     let diags = g.lint();
@@ -345,7 +409,6 @@ fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
         "c1",
         Polarity::Plus,
         set(&["bank"]),
-        set(&["bank"]),
         CellCharge(800),
     ));
 
@@ -354,9 +417,8 @@ fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
         "bank",
         Polarity::Plus,
         set(&["load"]),
-        set(&["load"]),
         |other| other.body_is::<CellCharge>(),
-        |obs: &[baugr::Observed<'_, _, bool>]| {
+        |obs: &[Observed<'_, _, bool>]| {
             let sum: u32 = obs
                 .iter()
                 .filter_map(|o| o.assessment.then(|| o.body::<CellCharge>().map(|c| c.0))?)

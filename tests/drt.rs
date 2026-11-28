@@ -125,7 +125,6 @@ fn build_random_promise(
         promiser,
         polarity,
         target.clone(),
-        scope.clone(),
         move |other| {
             observed_handles.contains(&other.id())
                 || (obs_mode == 1
@@ -153,7 +152,8 @@ fn build_random_promise(
             let out = acc & 15;
             (out != 0).then_some(out)
         },
-    );
+    )
+    .with_scope(scope.clone());
     let handle = pr.handle();
     let meta = RawPromiseMeta {
         idx,
@@ -343,9 +343,22 @@ fn check_theorem_invariants(
         {
             let p_d = case.graph.promise(*pd).ok_or("missing dep promise")?;
             let p_p = case.graph.promise(*pp).ok_or("missing target promise")?;
-            if !check_opaque_boundary_ref(&case.graph, *p_d.promiser(), *p_p.promiser()) {
+            let a = *p_p.promiser();
+            let b = *p_d.promiser();
+            if !check_opaque_boundary_ref(&case.graph, b, a) {
                 return Err(format!(
                     "T7c violation: +LeadsTo edge {pd:?}->{pp:?} crossed an opaque wall!"
+                ));
+            }
+            // Property 2b (Law I-c/I-d Bilateral Promise Law): every +LeadsTo edge MUST obey
+            // `inBoundary(a, b) || (polarity != && mutual target)`!
+            let in_boundary = a == b || case.graph.is_strict_ancestor(&a, &b);
+            let bilateral = p_p.polarity() != p_d.polarity()
+                && p_d.target().contains(&a)
+                && p_p.target().contains(&b);
+            if !(in_boundary || bilateral) {
+                return Err(format!(
+                    "Law I violation: +LeadsTo edge {pd:?}->{pp:?} violated Bilateral Promise Law!"
                 ));
             }
         }

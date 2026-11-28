@@ -1,17 +1,20 @@
-//! Modular, voltage-aware hospital microgrid (`baugr` v0.7):
+//! Modular, voltage-aware hospital microgrid (`baugr` v0.8 — Bilateral Promise Law):
 //!
 //! - Every promise is implemented completely independently with its own payload type
-//!   (`DcPower`, `AcPower`, `PowerRequest`, `DrawnPower`, `ResidualDraw`, `LocalDiesel`,
-//!   `AuditEntry`) — ZERO monolithic `PromiseKind` enum and ZERO monolithic `GridBody` enum!
-//! - Reusable agent components (`Mains`, `BatteryCell`, opaque `BatteryBank`, `PowerLoad`,
-//!   `AuxSupply`, silent-listener `SiteAuditor`) compose cleanly via `PromiseGraph::merge`.
+//!   (`DcPower`, `AcPower`, `PowerRequest`, `MainsSense`, `AcceptedRequests`,
+//!   `DrawnPower`, `ResidualPower`, `LocalDiesel`) — ZERO `PromiseKind` or `GridBody` enum!
+//! - True Bergstra–Burgess Conditional Promise Law (`+b | -c`):
+//!   each `BatteryBank` explicitly declares `-sense_mains` (targeting `mains`) and
+//!   `-recv_reqs` (targeting loads) once, then conditions its `+priority_grant` offers
+//!   on its own `-` promises and interior `48 V` cells (`inBoundary` emergence).
 //! - General N-request / N-priority allocation (`wanted.min(remaining)`):
 //!   - Ignores voltage-mismatched requests (`12 V` sensor ignored by `230 V` bank).
-//!   - Even Priority 1 receives only a partial offer when total healthy supply < demand.
-//!   - Partial loads dynamically draw exact residual shortfall from `AuxSupply`;
-//!     strict loads refuse under-wattage offers and fire their local `230 V` diesel backup.
-//! - Multiple independent `BatteryBank` instances (`bank_east`, `bank_west`) coexist
-//!   in one `PromiseGraph<&'static str, bool>` with compile-time typed `PromiseHandle<B>`.
+//!   - Even Priority 1 receives only a partial offer when healthy supply < demand.
+//!   - Partial loads dynamically draw exact residual shortfall from `aux`; strict loads
+//!     refuse under-wattage offers and fire their local `230 V` diesel backup.
+//! - Target vs. Scope enforcement: silent-listener `site_auditor` witnesses grants via
+//!   `can_observe` (`scope \ target`), while an untargeted hijack attempt by `site_auditor`
+//!   to draw power from `grant_hosp` is mechanically blocked by the kernel!
 //!
 //! Run with: `cargo run --example microgrid`
 
@@ -23,7 +26,7 @@ use baugr::{
 };
 
 // ============================================================================
-// Independent Payload Types (could live in completely separate crates!)
+// Independent Payload Types (each can live in its own crate)
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +49,12 @@ struct PowerRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct MainsSense;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AcceptedRequests(Vec<(u8, &'static str, u32)>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DrawnPower {
     voltage: u16,
     watts: u32,
@@ -63,14 +72,8 @@ struct LocalDiesel {
     watts: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AuditSummary {
-    active_grants: usize,
-    total_granted_watts: u32,
-}
-
 // ============================================================================
-// Independent Promise Constructors (each promise is its own standalone thing!)
+// Independent Promise Constructors (kernel enforces bilateral + / - & target!)
 // ============================================================================
 
 fn cell_power_promise(
@@ -82,7 +85,6 @@ fn cell_power_promise(
     Promise::fixed(
         cell,
         Polarity::Plus,
-        BTreeSet::from([bank]),
         BTreeSet::from([bank]),
         DcPower { voltage, watts },
     )
@@ -97,7 +99,6 @@ fn ac_supply_promise(
     Promise::fixed(
         supplier,
         Polarity::Plus,
-        targets.clone(),
         targets,
         AcPower { voltage, watts },
     )
@@ -114,7 +115,6 @@ fn power_request_promise(
         load,
         Polarity::Plus,
         BTreeSet::from([bank]),
-        BTreeSet::from([bank]),
         PowerRequest {
             voltage,
             watts,
@@ -123,116 +123,142 @@ fn power_request_promise(
     )
 }
 
-/// Provider `+` grant emitted by a `BatteryBank` to `recipient` when upstream AC mains
-/// fails and at least `min_cells` matching-DC-bus interior cells are healthy.
-/// Allocates across ANY number N of voltage-matching requests via `wanted.min(remaining)`.
-fn priority_grant_promise(
+/// Bank's explicit `-` acceptance sensing upstream AC mains (Conditional Promise Law).
+/// Includes downstream `recipients` in `scope` for Burgess Complete Information!
+fn sense_mains_promise(
     bank: &'static str,
-    bus_voltage: u16,
+    mains: &'static str,
     output_voltage: u16,
-    min_cells: usize,
-    recipient: &'static str,
-    auditor: &'static str,
-) -> Promise<&'static str, AcPower, bool> {
+    recipients: &[&'static str],
+) -> Promise<&'static str, MainsSense, bool> {
+    let mut scope: BTreeSet<&'static str> = recipients.iter().copied().collect();
+    scope.insert(mains);
     Promise::new(
         bank,
-        Polarity::Plus,
-        BTreeSet::from([recipient]),
-        // Silent listener `auditor` is in `scope` but NOT in `target`!
-        BTreeSet::from([recipient, auditor]),
-        move |other| {
-            other.polarity() == Polarity::Plus
-                && other.target().contains(&bank)
-                && (other.body_is::<DcPower>()
-                    || other.body_is::<AcPower>()
-                    || other.body_is::<PowerRequest>())
+        Polarity::Minus,
+        BTreeSet::from([mains]),
+        move |other| *other.promiser() == mains && other.body_is::<AcPower>(),
+        move |observed: &[Observed<'_, _, bool>]| {
+            observed
+                .iter()
+                .any(|o| {
+                    o.assessment
+                        && matches!(o.body::<AcPower>(), Some(p) if p.voltage == output_voltage && p.watts > 0)
+                })
+                .then_some(MainsSense)
         },
-        move |observed| {
-            eval_priority_grant(output_voltage, bus_voltage, min_cells, recipient, observed)
+    )
+    .with_scope(scope)
+}
+
+/// Bank's explicit `-` acceptance collecting & priority-sorting voltage-matching requests ONCE.
+fn recv_requests_promise(
+    bank: &'static str,
+    output_voltage: u16,
+    recipients: &[&'static str],
+) -> Promise<&'static str, AcceptedRequests, bool> {
+    let target: BTreeSet<&'static str> = recipients.iter().copied().collect();
+    Promise::new(
+        bank,
+        Polarity::Minus,
+        target,
+        |other| other.body_is::<PowerRequest>(),
+        move |observed: &[Observed<'_, _, bool>]| {
+            let mut reqs: Vec<(u8, &'static str, u32)> = observed
+                .iter()
+                .filter_map(|o| {
+                    if o.assessment
+                        && let Some(req) = o.body::<PowerRequest>()
+                        && req.voltage == output_voltage
+                    {
+                        Some((req.priority, *o.promise.promiser(), req.watts))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
+            Some(AcceptedRequests(reqs))
         },
     )
 }
 
-fn eval_priority_grant(
-    output_voltage: u16,
-    bus_voltage: u16,
-    min_cells: usize,
+/// Provider `+` grant conditioned strictly on the bank's OWN `-sense_mains`, OWN `-recv_reqs`,
+/// and interior `48 V` cells (`inBoundary` emergence). Allocates via `wanted.min(remaining)`.
+fn priority_grant_promise(
+    spec: &BatteryBankSpec,
+    sense_mains: PromiseHandle<MainsSense>,
+    recv_reqs: PromiseHandle<AcceptedRequests>,
     recipient: &'static str,
-    observed: &[Observed<'_, &'static str, bool>],
-) -> Option<AcPower> {
-    let mains_live = observed.iter().any(|o| {
-        o.assessment
-            && matches!(o.body::<AcPower>(), Some(p) if p.voltage == output_voltage && p.watts > 0)
-    });
-    if mains_live {
-        return None;
-    }
-
-    let mut healthy_cells = 0usize;
-    let mut total_watts = 0u32;
-    for o in observed {
-        if o.assessment
-            && let Some(dc) = o.body::<DcPower>()
-            && dc.voltage == bus_voltage
-        {
-            healthy_cells = healthy_cells.saturating_add(1);
-            total_watts = total_watts.saturating_add(dc.watts);
-        }
-    }
-    if healthy_cells < min_cells {
-        return None;
-    }
-
-    let mut reqs: Vec<(u8, &'static str, u32)> = observed
-        .iter()
-        .filter_map(|o| {
-            if o.assessment
-                && let Some(req) = o.body::<PowerRequest>()
-                && req.voltage == output_voltage
-            {
-                Some((req.priority, *o.promise.promiser(), req.watts))
-            } else {
-                None
+    auditor: &'static str,
+) -> Promise<&'static str, AcPower, bool> {
+    let (bus_voltage, output_voltage, min_cells) =
+        (spec.bus_voltage, spec.output_voltage, spec.min_cells);
+    Promise::new(
+        spec.name,
+        Polarity::Plus,
+        BTreeSet::from([recipient]),
+        move |other| other.is(&sense_mains) || other.is(&recv_reqs) || other.body_is::<DcPower>(),
+        move |observed: &[Observed<'_, _, bool>]| {
+            let mains_live = observed
+                .iter()
+                .any(|o| o.assessment && o.body::<MainsSense>().is_some());
+            if mains_live {
+                return None;
             }
-        })
-        .collect();
-    reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
 
-    let mut remaining = total_watts;
-    for (_, agent, wanted) in reqs {
-        let granted = wanted.min(remaining);
-        remaining = remaining.saturating_sub(granted);
-        if agent == recipient {
-            return (granted > 0).then_some(AcPower {
-                voltage: output_voltage,
-                watts: granted,
-            });
-        }
-    }
-    None
+            let mut healthy_cells = 0usize;
+            let mut total_watts = 0u32;
+            let mut accepted: Option<&[(u8, &'static str, u32)]> = None;
+            for o in observed {
+                if !o.assessment {
+                    continue;
+                }
+                if let Some(dc) = o.body::<DcPower>()
+                    && dc.voltage == bus_voltage
+                {
+                    healthy_cells = healthy_cells.saturating_add(1);
+                    total_watts = total_watts.saturating_add(dc.watts);
+                }
+                if let Some(reqs) = o.body::<AcceptedRequests>() {
+                    accepted = Some(&reqs.0);
+                }
+            }
+            if healthy_cells < min_cells {
+                return None;
+            }
+
+            let mut remaining = total_watts;
+            for &(_, agent, wanted) in accepted? {
+                let granted = wanted.min(remaining);
+                remaining = remaining.saturating_sub(granted);
+                if agent == recipient {
+                    return (granted > 0).then_some(AcPower {
+                        voltage: output_voltage,
+                        watts: granted,
+                    });
+                }
+            }
+            None
+        },
+    )
+    // Silent listener `auditor` is in `scope` (can observe) but NOT in `target` (cannot bind)!
+    .with_scope(BTreeSet::from([recipient, auditor]))
 }
 
-/// Consumer `-` acceptance of compatible `+AcPower` offers from targeted suppliers.
+/// Consumer `-` acceptance of compatible `+AcPower` / `+DcPower` offers (bilateral enforced by kernel).
 fn draw_power_promise(
     load: &'static str,
     suppliers: BTreeSet<&'static str>,
-    scope: BTreeSet<&'static str>,
     voltage: u16,
     min_watts: u32,
     max_watts: u32,
 ) -> Promise<&'static str, DrawnPower, bool> {
-    let sup_filter = suppliers.clone();
     Promise::new(
         load,
         Polarity::Minus,
         suppliers,
-        scope,
-        move |other| {
-            other.polarity() == Polarity::Plus
-                && other.target().contains(&load)
-                && sup_filter.contains(other.promiser())
-                && (other.body_is::<AcPower>() || other.body_is::<DcPower>())
-        },
+        |other| other.body_is::<AcPower>() || other.body_is::<DcPower>(),
         move |observed: &[Observed<'_, _, bool>]| {
             let best = observed
                 .iter()
@@ -267,14 +293,7 @@ fn residual_draw_promise(
         load,
         Polarity::Minus,
         BTreeSet::from([aux]),
-        BTreeSet::from([aux]),
-        move |other| {
-            other.is(&primary_draw)
-                || (other.polarity() == Polarity::Plus
-                    && *other.promiser() == aux
-                    && other.target().contains(&load)
-                    && other.body_is::<AcPower>())
-        },
+        move |other| other.is(&primary_draw) || other.body_is::<AcPower>(),
         move |observed: &[Observed<'_, _, bool>]| {
             let mut received = 0u32;
             let mut aux_avail = 0u32;
@@ -305,7 +324,7 @@ fn residual_draw_promise(
     )
 }
 
-/// Consumer `+` local diesel backup firing iff its primary `-DrawPower` is inactive.
+/// Consumer `+` local diesel backup firing iff its own primary `-DrawPower` is inactive.
 fn failover_diesel_promise(
     load: &'static str,
     primary_draw: PromiseHandle<DrawnPower>,
@@ -316,42 +335,10 @@ fn failover_diesel_promise(
         load,
         Polarity::Plus,
         BTreeSet::from([load]),
-        BTreeSet::from([load]),
         move |other| other.is(&primary_draw),
-        move |observed| {
+        move |observed: &[Observed<'_, _, bool>]| {
             let primary_active = observed.iter().any(|o| o.assessment && o.is_active());
             (!primary_active).then_some(LocalDiesel { voltage, watts })
-        },
-    )
-}
-
-/// Silent-listener auditor observing `+AcPower` grants in its `scope` (never in `target`).
-fn site_auditor_promise(auditor: &'static str) -> Promise<&'static str, AuditSummary, bool> {
-    Promise::new(
-        auditor,
-        Polarity::Plus,
-        BTreeSet::from([auditor]),
-        BTreeSet::from([auditor]),
-        move |other| {
-            other.polarity() == Polarity::Plus
-                && !other.target().contains(&auditor)
-                && other.body_is::<AcPower>()
-        },
-        |observed| {
-            let mut count = 0usize;
-            let mut watts = 0u32;
-            for o in observed {
-                if o.assessment
-                    && let Some(ac) = o.body::<AcPower>()
-                {
-                    count = count.saturating_add(1);
-                    watts = watts.saturating_add(ac.watts);
-                }
-            }
-            Some(AuditSummary {
-                active_grants: count,
-                total_granted_watts: watts,
-            })
         },
     )
 }
@@ -376,6 +363,7 @@ struct BankSubgraph {
 impl BatteryBankSpec {
     fn build(
         &self,
+        mains: &'static str,
         recipients: &[&'static str],
         auditor: &'static str,
     ) -> Result<BankSubgraph, ContainmentError<&'static str>> {
@@ -387,16 +375,22 @@ impl BatteryBankSpec {
             g.add_promise(cell_power_promise(cell, self.name, self.bus_voltage, watts));
         }
 
+        let sense = g.add_promise(sense_mains_promise(
+            self.name,
+            mains,
+            self.output_voltage,
+            recipients,
+        ));
+        let recv = g.add_promise(recv_requests_promise(
+            self.name,
+            self.output_voltage,
+            recipients,
+        ));
         let grants = recipients
             .iter()
             .map(|&recipient| {
                 g.add_promise(priority_grant_promise(
-                    self.name,
-                    self.bus_voltage,
-                    self.output_voltage,
-                    self.min_cells,
-                    recipient,
-                    auditor,
+                    self, sense, recv, recipient, auditor,
                 ))
             })
             .collect();
@@ -414,8 +408,8 @@ struct SiteHandles {
     clinic_aux: PromiseHandle<ResidualPower>,
     clinic_diesel: PromiseHandle<LocalDiesel>,
     pierce_cell1: PromiseHandle<DrawnPower>,
+    auditor_hijack: PromiseHandle<DrawnPower>,
     west_grant_lab: PromiseHandle<AcPower>,
-    audit: PromiseHandle<AuditSummary>,
 }
 
 fn build_site(
@@ -439,14 +433,12 @@ fn build_site(
 
     let loads = ["hospital", "clinic", "lab", "dc_sensor"];
     let mut graph = PromiseGraph::new();
-    let audit = graph.add_promise(site_auditor_promise("site_auditor"));
+    graph.add_agent("site_auditor");
 
-    let east = east_bank.build(&loads, "site_auditor")?;
-    let west = west_bank.build(&["lab"], "site_auditor")?;
+    let east = east_bank.build("mains", &loads, "site_auditor")?;
+    let west = west_bank.build("mains", &["lab"], "site_auditor")?;
     graph.merge(east.graph)?;
     graph.merge(west.graph)?;
-    let east_grants = east.grants;
-    let west_grants = west.grants;
 
     let mains_targets = BTreeSet::from(["bank_east", "bank_west", "hospital", "clinic", "lab"]);
     graph.add_promise(ac_supply_promise("mains", mains_targets, 230, 5000));
@@ -468,7 +460,6 @@ fn build_site(
     graph.add_promise(draw_power_promise(
         "hospital",
         BTreeSet::from(["mains", "bank_east"]),
-        BTreeSet::from(["mains", "bank_east"]),
         230,
         1000,
         1000,
@@ -476,21 +467,32 @@ fn build_site(
     let pierce_cell1 = graph.add_promise(draw_power_promise(
         "hospital",
         BTreeSet::from(["east_cell1"]),
-        BTreeSet::from(["east_cell1"]),
         48,
         1,
         500,
     ));
 
-    // Clinic primary draw + autonomous residual aux draw + autonomous local diesel failover
-    let clinic_draw = graph.add_promise(draw_power_promise(
-        "clinic",
+    // Silent listener `site_auditor` is in `scope` of grants, NOT in `target`:
+    // attempting to bind and draw power MUST be mechanically blocked by target enforcement!
+    let auditor_hijack = graph.add_promise(draw_power_promise(
+        "site_auditor",
         BTreeSet::from(["bank_east"]),
-        BTreeSet::from(["bank_east", "aux"]),
         230,
-        clinic_min_watts,
-        800,
+        1,
+        1000,
     ));
+
+    // Clinic primary draw (`aux` included in `scope` for Complete Information) + residual + diesel
+    let clinic_draw = graph.add_promise(
+        draw_power_promise(
+            "clinic",
+            BTreeSet::from(["bank_east"]),
+            230,
+            clinic_min_watts,
+            800,
+        )
+        .with_scope(BTreeSet::from(["bank_east", "aux"])),
+    );
     let clinic_aux = graph.add_promise(residual_draw_promise(
         "clinic",
         clinic_draw,
@@ -500,10 +502,12 @@ fn build_site(
     ));
     let clinic_diesel = graph.add_promise(failover_diesel_promise("clinic", clinic_draw, 230, 800));
 
-    let [grant_hosp, grant_clinic, grant_lab, grant_dc]: [PromiseHandle<AcPower>; 4] = east_grants
+    let [grant_hosp, grant_clinic, grant_lab, grant_dc]: [PromiseHandle<AcPower>; 4] = east
+        .grants
         .try_into()
         .map_err(|_| ContainmentError::SelfContainment("bank_east"))?;
-    let [west_grant_lab]: [PromiseHandle<AcPower>; 1] = west_grants
+    let [west_grant_lab]: [PromiseHandle<AcPower>; 1] = west
+        .grants
         .try_into()
         .map_err(|_| ContainmentError::SelfContainment("bank_west"))?;
 
@@ -516,8 +520,8 @@ fn build_site(
         clinic_aux,
         clinic_diesel,
         pierce_cell1,
+        auditor_hijack,
         west_grant_lab,
-        audit,
     })
 }
 
@@ -553,18 +557,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 watts: 200,
             })
         || r.is_active(site.pierce_cell1)
+        || r.is_active(site.auditor_hijack)
         || r.get(&site.west_grant_lab)
             != Some(&AcPower {
                 voltage: 230,
                 watts: 500,
             })
-        || r.get(&site.audit)
-            != Some(&AuditSummary {
-                active_grants: 3,
-                total_granted_watts: 2100,
-            })
     {
         return Err("unexpected scenario 1 microgrid resolution".into());
+    }
+
+    // Passive silent-listener witness check: `site_auditor` observes grants via `scope`
+    // (`can_observe == true`) even though target enforcement blocked `auditor_hijack`!
+    let witnessed_watts: u32 = [site.grant_hosp, site.grant_clinic, site.west_grant_lab]
+        .iter()
+        .filter(|&&h| site.graph.can_observe(&"site_auditor", h))
+        .filter_map(|h| r.get(h).map(|p| p.watts))
+        .sum();
+    if witnessed_watts != 2100 {
+        return Err("expected silent auditor to witness 2100 W of active grants".into());
     }
 
     // Scenario 2: Severe degradation (2 x 400 W = 800 W) -> even Priority 1 gets a PARTIAL offer!
@@ -597,14 +608,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory_of(&site.graph, &"bank_east");
 
     println!(
-        "2/3 cells (1600W): hosp={:?}, clinic={:?}, lab_east={:?}, dc12v={:?}, aux={:?}, lab_west={:?}, audit={:?}",
+        "2/3 cells (1600W): hosp={:?}, clinic={:?}, lab_east={:?}, dc12v={:?}, aux={:?}, lab_west={:?}, auditor_witnessed={}W (hijack_blocked={})",
         r.get(&site.grant_hosp),
         r.get(&site.grant_clinic),
         r.get(&site.grant_lab),
         r.get(&site.grant_dc),
         r.get(&site.clinic_aux),
         r.get(&site.west_grant_lab),
-        r.get(&site.audit),
+        witnessed_watts,
+        !r.is_active(site.auditor_hijack),
     );
     println!(
         "Degraded (800W): prio1_hosp_partial={:?}, strict_clinic_diesel={:?}",

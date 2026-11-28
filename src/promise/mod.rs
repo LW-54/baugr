@@ -1,15 +1,17 @@
-//! Pure Minimal Promise Theory Core (`baugr` v0.7, F1 Acyclic Stratified).
+//! Pure Minimal Promise Theory Core (`baugr` v0.8, F1 Acyclic Stratified).
 //!
 //! Centered directly on the concrete type [`Promise<A, B, V>`] — so every promise
-//! is implemented independently with its own body type `B` (zero monolithic
+//! is implemented independently with its own payload type `B` (zero monolithic
 //! `PromiseKind` enum, zero monolithic domain `Body` enum, zero central `BodyAlgebra`)
-//! — paired with [`Polarity`] (`+` / `-`), plain [`BTreeSet`] `target` and `scope`,
-//! arbitrary observer-local assessments `α(observer, promise) -> V`, one uniform
-//! visibility rule (`in_scope && no_opaque_wall`), and single-pass topological
-//! resolution over [`PromiseGraph<A, V>`].
+//! — paired with [`Polarity`] (`+` / `-`), plain [`BTreeSet`] `target` (who can bind/act)
+//! and `scope` (who can observe/assess), arbitrary observer-local assessments
+//! `α(observer, promise) -> V`, uniform epistemic visibility (`can_observe = in_scope && no_opaque_wall`),
+//! and the **Bilateral Promise Law** (`can_depend`): cross-agent causal dependency requires
+//! either containment (`in_boundary`: own promise or visible superagent interior) or bilateral
+//! opposite-polarity binding (`polarity != other.polarity && mutual target`).
 //!
-//! Derived from Bergstra & Burgess (`arXiv:0810.3294v5`, `1401.3381v1`, `1505.01716v1`,
-//! `2606.08552v1`) and mirrored 1:1 by `lean/Baugr/Promise.lean`.
+//! Derived from Bergstra & Burgess (`arXiv:0810.3294v5`, `1401.3381v1`, `1411.5563`,
+//! `1505.01716v1`, `2606.08552v1`) and mirrored 1:1 by `lean/Baugr/Promise.lean`.
 
 mod containment;
 
@@ -360,17 +362,17 @@ impl<A: fmt::Debug, B, V> fmt::Debug for Promise<A, B, V> {
 
 impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// Creates an unconditional promise that observes nothing and always resolves to `Some(body)`.
+    ///
+    /// Initializes visibility `scope = target.clone()` (override with [`Self::with_scope`]
+    /// when visibility differs from `target`, e.g. for silent-listener auditors or
+    /// Complete Information surface visibility).
     #[must_use]
-    pub fn fixed(
-        promiser: A,
-        polarity: Polarity,
-        target: BTreeSet<A>,
-        scope: BTreeSet<A>,
-        body: B,
-    ) -> Self
+    pub fn fixed(promiser: A, polarity: Polarity, target: BTreeSet<A>, body: B) -> Self
     where
+        A: Clone,
         B: Clone,
     {
+        let scope = target.clone();
         Self {
             inner: ErasedPromise {
                 id: PromiseId::fresh(),
@@ -388,21 +390,23 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// Creates a promise with a voluntary observation filter `observes` and pure evaluation
     /// function `eval`.
     ///
-    /// `observes` is invoked only for other promises visible to `promiser` under `scope`
-    /// and opaque chamber boundaries (`can_observe`).
+    /// Initializes visibility `scope = target.clone()` (override with [`Self::with_scope`]).
+    /// `observes` is invoked only for promises admissible under the Bilateral Promise Law
+    /// ([`PromiseGraph::can_depend`]).
     #[must_use]
     pub fn new<O, E>(
         promiser: A,
         polarity: Polarity,
         target: BTreeSet<A>,
-        scope: BTreeSet<A>,
         observes: O,
         eval: E,
     ) -> Self
     where
+        A: Clone,
         O: Fn(PromiseRef<'_, A>) -> bool + Send + Sync + 'static,
         E: Fn(&[Observed<'_, A, V>]) -> Option<B> + Send + Sync + 'static,
     {
+        let scope = target.clone();
         Self {
             inner: ErasedPromise {
                 id: PromiseId::fresh(),
@@ -420,6 +424,14 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
             },
             _body: PhantomData,
         }
+    }
+
+    /// Overrides the visibility `scope` (`σ`) with an explicit set of observing agents
+    /// (`promiser` always observes its own promises automatically).
+    #[must_use]
+    pub fn with_scope(mut self, scope: BTreeSet<A>) -> Self {
+        self.inner.scope = scope;
+        self
     }
 
     /// Returns this promise's unique [`PromiseId`].
@@ -759,9 +771,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             .is_some_and(|p| &p.promiser == observer || p.scope.contains(observer))
     }
 
-    /// Uniform visibility rule (`canObserve`): `observer` can observe `promise` iff
-    /// `observer` is in `promise`'s scope and no opaque boundary separates `observer`
-    /// from `promise`'s promiser. Zero special cases.
+    /// Uniform epistemic visibility rule (`canObserve`): `observer` can observe and assess
+    /// `promise` iff `observer` is in `promise`'s `scope` and no opaque boundary separates
+    /// `observer` from `promise`'s promiser.
     #[must_use]
     pub fn can_observe(&self, observer: &A, promise: impl Into<PromiseId>) -> bool {
         self.promises.get(&promise.into()).is_some_and(|p| {
@@ -770,7 +782,47 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         })
     }
 
-    /// Exact autonomy- and boundary-guarded static dependencies of `promise` (`deps`, excluding self).
+    /// Exact Promise Theory causal dependency admissibility (`canDepend`):
+    /// `promise` may causally depend on `dep` iff `dep != promise`, `dep` is visible to
+    /// `promise.promiser()` under `scope` and opaque walls (`can_observe`), AND either:
+    /// - `dep.promiser()` lies inside `promise.promiser()`'s containment boundary (`a == b` or
+    ///   `a ≺⁺ b`, covering self-reliance, assisted reliance via own `-` promises, and
+    ///   superagent emergence per Burgess Lemma L1975), OR
+    /// - `(promise, dep)` form a bilateral opposite-polarity binding
+    ///   (`polarity != dep.polarity && promiser ∈ dep.target && dep.promiser ∈ promise.target`).
+    #[must_use]
+    pub fn can_depend(&self, promise: impl Into<PromiseId>, dep: impl Into<PromiseId>) -> bool {
+        let Some(p) = self.promises.get(&promise.into()) else {
+            return false;
+        };
+        let Some(d) = self.promises.get(&dep.into()) else {
+            return false;
+        };
+        let chambers = self.containment.chamber_map();
+        self.can_depend_with_chambers(p, d, &chambers)
+    }
+
+    fn can_depend_with_chambers(
+        &self,
+        p: &ErasedPromise<A, V>,
+        d: &ErasedPromise<A, V>,
+        chambers: &BTreeMap<A, Option<A>>,
+    ) -> bool {
+        if d.id == p.id {
+            return false;
+        }
+        let a = &p.promiser;
+        let b = &d.promiser;
+        let in_scope = b == a || d.scope.contains(a);
+        if !in_scope || !Containment::no_opaque_wall_with_chambers(chambers, a, b) {
+            return false;
+        }
+        let in_boundary = a == b || self.containment.is_strict_ancestor(a, b);
+        let bilateral = p.polarity != d.polarity && d.target.contains(a) && p.target.contains(b);
+        in_boundary || bilateral
+    }
+
+    /// Exact autonomy-, polarity-, target-, and boundary-guarded static dependencies of `promise`.
     #[must_use]
     pub fn dependencies_of(&self, promise: impl Into<PromiseId>) -> Vec<PromiseId> {
         let id = promise.into();
@@ -786,17 +838,11 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         p: &ErasedPromise<A, V>,
         chambers: &BTreeMap<A, Option<A>>,
     ) -> Vec<PromiseId> {
-        let obs = &p.promiser;
         self.promises
             .values()
             .filter_map(|d| {
-                if d.id == p.id {
-                    return None;
-                }
-                let in_scope = &d.promiser == obs || d.scope.contains(obs);
-                let visible = in_scope
-                    && Containment::no_opaque_wall_with_chambers(chambers, obs, &d.promiser);
-                (visible && p.observes(d.as_ref())).then_some(d.id)
+                (self.can_depend_with_chambers(p, d, chambers) && p.observes(d.as_ref()))
+                    .then_some(d.id)
             })
             .collect()
     }
