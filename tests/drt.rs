@@ -530,20 +530,26 @@ fn randomized_theorem_properties_and_optional_lean_drt() {
             })
             .expect("acyclic warm case must resolve");
         let warm_strata = case.graph.stratify().expect("warm stratify");
-        assert_eq!(warm_strata, resolved.strata);
-        assert_eq!(cold_resolved.strata, resolved.strata);
+        let resolved_strata: BTreeMap<PromiseId, usize> = resolved.strata().collect();
+        let cold_strata: BTreeMap<PromiseId, usize> = cold_resolved.strata().collect();
+        assert_eq!(warm_strata, resolved_strata);
+        assert_eq!(cold_strata, resolved_strata);
         for (m, expected_deps) in case.metas.iter().zip(&cold_deps) {
             assert_eq!(cold_resolved.get(m.handle), resolved.get(m.handle));
             assert_eq!(
                 cold_resolved.is_active(m.handle),
                 resolved.is_active(m.handle)
             );
+            assert_eq!(
+                resolved.stratum(m.handle),
+                warm_strata.get(&m.handle.id()).copied()
+            );
             assert_eq!(expected_deps, &case.graph.dependencies_of(m.handle));
         }
         let sst = project_sst(&case.graph);
         assert_eq!(cold_sst, sst);
         check_theorem_invariants(&mut rng, &case, &resolved, &sst).expect("theorem invariants");
-        oracle_input.push_str(&serialize_case(&case, &resolved.strata));
+        oracle_input.push_str(&serialize_case(&case, &resolved_strata));
         cases.push(CheckedCase {
             metas: case.metas,
             id_to_idx: case.id_to_idx,

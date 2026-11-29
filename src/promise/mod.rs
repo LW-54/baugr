@@ -422,10 +422,10 @@ struct CompiledPlan<A> {
     locs: Arc<[BodyLoc]>,
     fixed: Arc<[Arc<dyn Any + Send + Sync>]>,
     owners: Arc<[A]>,
+    ranks: Arc<[usize]>,
     column_specs: Vec<ColumnSpec>,
     steps: Vec<StepLoc>,
     step_deps: Csr,
-    strata: BTreeMap<PromiseId, usize>,
 }
 
 /// Concrete autonomous Promise (`arXiv:0810.3294v5`, `1401.3381v1`, `2606.08552v1`).
@@ -626,8 +626,7 @@ pub struct Resolved<A> {
     fixed: Arc<[Arc<dyn Any + Send + Sync>]>,
     columns: Vec<Box<dyn BodyColumn>>,
     owners: Arc<[A]>,
-    /// Assigned topological stratum rank per promise (`0` for root promises).
-    pub strata: BTreeMap<PromiseId, usize>,
+    ranks: Arc<[usize]>,
 }
 
 impl<A: fmt::Debug> fmt::Debug for Resolved<A> {
@@ -638,14 +637,29 @@ impl<A: fmt::Debug> fmt::Debug for Resolved<A> {
             .zip(self.locs.iter())
             .map(|(id, &loc)| (*id, is_loc_active(loc, &self.columns)))
             .collect();
+        let strata: BTreeMap<PromiseId, usize> = self.strata().collect();
         f.debug_struct("Resolved")
             .field("active", &active)
-            .field("strata", &self.strata)
+            .field("strata", &strata)
             .finish_non_exhaustive()
     }
 }
 
-impl<A: Eq> Resolved<A> {
+impl<A> Resolved<A> {
+    /// Returns the total number of promises in the resolved graph.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Returns `true` if the resolved graph contains no promises.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     /// Returns the strongly typed resolved body of `handle` if it evaluated to `Some(body)`.
     #[inline]
     #[must_use]
@@ -685,6 +699,22 @@ impl<A: Eq> Resolved<A> {
             .is_some_and(|loc| is_loc_active(loc, &self.columns))
     }
 
+    /// Returns the assigned topological stratum rank of `promise` (`0` for root promises).
+    #[inline]
+    #[must_use]
+    pub fn stratum(&self, promise: impl Into<PromiseId>) -> Option<usize> {
+        let idx = self.ids.binary_search(&promise.into()).ok()?;
+        self.ranks.get(idx).copied()
+    }
+
+    /// Iterates over all `(PromiseId, stratum_rank)` pairs in deterministic ascending `PromiseId` order.
+    #[inline]
+    pub fn strata(&self) -> impl ExactSizeIterator<Item = (PromiseId, usize)> + '_ {
+        self.ids.iter().copied().zip(self.ranks.iter().copied())
+    }
+}
+
+impl<A: Eq> Resolved<A> {
     /// Iterates over all promise IDs owned by `agent`.
     pub fn by_agent<'a>(&'a self, agent: &'a A) -> impl Iterator<Item = PromiseId> + 'a {
         self.ids
@@ -1287,21 +1317,20 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         }
         let ids: Arc<[PromiseId]> = self.promises.iter().map(|p| p.id).collect();
         let owners: Arc<[A]> = self.promises.iter().map(|p| p.promiser.clone()).collect();
-        let strata: BTreeMap<PromiseId, usize> = self.promises.iter().map(|p| (p.id, 0)).collect();
         CompiledPlan {
             ids,
             locs: Arc::from(locs),
             fixed: Arc::from(fixed),
             owners,
+            ranks: Arc::from(vec![0usize; n]),
             column_specs: Vec::new(),
             steps: Vec::new(),
             step_deps: Csr::empty(),
-            strata,
         }
     }
 
     /// Builds the internal acyclic execution plan (automatically fast-pathing empty and
-    /// all-`Fixed` graphs, and batching computed closures by `(rank, eval_type_id, p_i)`).
+    /// all-`Fixed` graphs, and batching computed closures by `(rank, kernel_type_id, p_i)`).
     fn build_plan(&self) -> Result<CompiledPlan<A>, CycleError<PromiseId>> {
         let n = self.promises.len();
         if n == 0 {
@@ -1310,10 +1339,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 locs: Arc::from([]),
                 fixed: Arc::from([]),
                 owners: Arc::from([]),
+                ranks: Arc::from([]),
                 column_specs: Vec::new(),
                 steps: Vec::new(),
                 step_deps: Csr::empty(),
-                strata: BTreeMap::new(),
             });
         }
 
@@ -1381,24 +1410,16 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
 
         let ids: Arc<[PromiseId]> = self.promises.iter().map(|p| p.id).collect();
         let owners: Arc<[A]> = self.promises.iter().map(|p| p.promiser.clone()).collect();
-        // `self.promises` is strictly sorted by ascending `PromiseId`, so `collect()` triggers
-        // `BTreeMap`'s O(N) bulk sorted builder: zero tree searches and ~2x denser leaf packing!
-        let strata: BTreeMap<PromiseId, usize> = self
-            .promises
-            .iter()
-            .zip(&ranks)
-            .map(|(p, &rank)| (p.id, rank))
-            .collect();
 
         Ok(CompiledPlan {
             ids,
             locs: Arc::from(locs),
             fixed: Arc::from(planner.fixed),
             owners,
+            ranks: Arc::from(ranks),
             column_specs: planner.specs,
             steps,
             step_deps,
-            strata,
         })
     }
 
@@ -1412,7 +1433,12 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         self.plan_cache.with_plan(
             || self.build_plan(),
             |plan| match plan {
-                Ok(compiled) => Ok(compiled.strata.clone()),
+                Ok(compiled) => Ok(compiled
+                    .ids
+                    .iter()
+                    .copied()
+                    .zip(compiled.ranks.iter().copied())
+                    .collect()),
                 Err(err) => Err(err.clone()),
             },
         )
@@ -1523,7 +1549,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 fixed: Arc::clone(&plan.fixed),
                 columns: Vec::new(),
                 owners: Arc::clone(&plan.owners),
-                strata: plan.strata.clone(),
+                ranks: Arc::clone(&plan.ranks),
             };
         }
 
@@ -1567,7 +1593,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             fixed: Arc::clone(&plan.fixed),
             columns,
             owners: Arc::clone(&plan.owners),
-            strata: plan.strata.clone(),
+            ranks: Arc::clone(&plan.ranks),
         }
     }
 

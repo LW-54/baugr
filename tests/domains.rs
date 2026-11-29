@@ -161,11 +161,13 @@ fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
     ));
 
     let res = g.resolve_optimistic().expect("DAG must resolve");
-    assert_eq!(res.strata.get(&a_net.id()), Some(&0));
-    assert_eq!(res.strata.get(&b_use_net.id()), Some(&1));
-    assert_eq!(res.strata.get(&b_dns.id()), Some(&2));
-    assert_eq!(res.strata.get(&a_use_dns.id()), Some(&3));
-    assert_eq!(res.strata.get(&a_tls.id()), Some(&4));
+    assert_eq!(res.len(), 5);
+    assert!(!res.is_empty());
+    assert_eq!(res.stratum(a_net), Some(0));
+    assert_eq!(res.stratum(b_use_net), Some(1));
+    assert_eq!(res.stratum(b_dns), Some(2));
+    assert_eq!(res.stratum(a_use_dns), Some(3));
+    assert_eq!(res.stratum(a_tls), Some(4));
     assert_eq!(res.get(a_tls), Some(&TlsSession));
 
     // Perturbing A:+net breaks A:+tls; reverse cone of A:+tls contains A:+net!
@@ -503,12 +505,7 @@ fn transparent_plan_cache_handles_fast_paths_sweeps_walls_and_clones() {
     // 1. Empty & all-Fixed fast paths.
     let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     assert!(g.stratify().expect("empty stratify").is_empty());
-    assert!(
-        g.resolve_optimistic()
-            .expect("empty resolve")
-            .strata
-            .is_empty()
-    );
+    assert!(g.resolve_optimistic().expect("empty resolve").is_empty());
 
     let offer = g.add_promise(Promise::fixed("a", Polarity::Plus, ["b"], 42u32));
     assert_eq!(
@@ -540,7 +537,10 @@ fn transparent_plan_cache_handles_fast_paths_sweeps_walls_and_clones() {
     assert_eq!(cold_opt.get(offer), Some(&42u32));
     assert_eq!(cold_opt.get(accept), Some(&43u32));
     assert_eq!(warm_opt.get(accept), Some(&43u32));
-    assert_eq!(warm_opt.strata, cold_opt.strata);
+    assert_eq!(
+        warm_opt.strata().collect::<Vec<_>>(),
+        cold_opt.strata().collect::<Vec<_>>()
+    );
     assert_eq!(
         warm_opt.by_agent(&"b").collect::<Vec<_>>(),
         vec![accept.id()]
@@ -572,13 +572,13 @@ fn transparent_plan_cache_handles_fast_paths_sweeps_walls_and_clones() {
     let walled = g.resolve_optimistic().expect("resolve after opaque wall");
     assert_eq!(walled.get(accept), None);
     assert_eq!(g.dependencies_of(accept), Vec::<baugr::PromiseId>::new());
-    assert_eq!(walled.strata.get(&accept.id()), Some(&0));
+    assert_eq!(walled.stratum(accept), Some(0));
 
     // Removing the opaque wall restores dependency & stratum 1.
     g.set_opaque("vault", false);
     let unwalled = g.resolve_optimistic().expect("resolve after unwall");
     assert_eq!(unwalled.get(accept), Some(&43u32));
-    assert_eq!(unwalled.strata.get(&accept.id()), Some(&1));
+    assert_eq!(unwalled.stratum(accept), Some(1));
 }
 
 #[test]
@@ -712,19 +712,22 @@ fn sst_causal_cache_invalidates_and_memoized_chamber_map_matches_chamber_of() {
             .contains("t1")
     );
 
-    // Deep nested mixed transparent/opaque containment: `chamber_map()` must match `chamber_of()`.
-    let mut g: PromiseGraph<usize, bool> = PromiseGraph::new();
-    for i in 0..16 {
-        g.add_agent(i);
-    }
-    for i in 1usize..16 {
-        g.contain(i.saturating_sub(1), i).expect("chain contain");
-    }
-    g.set_opaque(2, true);
-    g.set_opaque(7, true);
-    g.set_opaque(12, true);
-    let cmap = g.chamber_map();
-    for i in 0..16 {
-        assert_eq!(cmap.get(&i).and_then(|o| o.as_ref()), g.chamber_of(&i));
+    // Deep nested mixed transparent/opaque containment: `chamber_map()` must match `chamber_of()`
+    // across both the small-graph fast path (<= 32) and the dense memoized O(|A|) path (> 32).
+    for n_agents in [16usize, 48usize] {
+        let mut g: PromiseGraph<usize, bool> = PromiseGraph::new();
+        for i in 0..n_agents {
+            g.add_agent(i);
+        }
+        for i in 1..n_agents {
+            g.contain(i.saturating_sub(1), i).expect("chain contain");
+        }
+        for op in (2..n_agents).step_by(5) {
+            g.set_opaque(op, true);
+        }
+        let cmap = g.chamber_map();
+        for i in 0..n_agents {
+            assert_eq!(cmap.get(&i).and_then(|o| o.as_ref()), g.chamber_of(&i));
+        }
     }
 }

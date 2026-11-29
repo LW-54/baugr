@@ -141,26 +141,34 @@ impl<A: Ord + Clone> Containment<A> {
     /// Precomputes the nearest strict opaque ancestor for every registered agent in $O(|A|)$
     /// via memoized parent walks over dense integer indices.
     pub fn chamber_map(&self) -> BTreeMap<A, Option<A>> {
-        const NO_CHAMBER: u32 = u32::MAX;
-        const UNVISITED: u32 = u32::MAX ^ 1;
+        const OPAQUE_BIT: u32 = 1u32 << 31;
+        const PARENT_MASK: u32 = OPAQUE_BIT ^ u32::MAX;
+        const NO_CHAMBER: u32 = PARENT_MASK;
+        const UNVISITED: u32 = PARENT_MASK ^ 1;
 
         if self.opaque.is_empty() || self.parent.is_empty() {
             return self.agents.iter().map(|a| (a.clone(), None)).collect();
         }
+        if self.agents.len() <= 32 {
+            return self
+                .agents
+                .iter()
+                .map(|a| (a.clone(), self.chamber_of(a).cloned()))
+                .collect();
+        }
 
         let agents: Vec<&A> = self.agents.iter().collect();
         let n = agents.len();
-        let mut is_opaque = vec![false; n];
+        let mut parent_flags = vec![NO_CHAMBER; n];
         let mut op_lo = 0usize;
         for op in &self.opaque {
             if let Some(id) = gallop_agent(&agents, &mut op_lo, op)
-                && let Some(slot) = is_opaque.get_mut(to_usize(id))
+                && let Some(slot) = parent_flags.get_mut(to_usize(id))
             {
-                *slot = true;
+                *slot |= OPAQUE_BIT;
             }
         }
 
-        let mut parent_idx = vec![NO_CHAMBER; n];
         let mut child_lo = 0usize;
         let mut last_parent: Option<(&A, Option<u32>)> = None;
         for (child, par) in &self.parent {
@@ -173,9 +181,9 @@ impl<A: Ord + Clone> Containment<A> {
                 }
             };
             if let (Some(c_id), Some(p_id)) = (gallop_agent(&agents, &mut child_lo, child), p_id)
-                && let Some(slot) = parent_idx.get_mut(to_usize(c_id))
+                && let Some(slot) = parent_flags.get_mut(to_usize(c_id))
             {
-                *slot = p_id;
+                *slot = (*slot & OPAQUE_BIT) | (p_id & PARENT_MASK);
             }
         }
 
@@ -192,13 +200,13 @@ impl<A: Ord + Clone> Containment<A> {
                     break;
                 }
                 stack.push(c_i);
-                cur = parent_idx.get(c_i).copied().unwrap_or(NO_CHAMBER);
+                cur = parent_flags.get(c_i).copied().unwrap_or(NO_CHAMBER) & PARENT_MASK;
             }
             let mut ch = if cur == NO_CHAMBER {
                 NO_CHAMBER
             } else {
                 let c_i = to_usize(cur);
-                if is_opaque.get(c_i).copied().unwrap_or(false) {
+                if (parent_flags.get(c_i).copied().unwrap_or(0) & OPAQUE_BIT) != 0 {
                     cur
                 } else {
                     memo.get(c_i).copied().unwrap_or(NO_CHAMBER)
@@ -208,7 +216,7 @@ impl<A: Ord + Clone> Containment<A> {
                 if let Some(slot) = memo.get_mut(node) {
                     *slot = ch;
                 }
-                if is_opaque.get(node).copied().unwrap_or(false) {
+                if (parent_flags.get(node).copied().unwrap_or(0) & OPAQUE_BIT) != 0 {
                     ch = to_u32(node);
                 }
             }

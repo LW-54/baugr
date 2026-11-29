@@ -23,5 +23,5 @@ cargo test                     # unit, domain, purity, property tests & doctests
 cargo doc --no-deps --open     # local API reference
 just lean                      # Lean 4 build + 0-sorryAx audit (27 theorems)
 just drt                       # 500-case non-boolean Rust ↔ Lean oracle DRT
-nix flake check -L             # full hermetic verification suite (8 checks)
+nix flake check -L             # full hermetic verification suite (9 checks)
 ```
