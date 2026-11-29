@@ -257,18 +257,34 @@ impl<N: Ord + Clone> SstGraph<N> {
     /// # Errors
     /// Returns [`SstError::KindConflict`] if `id` is already registered with a different [`NodeKind`].
     pub fn add_node(&mut self, id: N, kind: NodeKind) -> Result<(), SstError<N>> {
-        if let Some(&existing) = self.nodes.get(&id) {
-            if existing != kind {
-                return Err(SstError::KindConflict {
-                    node: id,
-                    existing,
-                    attempted: kind,
-                });
+        match self.nodes.entry(id) {
+            alloc::collections::btree_map::Entry::Occupied(occ) => {
+                let existing = *occ.get();
+                if existing != kind {
+                    return Err(SstError::KindConflict {
+                        node: occ.key().clone(),
+                        existing,
+                        attempted: kind,
+                    });
+                }
             }
-            return Ok(());
+            alloc::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(kind);
+            }
         }
-        self.nodes.insert(id, kind);
         Ok(())
+    }
+
+    /// Internal unchecked node insertion for formally verified functors (`project_sst`).
+    #[inline]
+    pub(crate) fn add_node_unchecked(&mut self, id: N, kind: NodeKind) {
+        self.nodes.insert(id, kind);
+    }
+
+    /// Internal unchecked edge insertion for formally verified functors (`project_sst`).
+    #[inline]
+    pub(crate) fn add_edge_unchecked(&mut self, src: N, kind: LinkKind, dst: N) {
+        self.edges.insert(SstEdge { src, kind, dst });
     }
 
     /// Returns the map of registered nodes and their meta-types.

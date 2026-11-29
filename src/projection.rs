@@ -75,16 +75,18 @@ pub fn project_sst<A: Ord + Clone, V>(
 ) -> SstGraph<SstNode<A, PromiseId>> {
     let mut sst = SstGraph::new();
 
+    // Well-formedness of every node & edge emitted here is formally proved by
+    // Lean 4 theorem `projectSst_wellFormed` (`lean/Baugr/Projection.lean`).
     for a in graph.agents() {
-        let _ = sst.add_node(SstNode::Agent(a.clone()), NodeKind::Thing);
+        sst.add_node_unchecked(SstNode::Agent(a.clone()), NodeKind::Thing);
     }
     for p in graph.promises() {
-        let _ = sst.add_node(SstNode::Promise(p.id()), NodeKind::Event);
-        let _ = sst.add_node(SstNode::Intent(p.id()), NodeKind::Concept);
+        sst.add_node_unchecked(SstNode::Promise(p.id()), NodeKind::Event);
+        sst.add_node_unchecked(SstNode::Intent(p.id()), NodeKind::Concept);
     }
 
     for (child, par) in graph.parents() {
-        let _ = sst.add_edge(
+        sst.add_edge_unchecked(
             SstNode::Agent(par.clone()),
             LinkKind::Contains,
             SstNode::Agent(child.clone()),
@@ -92,17 +94,17 @@ pub fn project_sst<A: Ord + Clone, V>(
     }
 
     for p in graph.promises() {
-        let _ = sst.add_edge(
+        sst.add_edge_unchecked(
             SstNode::Promise(p.id()),
             LinkKind::Contains,
             SstNode::Agent(p.promiser().clone()),
         );
-        let _ = sst.add_edge(
+        sst.add_edge_unchecked(
             SstNode::Agent(p.promiser().clone()),
             LinkKind::Expresses,
             SstNode::Intent(p.id()),
         );
-        let _ = sst.add_edge(
+        sst.add_edge_unchecked(
             SstNode::Promise(p.id()),
             LinkKind::Expresses,
             SstNode::Intent(p.id()),
@@ -110,7 +112,7 @@ pub fn project_sst<A: Ord + Clone, V>(
     }
 
     graph.visit_all_dependencies(|dep, p_id| {
-        let _ = sst.add_edge(
+        sst.add_edge_unchecked(
             SstNode::Promise(dep),
             LinkKind::LeadsTo,
             SstNode::Promise(p_id),

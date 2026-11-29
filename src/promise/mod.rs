@@ -292,7 +292,8 @@ struct ErasedPromise<A, V> {
     promiser: A,
     polarity: Polarity,
     target: BTreeSet<A>,
-    scope: BTreeSet<A>,
+    /// `None` means visibility `scope` equals `target` (the default); `Some(s)` is an explicit override.
+    scope: Option<BTreeSet<A>>,
     body_type_id: TypeId,
     behavior: Behavior<A, V>,
 }
@@ -318,12 +319,20 @@ impl<A: fmt::Debug, V> fmt::Debug for ErasedPromise<A, V> {
             .field("promiser", &self.promiser)
             .field("polarity", &self.polarity)
             .field("target", &self.target)
-            .field("scope", &self.scope)
+            .field("scope", self.effective_scope())
             .finish_non_exhaustive()
     }
 }
 
 impl<A, V> ErasedPromise<A, V> {
+    #[inline]
+    const fn effective_scope(&self) -> &BTreeSet<A> {
+        match &self.scope {
+            Some(s) => s,
+            None => &self.target,
+        }
+    }
+
     #[inline]
     const fn as_ref(&self) -> PromiseRef<'_, A> {
         PromiseRef {
@@ -331,7 +340,7 @@ impl<A, V> ErasedPromise<A, V> {
             promiser: &self.promiser,
             polarity: self.polarity,
             target: &self.target,
-            scope: &self.scope,
+            scope: self.effective_scope(),
             body_type_id: self.body_type_id,
         }
     }
@@ -398,14 +407,13 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
         I: IntoIterator<Item = A>,
     {
         let target: BTreeSet<A> = target.into_iter().collect();
-        let scope = target.clone();
         Self {
             inner: ErasedPromise {
                 id: PromiseId::fresh(),
                 promiser,
                 polarity,
                 target,
-                scope,
+                scope: None,
                 body_type_id: TypeId::of::<B>(),
                 behavior: Behavior::Fixed(Arc::new(move || Box::new(body.clone()))),
             },
@@ -428,14 +436,13 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
         E: Fn(&[Observed<'_, A, V>]) -> Option<B> + Send + Sync + 'static,
     {
         let target: BTreeSet<A> = target.into_iter().collect();
-        let scope = target.clone();
         Self {
             inner: ErasedPromise {
                 id: PromiseId::fresh(),
                 promiser,
                 polarity,
                 target,
-                scope,
+                scope: None,
                 body_type_id: TypeId::of::<B>(),
                 behavior: Behavior::Computed {
                     observes: Arc::new(observes),
@@ -455,7 +462,7 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     where
         A: Ord,
     {
-        self.inner.scope = scope.into_iter().collect();
+        self.inner.scope = Some(scope.into_iter().collect());
         self
     }
 
@@ -496,7 +503,7 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// Returns the visibility scope `σ` (who can observe this promise).
     #[must_use]
     pub const fn scope(&self) -> &BTreeSet<A> {
-        &self.inner.scope
+        self.inner.effective_scope()
     }
 }
 
@@ -554,8 +561,9 @@ pub enum Diagnostic<A, P> {
 
 /// Resolved state of a [`PromiseGraph`] under a subjective observer-local assessment `α`.
 pub struct Resolved<A> {
-    bodies: BTreeMap<PromiseId, Option<Box<dyn Any + Send + Sync>>>,
-    owners: BTreeMap<PromiseId, A>,
+    ids: Vec<PromiseId>,
+    bodies: Vec<Option<Box<dyn Any + Send + Sync>>>,
+    owners: Vec<A>,
     /// Assigned topological stratum rank per promise (`0` for root promises).
     pub strata: BTreeMap<PromiseId, usize>,
 }
@@ -563,8 +571,9 @@ pub struct Resolved<A> {
 impl<A: fmt::Debug> fmt::Debug for Resolved<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let active: BTreeMap<PromiseId, bool> = self
-            .bodies
+            .ids
             .iter()
+            .zip(&self.bodies)
             .map(|(id, body)| (*id, body.is_some()))
             .collect();
         f.debug_struct("Resolved")
@@ -576,31 +585,40 @@ impl<A: fmt::Debug> fmt::Debug for Resolved<A> {
 
 impl<A: Eq> Resolved<A> {
     /// Returns the strongly typed resolved body of `handle` if it evaluated to `Some(body)`.
+    #[inline]
     #[must_use]
     pub fn get<B: 'static>(&self, handle: PromiseHandle<B>) -> Option<&B> {
         self.get_by_id(handle.id)
     }
 
     /// Returns the resolved body of `id` downcast to `B` if active and of type `B`.
+    #[inline]
     #[must_use]
     pub fn get_by_id<B: 'static>(&self, id: PromiseId) -> Option<&B> {
+        let idx = self.ids.binary_search(&id).ok()?;
         self.bodies
-            .get(&id)
+            .get(idx)
             .and_then(Option::as_deref)
             .and_then(|b| b.downcast_ref::<B>())
     }
 
     /// Returns `true` if `promise` resolved to an active body (`Some(_)`).
+    #[inline]
     #[must_use]
     pub fn is_active(&self, promise: impl Into<PromiseId>) -> bool {
         let id = promise.into();
-        self.bodies.get(&id).is_some_and(Option::is_some)
+        self.ids
+            .binary_search(&id)
+            .ok()
+            .and_then(|idx| self.bodies.get(idx))
+            .is_some_and(Option::is_some)
     }
 
     /// Iterates over all promise IDs owned by `agent`.
     pub fn by_agent<'a>(&'a self, agent: &'a A) -> impl Iterator<Item = PromiseId> + 'a {
-        self.owners
+        self.ids
             .iter()
+            .zip(&self.owners)
             .filter(move |(_, owner)| *owner == agent)
             .map(|(id, _)| *id)
     }
@@ -793,7 +811,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     pub fn in_scope(&self, observer: &A, promise: impl Into<PromiseId>) -> bool {
         self.promises
             .get(&promise.into())
-            .is_some_and(|p| &p.promiser == observer || p.scope.contains(observer))
+            .is_some_and(|p| &p.promiser == observer || p.effective_scope().contains(observer))
     }
 
     /// Uniform epistemic visibility rule (`canObserve`): `observer` can observe and assess
@@ -802,7 +820,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     #[must_use]
     pub fn can_observe(&self, observer: &A, promise: impl Into<PromiseId>) -> bool {
         self.promises.get(&promise.into()).is_some_and(|p| {
-            (&p.promiser == observer || p.scope.contains(observer))
+            (&p.promiser == observer || p.effective_scope().contains(observer))
                 && self.containment.no_opaque_wall(observer, &p.promiser)
         })
     }
@@ -832,9 +850,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             return true;
         }
         if p.polarity != d.polarity && p.target.contains(b) && d.target.contains(a) {
-            return d.scope.contains(a) && self.containment.no_opaque_wall(a, b);
+            return d.scope.as_ref().is_none_or(|s| s.contains(a))
+                && self.containment.no_opaque_wall(a, b);
         }
-        d.scope.contains(a)
+        d.effective_scope().contains(a)
             && self.containment.no_opaque_wall(a, b)
             && self.containment.is_strict_ancestor(a, b)
     }
@@ -865,13 +884,13 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         }
         // Fast bilateral path: keep L1-hot `p.target` & 1-byte `polarity` ahead of cold `d.*` trees.
         if p.polarity != d.polarity && p.target.contains(b) && d.target.contains(a) {
-            return d.scope.contains(a)
+            return d.scope.as_ref().is_none_or(|s| s.contains(a))
                 && Containment::no_opaque_wall_with_cached(&ctx.chambers, a, ca, b);
         }
         // Superagent interior emergence (`a ≺⁺ b`): filter by cheap `d.scope` & O(1) chamber
         // BEFORE walking the containment forest in `is_strict_ancestor`.
         a_is_super
-            && d.scope.contains(a)
+            && d.effective_scope().contains(a)
             && Containment::no_opaque_wall_with_cached(&ctx.chambers, a, ca, b)
             && self.containment.is_strict_ancestor(a, b)
     }
@@ -964,7 +983,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         agent: t.clone(),
                     });
                 }
-                if t != promiser && !p.scope.contains(t) {
+                if let Some(explicit_scope) = &p.scope
+                    && t != promiser
+                    && !explicit_scope.contains(t)
+                {
                     out.push(Diagnostic::TargetOutsideScope {
                         promise: p.id,
                         target: t.clone(),
@@ -977,12 +999,14 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                     });
                 }
             }
-            for s in &p.scope {
-                if !p.target.contains(s) && idx.agent_id(s).is_none() {
-                    out.push(Diagnostic::UnknownAgent {
-                        promise: p.id,
-                        agent: s.clone(),
-                    });
+            if let Some(explicit_scope) = &p.scope {
+                for s in explicit_scope {
+                    if !p.target.contains(s) && idx.agent_id(s).is_none() {
+                        out.push(Diagnostic::UnknownAgent {
+                            promise: p.id,
+                            agent: s.clone(),
+                        });
+                    }
                 }
             }
 
@@ -1006,11 +1030,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                     continue;
                 }
                 for t in &p.target {
-                    let t_id = idx.agent_id(t);
-                    if !idx.no_opaque_wall_opt(a_id, t_id) {
+                    if !idx.no_opaque_wall_agent(a_id, t) {
                         continue;
                     }
-                    let target_sees_dep = t == &dep.promiser || dep.scope.contains(t);
+                    let target_sees_dep = t == &dep.promiser || dep.effective_scope().contains(t);
                     if !target_sees_dep {
                         out.push(Diagnostic::IncompleteInformation {
                             promise: p.id,
@@ -1144,6 +1167,90 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         Ok(strata)
     }
 
+    #[inline]
+    fn build_observed<'a, F>(
+        index: &DenseIndex<'a, A, V>,
+        bodies_dense: &'a [Option<Box<dyn Any + Send + Sync>>],
+        promiser: &A,
+        d_idx: u32,
+        assess: &mut F,
+    ) -> Option<Observed<'a, A, V>>
+    where
+        F: FnMut(&A, PromiseRef<'_, A>) -> V,
+    {
+        let d_i = to_usize(d_idx);
+        let &dep = index.promises.get(d_i)?;
+        let body = bodies_dense.get(d_i).and_then(Option::as_deref);
+        let dep_ref = dep.as_ref();
+        let assessment = assess(promiser, dep_ref);
+        Some(Observed {
+            promise: dep_ref,
+            body,
+            assessment,
+        })
+    }
+
+    fn eval_promise<F>(
+        index: &DenseIndex<'_, A, V>,
+        bodies_dense: &[Option<Box<dyn Any + Send + Sync>>],
+        p: &ErasedPromise<A, V>,
+        dep_slice: &[u32],
+        assess: &mut F,
+    ) -> Option<Box<dyn Any + Send + Sync>>
+    where
+        F: FnMut(&A, PromiseRef<'_, A>) -> V,
+    {
+        match dep_slice {
+            [] => p.eval(&[]),
+            &[d0] => Self::build_observed(index, bodies_dense, &p.promiser, d0, assess)
+                .map_or_else(|| p.eval(&[]), |o0| p.eval(&[o0])),
+            &[d0, d1] => {
+                if let (Some(o0), Some(o1)) = (
+                    Self::build_observed(index, bodies_dense, &p.promiser, d0, assess),
+                    Self::build_observed(index, bodies_dense, &p.promiser, d1, assess),
+                ) {
+                    p.eval(&[o0, o1])
+                } else {
+                    p.eval(&[])
+                }
+            }
+            &[d0, d1, d2] => {
+                if let (Some(o0), Some(o1), Some(o2)) = (
+                    Self::build_observed(index, bodies_dense, &p.promiser, d0, assess),
+                    Self::build_observed(index, bodies_dense, &p.promiser, d1, assess),
+                    Self::build_observed(index, bodies_dense, &p.promiser, d2, assess),
+                ) {
+                    p.eval(&[o0, o1, o2])
+                } else {
+                    p.eval(&[])
+                }
+            }
+            &[d0, d1, d2, d3] => {
+                if let (Some(o0), Some(o1), Some(o2), Some(o3)) = (
+                    Self::build_observed(index, bodies_dense, &p.promiser, d0, assess),
+                    Self::build_observed(index, bodies_dense, &p.promiser, d1, assess),
+                    Self::build_observed(index, bodies_dense, &p.promiser, d2, assess),
+                    Self::build_observed(index, bodies_dense, &p.promiser, d3, assess),
+                ) {
+                    p.eval(&[o0, o1, o2, o3])
+                } else {
+                    p.eval(&[])
+                }
+            }
+            many => {
+                let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
+                for &d_idx in many {
+                    if let Some(obs) =
+                        Self::build_observed(index, bodies_dense, &p.promiser, d_idx, assess)
+                    {
+                        obs_slice.push(obs);
+                    }
+                }
+                p.eval(&obs_slice)
+            }
+        }
+    }
+
     /// Evaluates the entire promise graph in a single topological pass under the
     /// subjective observer-local assessment `assess(observer, promise) -> V`.
     ///
@@ -1155,83 +1262,73 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     {
         let DenseStratification { index, ranks, deps } = self.stratify_dense(true)?;
         let n = index.promises.len();
-
-        let max_rank = ranks.iter().copied().max().unwrap_or(0);
-        let mut by_stratum: Vec<Vec<u32>> = Vec::new();
-        if n > 0 {
-            by_stratum.resize_with(max_rank.saturating_add(1), Vec::new);
-            for (p_i, &rank) in ranks.iter().enumerate() {
-                if let Some(bucket) = by_stratum.get_mut(rank) {
-                    bucket.push(to_u32(p_i));
-                }
-            }
-        }
+        let order = stratum_order(&ranks);
 
         let mut bodies_dense: Vec<Option<Box<dyn Any + Send + Sync>>> = Vec::with_capacity(n);
         bodies_dense.resize_with(n, || None);
 
-        for bucket in &by_stratum {
-            for &p_u32 in bucket {
-                let p_i = to_usize(p_u32);
-                let Some(&p) = index.promises.get(p_i) else {
-                    continue;
-                };
-                let dep_slice = deps.slice(p_u32);
-                let result = match dep_slice {
-                    [] => p.eval(&[]),
-                    &[d_idx] => {
-                        if let Some(&dep) = index.promises.get(to_usize(d_idx)) {
-                            let body = bodies_dense.get(to_usize(d_idx)).and_then(Option::as_deref);
-                            let val = assess(&p.promiser, dep.as_ref());
-                            let obs = Observed {
-                                promise: dep.as_ref(),
-                                body,
-                                assessment: val,
-                            };
-                            p.eval(core::slice::from_ref(&obs))
-                        } else {
-                            p.eval(&[])
-                        }
-                    }
-                    many => {
-                        let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
-                        for &d_idx in many {
-                            let d_i = to_usize(d_idx);
-                            let Some(&dep) = index.promises.get(d_i) else {
-                                continue;
-                            };
-                            let body = bodies_dense.get(d_i).and_then(Option::as_deref);
-                            let val = assess(&p.promiser, dep.as_ref());
-                            obs_slice.push(Observed {
-                                promise: dep.as_ref(),
-                                body,
-                                assessment: val,
-                            });
-                        }
-                        p.eval(&obs_slice)
-                    }
-                };
-                if let Some(slot) = bodies_dense.get_mut(p_i) {
-                    *slot = result;
-                }
+        for p_u32 in order {
+            let p_i = to_usize(p_u32);
+            let Some(&p) = index.promises.get(p_i) else {
+                continue;
+            };
+            let result =
+                Self::eval_promise(&index, &bodies_dense, p, deps.slice(p_u32), &mut assess);
+            if let Some(slot) = bodies_dense.get_mut(p_i) {
+                *slot = result;
             }
         }
 
-        let mut bodies = BTreeMap::new();
-        let mut owners = BTreeMap::new();
+        let mut ids = Vec::with_capacity(n);
+        let mut owners = Vec::with_capacity(n);
         let mut strata = BTreeMap::new();
-        for ((&p, body), &rank) in index.promises.iter().zip(bodies_dense).zip(&ranks) {
-            bodies.insert(p.id, body);
-            owners.insert(p.id, p.promiser.clone());
+        for (&p, &rank) in index.promises.iter().zip(&ranks) {
+            ids.push(p.id);
+            owners.push(p.promiser.clone());
             strata.insert(p.id, rank);
         }
 
         Ok(Resolved {
-            bodies,
+            ids,
+            bodies: bodies_dense,
             owners,
             strata,
         })
     }
+}
+
+/// Stable counting sort producing promise indices grouped by ascending stratum rank
+/// (and ascending `PromiseId` within each stratum) using at most two flat allocations.
+fn stratum_order(ranks: &[usize]) -> Vec<u32> {
+    let n = ranks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let max_rank = ranks.iter().copied().max().unwrap_or(0);
+    if max_rank == 0 {
+        return (0..n).map(to_u32).collect();
+    }
+    let mut offsets = vec![0usize; max_rank.saturating_add(2)];
+    for &r in ranks {
+        if let Some(slot) = offsets.get_mut(r.saturating_add(1)) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut running = 0usize;
+    for slot in &mut offsets {
+        running = running.saturating_add(*slot);
+        *slot = running;
+    }
+    let mut order = vec![0u32; n];
+    for (p_i, &r) in ranks.iter().enumerate() {
+        if let Some(pos) = offsets.get_mut(r) {
+            if let Some(dst) = order.get_mut(*pos) {
+                *dst = to_u32(p_i);
+            }
+            *pos = pos.saturating_add(1);
+        }
+    }
+    order
 }
 
 impl<A: Ord + Clone> PromiseGraph<A, bool> {

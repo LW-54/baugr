@@ -4,14 +4,17 @@
 //! Pure internal acceleration layer preserving bit-for-bit identical semantics to the
 //! Lean 4 specification (`lean/Baugr/Promise.lean`).
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use super::containment::Containment;
 use super::{Behavior, ErasedPromise, Polarity, PromiseId};
 
 const NONE_U32: u32 = u32::MAX;
+const FLAG_IS_PLUS: u8 = 1 << 0;
+const FLAG_EXPLICIT_SCOPE: u8 = 1 << 1;
 
 #[inline]
 pub(super) fn to_usize(x: u32) -> usize {
@@ -57,15 +60,21 @@ impl Csr {
             running = running.saturating_add(*slot);
             *slot = running;
         }
-        let mut cursor = offsets.clone();
         let mut data = vec![0u32; pairs.len()];
         for &(b, item) in pairs {
-            if let Some(pos) = cursor.get_mut(to_usize(b)) {
+            let b_i = to_usize(b);
+            if b_i < num_buckets
+                && let Some(pos) = offsets.get_mut(b_i)
+            {
                 if let Some(dst) = data.get_mut(*pos) {
                     *dst = item;
                 }
                 *pos = pos.saturating_add(1);
             }
+        }
+        offsets.rotate_right(1);
+        if let Some(first) = offsets.first_mut() {
+            *first = 0;
         }
         Self { offsets, data }
     }
@@ -91,6 +100,80 @@ fn slice_contains_u32(slice: &[u32], needle: u32) -> bool {
     }
 }
 
+/// Exponential (galloping) lookup for strictly ascending keys in sorted `agents`,
+/// advancing `*lo`. Hits in 1 comparison on consecutive keys and takes $O(1 + \log d)$
+/// comparisons when the index gap is $d$.
+#[inline]
+fn gallop_agent<A: Ord>(agents: &[&A], lo: &mut usize, key: &A) -> Option<u32> {
+    let base = *lo;
+    let tail = agents.get(base..)?;
+    let &first = tail.first()?;
+    match first.cmp(key) {
+        Ordering::Equal => {
+            *lo = base.saturating_add(1);
+            return Some(to_u32(base));
+        }
+        Ordering::Greater => return None,
+        Ordering::Less => {}
+    }
+    let len = tail.len();
+    let mut prev = 1usize;
+    let mut hi = 1usize;
+    while hi < len {
+        match tail.get(hi).map(|&a| a.cmp(key)) {
+            Some(Ordering::Equal) => {
+                let found = base.saturating_add(hi);
+                *lo = found.saturating_add(1);
+                return Some(to_u32(found));
+            }
+            Some(Ordering::Greater) | None => break,
+            Some(Ordering::Less) => {
+                prev = hi.saturating_add(1);
+                hi = hi.saturating_mul(2).saturating_add(1);
+            }
+        }
+    }
+    let end = hi.min(len);
+    let sub = tail.get(prev..end)?;
+    match sub.binary_search(&key) {
+        Ok(rel) => {
+            let found = base.saturating_add(prev).saturating_add(rel);
+            *lo = found.saturating_add(1);
+            Some(to_u32(found))
+        }
+        Err(rel) => {
+            *lo = base.saturating_add(prev).saturating_add(rel);
+            None
+        }
+    }
+}
+
+/// Interns every element of sorted `set` present in sorted `agents`, passing its dense
+/// `u32` ID to `emit`. Uses direct binary search for the first element (optimal for
+/// 1-element sets and distant offsets) and exponential galloping for subsequent elements.
+#[inline]
+fn for_each_interned<A: Ord, F>(agents: &[&A], set: &BTreeSet<A>, mut emit: F)
+where
+    F: FnMut(u32),
+{
+    let mut iter = set.iter();
+    let Some(first) = iter.next() else {
+        return;
+    };
+    let mut lo = match agents.binary_search(&first) {
+        Ok(idx) => {
+            emit(to_u32(idx));
+            idx.saturating_add(1)
+        }
+        Err(idx) => idx,
+    };
+    for elem in iter {
+        if let Some(id) = gallop_agent(agents, &mut lo, elem) {
+            emit(id);
+        }
+    }
+}
+
 struct ContainmentTour {
     has_opaque: bool,
     has_containment: bool,
@@ -100,25 +183,45 @@ struct ContainmentTour {
 }
 
 fn build_containment_tour<A: Ord>(containment: &Containment<A>, agents: &[&A]) -> ContainmentTour {
-    let n_agents = agents.len();
-    let agent_id = |a: &A| -> Option<u32> { agents.binary_search(&a).ok().map(to_u32) };
+    if containment.parent.is_empty() {
+        return ContainmentTour {
+            has_opaque: false,
+            has_containment: false,
+            chamber: Vec::new(),
+            tin: Vec::new(),
+            tout: Vec::new(),
+        };
+    }
 
+    let n_agents = agents.len();
     let has_opaque = !containment.opaque.is_empty();
-    let mut is_opaque = vec![false; n_agents];
+    let mut is_opaque = if has_opaque {
+        vec![false; n_agents]
+    } else {
+        Vec::new()
+    };
     if has_opaque {
-        for a in &containment.opaque {
-            if let Some(id) = agent_id(a)
-                && let Some(slot) = is_opaque.get_mut(to_usize(id))
-            {
+        for_each_interned(agents, &containment.opaque, |id| {
+            if let Some(slot) = is_opaque.get_mut(to_usize(id)) {
                 *slot = true;
             }
-        }
+        });
     }
 
     let mut parent_idx = vec![NONE_U32; n_agents];
     let mut child_pairs: Vec<(u32, u32)> = Vec::with_capacity(containment.parent.len());
+    let mut child_lo = 0usize;
+    let mut last_parent: Option<(&A, Option<u32>)> = None;
     for (child, par) in &containment.parent {
-        if let (Some(c_id), Some(p_id)) = (agent_id(child), agent_id(par)) {
+        let p_id = match last_parent {
+            Some((prev, cached)) if prev == par => cached,
+            _ => {
+                let id = agents.binary_search(&par).ok().map(to_u32);
+                last_parent = Some((par, id));
+                id
+            }
+        };
+        if let (Some(c_id), Some(p_id)) = (gallop_agent(agents, &mut child_lo, child), p_id) {
             if let Some(slot) = parent_idx.get_mut(to_usize(c_id)) {
                 *slot = p_id;
             }
@@ -126,10 +229,23 @@ fn build_containment_tour<A: Ord>(containment: &Containment<A>, agents: &[&A]) -
         }
     }
     let children = Csr::from_pairs(n_agents, &child_pairs);
+    run_euler_dfs(n_agents, has_opaque, &is_opaque, &parent_idx, &children)
+}
 
+fn run_euler_dfs(
+    n_agents: usize,
+    has_opaque: bool,
+    is_opaque: &[bool],
+    parent_idx: &[u32],
+    children: &Csr,
+) -> ContainmentTour {
     let mut tin = vec![0u32; n_agents];
     let mut tout = vec![0u32; n_agents];
-    let mut chamber = vec![NONE_U32; n_agents];
+    let mut chamber = if has_opaque {
+        vec![NONE_U32; n_agents]
+    } else {
+        Vec::new()
+    };
     let mut timer = 0u32;
     let mut stack: Vec<(u32, usize, u32)> = Vec::new();
 
@@ -166,7 +282,7 @@ fn build_containment_tour<A: Ord>(containment: &Containment<A>, agents: &[&A]) -
                     *slot = timer;
                 }
                 timer = timer.saturating_add(1);
-                if let Some(slot) = chamber.get_mut(c_idx) {
+                if has_opaque && let Some(slot) = chamber.get_mut(c_idx) {
                     *slot = inherited;
                 }
                 let next_ch = if has_opaque && is_opaque.get(c_idx).copied().unwrap_or(false) {
@@ -187,7 +303,7 @@ fn build_containment_tour<A: Ord>(containment: &Containment<A>, agents: &[&A]) -
 
     ContainmentTour {
         has_opaque,
-        has_containment: !containment.parent.is_empty(),
+        has_containment: true,
         chamber,
         tin,
         tout,
@@ -205,8 +321,9 @@ pub(super) struct DenseIndex<'a, A, V> {
     pub(super) agents: Vec<&'a A>,
     pub(super) promises: Vec<&'a ErasedPromise<A, V>>,
     pub(super) promiser: Vec<u32>,
-    is_plus: Vec<bool>,
-    has_opaque: bool,
+    flags: Vec<u8>,
+    pub(super) has_opaque: bool,
+    has_containment: bool,
     chamber: Vec<u32>,
     tin: Vec<u32>,
     tout: Vec<u32>,
@@ -251,10 +368,39 @@ impl DiscoveryBuffers {
             target_offsets,
             target_data: Vec::with_capacity(cap),
             scope_offsets,
-            scope_data: Vec::with_capacity(cap),
+            scope_data: Vec::new(),
             tgt_plus: Vec::with_capacity(cap),
             tgt_minus: Vec::with_capacity(cap),
             interior: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record_interior(
+        interior: &mut Vec<(u32, u32)>,
+        tour: &ContainmentTour,
+        a: u32,
+        a_tin: u32,
+        a_ch: u32,
+        s_id: u32,
+        p_idx: u32,
+    ) {
+        if s_id == a {
+            return;
+        }
+        let s_idx = to_usize(s_id);
+        let s_tin = tour.tin.get(s_idx).copied().unwrap_or(0);
+        let s_tout = tour.tout.get(s_idx).copied().unwrap_or(0);
+        if s_tin < a_tin && a_tin < s_tout {
+            let no_wall = if tour.has_opaque {
+                let s_ch = tour.chamber.get(s_idx).copied().unwrap_or(NONE_U32);
+                s_ch == a_ch || s_ch == a || a_ch == s_id
+            } else {
+                true
+            };
+            if no_wall {
+                interior.push((s_id, p_idx));
+            }
         }
     }
 
@@ -267,35 +413,42 @@ impl DiscoveryBuffers {
         agents: &[&A],
         tour: &ContainmentTour,
     ) {
-        let agent_id = |x: &A| -> Option<u32> { agents.binary_search(&x).ok().map(to_u32) };
-        for t in &p.target {
-            if let Some(t_id) = agent_id(t) {
-                self.target_data.push(t_id);
-                if plus {
-                    self.tgt_plus.push((t_id, p_idx));
-                } else {
-                    self.tgt_minus.push((t_id, p_idx));
-                }
+        let target_start = self.target_data.len();
+        for_each_interned(agents, &p.target, |t_id| {
+            self.target_data.push(t_id);
+            if plus {
+                self.tgt_plus.push((t_id, p_idx));
+            } else {
+                self.tgt_minus.push((t_id, p_idx));
             }
-        }
-        self.target_offsets.push(self.target_data.len());
+        });
+        let target_end = self.target_data.len();
+        self.target_offsets.push(target_end);
 
-        let a_tin = tour.tin.get(to_usize(a)).copied().unwrap_or(0);
-        let a_ch = tour.chamber.get(to_usize(a)).copied().unwrap_or(NONE_U32);
-        for s in &p.scope {
-            if let Some(s_id) = agent_id(s) {
+        let a_tin = if tour.has_containment {
+            tour.tin.get(to_usize(a)).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let a_ch = if tour.has_opaque {
+            tour.chamber.get(to_usize(a)).copied().unwrap_or(NONE_U32)
+        } else {
+            NONE_U32
+        };
+
+        if let Some(explicit_scope) = &p.scope {
+            for_each_interned(agents, explicit_scope, |s_id| {
                 self.scope_data.push(s_id);
-                if tour.has_containment && s_id != a {
-                    let s_idx = to_usize(s_id);
-                    let s_tin = tour.tin.get(s_idx).copied().unwrap_or(0);
-                    let s_tout = tour.tout.get(s_idx).copied().unwrap_or(0);
-                    if s_tin < a_tin && a_tin < s_tout {
-                        let s_ch = tour.chamber.get(s_idx).copied().unwrap_or(NONE_U32);
-                        let no_wall = !tour.has_opaque || s_ch == a_ch || s_ch == a || a_ch == s_id;
-                        if no_wall {
-                            self.interior.push((s_id, p_idx));
-                        }
-                    }
+                if tour.has_containment {
+                    Self::record_interior(&mut self.interior, tour, a, a_tin, a_ch, s_id, p_idx);
+                }
+            });
+        } else if tour.has_containment {
+            // Default `scope == target`: reuse the just-interned `target_data` IDs with
+            // zero duplicate `binary_search` calls and zero `scope_data` storage.
+            if let Some(t_ids) = self.target_data.get(target_start..target_end) {
+                for &s_id in t_ids {
+                    Self::record_interior(&mut self.interior, tour, a, a_tin, a_ch, s_id, p_idx);
                 }
             }
         }
@@ -316,20 +469,32 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
 
         let tour = build_containment_tour(containment, &agents);
         let mut owner_ids = Vec::with_capacity(n_promises);
-        let mut is_plus = Vec::with_capacity(n_promises);
+        let mut flags = Vec::with_capacity(n_promises);
         let mut prom_plus_pairs: Vec<(u32, u32)> = Vec::with_capacity(n_promises);
         let mut prom_minus_pairs: Vec<(u32, u32)> = Vec::with_capacity(n_promises);
         let mut disc = DiscoveryBuffers::new(n_promises, full_discovery);
+        let mut last_promiser: Option<(&A, u32)> = None;
 
         for (p_idx_usize, &p) in promises.iter().enumerate() {
             let p_idx = to_u32(p_idx_usize);
-            let a = agents
-                .binary_search(&&p.promiser)
-                .ok()
-                .map_or(NONE_U32, to_u32);
+            let a = match last_promiser {
+                Some((prev, cached)) if prev == &p.promiser => cached,
+                _ => {
+                    let id = agents
+                        .binary_search(&&p.promiser)
+                        .ok()
+                        .map_or(NONE_U32, to_u32);
+                    last_promiser = Some((&p.promiser, id));
+                    id
+                }
+            };
             let plus = p.polarity == Polarity::Plus;
+            let mut flag = if plus { FLAG_IS_PLUS } else { 0 };
+            if p.scope.is_some() {
+                flag |= FLAG_EXPLICIT_SCOPE;
+            }
             owner_ids.push(a);
-            is_plus.push(plus);
+            flags.push(flag);
             if plus {
                 prom_plus_pairs.push((a, p_idx));
             } else {
@@ -355,8 +520,9 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
             agents,
             promises,
             promiser: owner_ids,
-            is_plus,
+            flags,
             has_opaque: tour.has_opaque,
+            has_containment: tour.has_containment,
             chamber: tour.chamber,
             tin: tour.tin,
             tout: tour.tout,
@@ -368,6 +534,16 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
             by_target_minus: Csr::from_pairs(n_agents, &disc.tgt_minus),
             interior_visible: Csr::from_pairs(n_agents, &disc.interior),
         }
+    }
+
+    #[inline]
+    fn is_plus(&self, p_idx: u32) -> bool {
+        (self.flags.get(to_usize(p_idx)).copied().unwrap_or(0) & FLAG_IS_PLUS) != 0
+    }
+
+    #[inline]
+    fn has_explicit_scope(&self, p_idx: u32) -> bool {
+        (self.flags.get(to_usize(p_idx)).copied().unwrap_or(0) & FLAG_EXPLICIT_SCOPE) != 0
     }
 
     #[inline]
@@ -397,6 +573,15 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         )
     }
 
+    /// Opaque-wall check against an arbitrary agent `&A`, skipping lookup when no opaque walls exist.
+    #[inline]
+    pub(super) fn no_opaque_wall_agent(&self, a: u32, b: &A) -> bool {
+        if !self.has_opaque {
+            return true;
+        }
+        self.no_opaque_wall_opt(a, self.agent_id(b))
+    }
+
     #[inline]
     pub(super) fn owned_into(&self, a: u32, out: &mut Vec<u32>) {
         out.clear();
@@ -409,6 +594,9 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
 
     #[inline]
     fn is_superagent(&self, a: u32) -> bool {
+        if !self.has_containment {
+            return false;
+        }
         let i = to_usize(a);
         let t_in = self.tin.get(i).copied().unwrap_or(0);
         let t_out = self.tout.get(i).copied().unwrap_or(0);
@@ -436,7 +624,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
             .get(to_usize(p_idx))
             .copied()
             .unwrap_or(NONE_U32);
-        let p_plus = self.is_plus.get(to_usize(p_idx)).copied().unwrap_or(false);
+        let p_plus = self.is_plus(p_idx);
 
         let mut try_emit = |d_idx: u32| {
             let d_u = to_usize(d_idx);
@@ -487,8 +675,10 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
                     if b == a {
                         continue;
                     }
+                    // `a ∈ d.target` already holds; default `scope == target` skips scope lookup.
                     if slice_contains_u32(p_targets, b)
-                        && slice_contains_u32(self.scopes.slice(d_idx), a)
+                        && (!self.has_explicit_scope(d_idx)
+                            || slice_contains_u32(self.scopes.slice(d_idx), a))
                         && self.no_opaque_wall(a, b)
                     {
                         try_emit(d_idx);
@@ -509,7 +699,8 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
                             continue;
                         }
                         if slice_contains_u32(self.targets.slice(d_idx), a)
-                            && slice_contains_u32(self.scopes.slice(d_idx), a)
+                            && (!self.has_explicit_scope(d_idx)
+                                || slice_contains_u32(self.scopes.slice(d_idx), a))
                         {
                             try_emit(d_idx);
                         }
