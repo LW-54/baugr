@@ -1,41 +1,116 @@
 /-
-  Baugr.Audit — Mechanical Axiom Verification Gate (27 Audited Theorems, Zero sorryAx!)
+  Baugr.Audit — Mechanical Zero-`sorryAx` Axiom Audit across EVERY Theorem in `Baugr`
 -/
 import Baugr
 
--- SST γ(3,4) & Coarse-Graining (8 theorems)
-#print axioms Baugr.LinkKind.inv_inv
-#print axioms Baugr.allowed_antisym
-#print axioms Baugr.hasEdge_inv
-#print axioms Baugr.hasEdge_wellFormed
-#print axioms Baugr.allowed_pos_trans
-#print axioms Baugr.inference_contains_expresses
-#print axioms Baugr.inference_near_expresses
-#print axioms Baugr.coarseGrain_wellFormed
+-- Baugr.Verdict
+#print axioms Baugr.Verdict.and_holds_iff
+#print axioms Baugr.Verdict.not_isHolds_iff_isViolated
+#print axioms Baugr.Independent.not_entails
 
--- Law IV: Pure F1 Stratification, Fixed-Point Exactness, Order Independence & Causal DAG (5 theorems)
-#print axioms Baugr.checkValidStratification_sound
-#print axioms Baugr.evalGraph_stable
-#print axioms Baugr.evalGraph_fixed_point
-#print axioms Baugr.stratification_independent
-#print axioms Baugr.causal_dag_no_closed_timelike_curve
+-- Baugr.Core
+#print axioms Baugr.DirKind.isOppositePromise_symm
+#print axioms Baugr.DirKind.isOppositePromise_irrefl
+#print axioms Baugr.DirKind.isOppositePromise_impose_left
+#print axioms Baugr.DirKind.isOppositePromise_impose_right
+#print axioms Baugr.DirKind.isOppositePromise_both_promise
+#print axioms Baugr.Directional.mapId_id
+#print axioms Baugr.Directional.mapId_comp
+#print axioms Baugr.Directional.mapId_preserves_selfScoped
+#print axioms Baugr.Directional.mapId_preserves_cooperativeScope
+#print axioms Baugr.Directional.cooperativeScope_implies_selfScoped
+#print axioms Baugr.Directional.cooperativeScope_not_hiddenTarget
+#print axioms Baugr.mem_fragmentsFor
+#print axioms Baugr.Agent.mapId_id
+#print axioms Baugr.Agent.mapId_comp
+#print axioms Baugr.Agent.mapId_preserves_allSelfScoped
+#print axioms Baugr.Agent.mapId_preserves_nonImpersonating
+#print axioms Baugr.Agent.mapId_preserves_promiseOnly
 
--- Law I: Non-Coercion / Axiom of Autonomy, Polarity & Bilateral Target Enforcement (4 theorems)
-#print axioms Baugr.autonomy_unobserved_promise_inert
-#print axioms Baugr.autonomy_out_of_scope_inert
-#print axioms Baugr.autonomy_unaccepted_offer_inert
-#print axioms Baugr.autonomy_untargeted_imposition_inert
+-- Baugr.Compose
+#print axioms Baugr.Agent.compose_empty_left
+#print axioms Baugr.Agent.compose_empty_right
+#print axioms Baugr.Agent.compose_assoc
+#print axioms Baugr.Agent.mem_members_compose
+#print axioms Baugr.Agent.mem_dirs_compose
+#print axioms Baugr.Agent.compose_members_comm
+#print axioms Baugr.Agent.compose_dirs_comm
+#print axioms Baugr.Agent.mapId_compose
+#print axioms Baugr.Agent.viewOf_compose
+#print axioms Baugr.Agent.compose_allSelfScoped_iff
+#print axioms Baugr.Agent.compose_allCooperativeScope_iff
+#print axioms Baugr.Agent.compose_promiseOnly_iff
+#print axioms Baugr.Agent.compose_nonImpersonating
+#print axioms Baugr.Agent.compose_nonImpersonating_disjoint_iff
+#print axioms Baugr.Agent.compose_closedTargets_of_closed
 
--- Law III: Canonical Functor Φ & Reverse Light-Cone Locality over Arbitrary Assessment V (2 theorems)
-#print axioms Baugr.projectSst_wellFormed
-#print axioms Baugr.perturbation_in_reverse_cone
+-- Baugr.Autonomy
+#print axioms Baugr.fragmentsFor_cons_out_of_scope
+#print axioms Baugr.viewOf_compose_out_of_scope
+#print axioms Baugr.blackBox_nonCoercion_out_of_scope
+#print axioms Baugr.surprise_directional_inert
+#print axioms Baugr.noCovertChannels_independent_of_observable
 
--- Law II: O(1) Opaque-Chamber Equivalence, Non-Piercing & Event-Horizon Vertex Cut (8 theorems)
-#print axioms Baugr.noOpaqueWall_iff_sameChamberOrBorder
-#print axioms Baugr.noOpaqueWall_refl
-#print axioms Baugr.noOpaqueWall_symm
-#print axioms Baugr.opaque_non_piercing
-#print axioms Baugr.opaque_non_piercing_inward
-#print axioms Baugr.opaque_interior_perturbation_contained
-#print axioms Baugr.opaque_no_direct_causal_crossing
-#print axioms Baugr.opaque_event_horizon_cut
+-- Baugr.Binding
+#print axioms Baugr.complementaryPair_symm
+#print axioms Baugr.complementaryPair_irrefl
+#print axioms Baugr.same_polarity_no_binding
+#print axioms Baugr.imposition_never_binds_left
+#print axioms Baugr.imposition_never_binds_right
+#print axioms Baugr.untargeted_no_binding
+#print axioms Baugr.out_of_scope_no_binding
+#print axioms Baugr.observerPerceivesBinding_in_view
+#print axioms Baugr.offerAcceptPair_is_complementary
+#print axioms Baugr.mapId_preserves_complementaryPair
+#print axioms Baugr.hasBinding_compose_left
+#print axioms Baugr.hasBinding_compose_right
+#print axioms Baugr.binding_is_emergent
+
+-- Baugr.Conditional
+#print axioms Baugr.unconditional_isQuenched
+#print axioms Baugr.unconditional_completeInfo
+#print axioms Baugr.solo_conditional_nullPotent
+#print axioms Baugr.isQuenched_compose_left
+#print axioms Baugr.isQuenched_compose_right
+#print axioms Baugr.compose_allQuenched
+#print axioms Baugr.compose_completeInfo
+#print axioms Baugr.assisted_quenching_is_emergent
+
+-- Baugr.Valency
+#print axioms Baugr.imposition_bindingDegree_zero
+#print axioms Baugr.bindingDegree_compose
+#print axioms Baugr.withinValency_compose
+#print axioms Baugr.isSaturated_compose_left
+#print axioms Baugr.isOverCommitted_iff_not_withinValency
+
+-- Baugr.CoarseGrain
+#print axioms Baugr.interior_iff_not_exterior
+#print axioms Baugr.reduction_law_partition
+#print axioms Baugr.coarseGrain_dirs_eq_map_exterior
+#print axioms Baugr.coarseGrain_compose
+#print axioms Baugr.coarseGrain_preserves_allSelfScoped
+#print axioms Baugr.coarseGrain_preserves_allCooperativeScope
+#print axioms Baugr.coarseGrain_preserves_nonImpersonating
+#print axioms Baugr.coarseGrain_preserves_promiseOnly
+#print axioms Baugr.coarseGrain_comp
+
+-- Baugr.Trace
+#print axioms Baugr.TraceAction.mapId_id
+#print axioms Baugr.TraceAction.mapId_comp
+#print axioms Baugr.TraceEvent.mapId_id
+#print axioms Baugr.TraceEvent.mapId_comp
+#print axioms Baugr.activeAfter_append
+#print axioms Baugr.traceCausalActiveAux_append
+#print axioms Baugr.traceCausalActiveAux_implies_scopeLocal
+#print axioms Baugr.traceCausalActive_implies_scopeLocal
+#print axioms Baugr.traceNonImpersonating_append_iff
+#print axioms Baugr.traceSelfScoped_append_iff
+#print axioms Baugr.traceCooperativeScope_append_iff
+#print axioms Baugr.traceScopeLocal_append_iff
+#print axioms Baugr.tracePromiseOnly_append_iff
+#print axioms Baugr.traceWithinEnvelope_implies_selfScoped
+#print axioms Baugr.traceWithinEnvelope_implies_cooperativeScope
+#print axioms Baugr.traceWithinEnvelope_implies_promiseOnly
+#print axioms Baugr.agent_allSelfScoped_implies_trace
+#print axioms Baugr.activeAfter_preserves
+#print axioms Baugr.snapshotAgent_allSelfScoped
