@@ -1,4 +1,4 @@
-//! Transparent lazy execution-plan cache invalidated automatically on `&mut self`.
+//! Transparent lazy execution-plan / index cache invalidated automatically on `&mut self`.
 //!
 //! Uses wait-free `std::sync::OnceLock` under the default `std` feature (preserving
 //! `Send + Sync` with `#![forbid(unsafe_code)]` and zero external dependencies), and
@@ -10,32 +10,32 @@ use alloc::sync::Arc;
 use std::sync::OnceLock;
 
 #[cfg(feature = "std")]
-pub(super) struct PlanCache<T> {
+pub struct PlanCache<T> {
     cell: OnceLock<Arc<T>>,
 }
 
 #[cfg(feature = "std")]
 impl<T> PlanCache<T> {
     #[inline]
-    pub(super) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             cell: OnceLock::new(),
         }
     }
 
     #[inline]
-    pub(super) fn get(&self) -> Option<&T> {
+    pub fn get(&self) -> Option<&T> {
         self.cell.get().map(Arc::as_ref)
     }
 
     #[inline]
-    pub(super) fn with_plan<R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&T) -> R) -> R {
+    pub fn with_plan<R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&T) -> R) -> R {
         let plan = self.cell.get_or_init(|| Arc::new(init()));
         f(plan)
     }
 
     #[inline]
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.cell = OnceLock::new();
     }
 }
@@ -53,29 +53,29 @@ impl<T> Clone for PlanCache<T> {
 }
 
 #[cfg(not(feature = "std"))]
-pub(super) struct PlanCache<T>(core::marker::PhantomData<fn() -> T>);
+pub struct PlanCache<T>(core::marker::PhantomData<fn() -> T>);
 
 #[cfg(not(feature = "std"))]
 #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
 impl<T> PlanCache<T> {
     #[inline]
-    pub(super) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self(core::marker::PhantomData)
     }
 
     #[inline]
-    pub(super) const fn get(&self) -> Option<&T> {
+    pub const fn get(&self) -> Option<&T> {
         None
     }
 
     #[inline]
-    pub(super) fn with_plan<R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&T) -> R) -> R {
+    pub fn with_plan<R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&T) -> R) -> R {
         let plan = init();
         f(&plan)
     }
 
     #[inline]
-    pub(super) const fn clear(&mut self) {
+    pub const fn clear(&mut self) {
         let _ = self;
     }
 }

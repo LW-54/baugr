@@ -666,3 +666,65 @@ fn transparent_plan_cache_handles_add_agent_out_of_order_merge_and_cycles() {
         Some(&1u32)
     );
 }
+
+#[test]
+fn sst_causal_cache_invalidates_and_memoized_chamber_map_matches_chamber_of() {
+    let mut sst: baugr::SstGraph<&'static str> = baugr::SstGraph::new();
+    sst.add_node("e1", NodeKind::Event).expect("add e1");
+    sst.add_node("e2", NodeKind::Event).expect("add e2");
+    sst.add_node("t1", NodeKind::Thing).expect("add t1");
+    sst.add_edge("e1", LinkKind::LeadsTo, "e2")
+        .expect("e1 -> e2");
+
+    // Warm causal cache (`J+` and `J-`) + non-Event reflexivity.
+    assert_eq!(sst.forward_causal_cone(&"e1").len(), 2);
+    assert_eq!(sst.reverse_causal_cone(&"e2").len(), 2);
+    assert_eq!(sst.forward_causal_cone(&"t1").len(), 1);
+    assert!(sst.forward_causal_cone(&"missing").is_empty());
+
+    // Clone isolation + mutation invalidation via `add_node` + dual `Follows` edge.
+    let snapshot = sst.clone();
+    sst.add_node("e3", NodeKind::Event).expect("add e3");
+    sst.add_edge("e3", LinkKind::Follows, "e2")
+        .expect("e3 -L e2");
+    assert_eq!(snapshot.forward_causal_cone(&"e1").len(), 2);
+    assert_eq!(sst.forward_causal_cone(&"e1").len(), 3);
+    assert_eq!(sst.reverse_causal_cone(&"e3").len(), 3);
+    assert!(
+        sst.reachable_along(&"e3", LinkKind::Follows, false)
+            .contains("e1")
+    );
+    assert!(
+        sst.reachable_along(&"e1", LinkKind::Follows, true)
+            .contains("e3")
+    );
+
+    // Non-causal axis reachability (`Contains` + `Near`).
+    sst.add_node("t2", NodeKind::Thing).expect("add t2");
+    sst.add_edge("t1", LinkKind::Contains, "t2")
+        .expect("t1 +C t2");
+    assert!(
+        sst.reachable_along(&"t1", LinkKind::Contains, false)
+            .contains("t2")
+    );
+    assert!(
+        sst.reachable_along(&"t2", LinkKind::Contains, true)
+            .contains("t1")
+    );
+
+    // Deep nested mixed transparent/opaque containment: `chamber_map()` must match `chamber_of()`.
+    let mut g: PromiseGraph<usize, bool> = PromiseGraph::new();
+    for i in 0..16 {
+        g.add_agent(i);
+    }
+    for i in 1usize..16 {
+        g.contain(i.saturating_sub(1), i).expect("chain contain");
+    }
+    g.set_opaque(2, true);
+    g.set_opaque(7, true);
+    g.set_opaque(12, true);
+    let cmap = g.chamber_map();
+    for i in 0..16 {
+        assert_eq!(cmap.get(&i).and_then(|o| o.as_ref()), g.chamber_of(&i));
+    }
+}

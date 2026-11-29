@@ -1,8 +1,12 @@
 //! Acyclic spatial containment forest & Opaque-Chamber boundaries (`arXiv:1505.01716v1` §§3.3–3.7).
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt;
+
+use super::index::{gallop_agent, to_u32, to_usize};
 
 /// Error returned when a containment edge violates the acyclic forest invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,14 +138,91 @@ impl<A: Ord + Clone> Containment<A> {
         }
     }
 
-    /// Precomputes the nearest strict opaque ancestor for every registered agent.
+    /// Precomputes the nearest strict opaque ancestor for every registered agent in $O(|A|)$
+    /// via memoized parent walks over dense integer indices.
     pub fn chamber_map(&self) -> BTreeMap<A, Option<A>> {
-        if self.opaque.is_empty() {
+        const NO_CHAMBER: u32 = u32::MAX;
+        const UNVISITED: u32 = u32::MAX ^ 1;
+
+        if self.opaque.is_empty() || self.parent.is_empty() {
             return self.agents.iter().map(|a| (a.clone(), None)).collect();
         }
-        self.agents
+
+        let agents: Vec<&A> = self.agents.iter().collect();
+        let n = agents.len();
+        let mut is_opaque = vec![false; n];
+        let mut op_lo = 0usize;
+        for op in &self.opaque {
+            if let Some(id) = gallop_agent(&agents, &mut op_lo, op)
+                && let Some(slot) = is_opaque.get_mut(to_usize(id))
+            {
+                *slot = true;
+            }
+        }
+
+        let mut parent_idx = vec![NO_CHAMBER; n];
+        let mut child_lo = 0usize;
+        let mut last_parent: Option<(&A, Option<u32>)> = None;
+        for (child, par) in &self.parent {
+            let p_id = match last_parent {
+                Some((prev, cached)) if prev == par => cached,
+                _ => {
+                    let id = agents.binary_search(&par).ok().map(to_u32);
+                    last_parent = Some((par, id));
+                    id
+                }
+            };
+            if let (Some(c_id), Some(p_id)) = (gallop_agent(&agents, &mut child_lo, child), p_id)
+                && let Some(slot) = parent_idx.get_mut(to_usize(c_id))
+            {
+                *slot = p_id;
+            }
+        }
+
+        let mut memo = vec![UNVISITED; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for start in 0..n {
+            if memo.get(start).copied().unwrap_or(NO_CHAMBER) != UNVISITED {
+                continue;
+            }
+            let mut cur = to_u32(start);
+            while cur != NO_CHAMBER {
+                let c_i = to_usize(cur);
+                if memo.get(c_i).copied().unwrap_or(NO_CHAMBER) != UNVISITED {
+                    break;
+                }
+                stack.push(c_i);
+                cur = parent_idx.get(c_i).copied().unwrap_or(NO_CHAMBER);
+            }
+            let mut ch = if cur == NO_CHAMBER {
+                NO_CHAMBER
+            } else {
+                let c_i = to_usize(cur);
+                if is_opaque.get(c_i).copied().unwrap_or(false) {
+                    cur
+                } else {
+                    memo.get(c_i).copied().unwrap_or(NO_CHAMBER)
+                }
+            };
+            while let Some(node) = stack.pop() {
+                if let Some(slot) = memo.get_mut(node) {
+                    *slot = ch;
+                }
+                if is_opaque.get(node).copied().unwrap_or(false) {
+                    ch = to_u32(node);
+                }
+            }
+        }
+
+        agents
             .iter()
-            .map(|a| (a.clone(), self.chamber_of(a).cloned()))
+            .zip(&memo)
+            .map(|(&a, &ch)| {
+                let val = (ch != NO_CHAMBER)
+                    .then(|| agents.get(to_usize(ch)).map(|&o| o.clone()))
+                    .flatten();
+                (a.clone(), val)
+            })
             .collect()
     }
 

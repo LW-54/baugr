@@ -74,6 +74,7 @@
 
 extern crate alloc;
 
+mod cache;
 pub mod projection;
 pub mod promise;
 pub mod spacetime;

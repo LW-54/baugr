@@ -32,10 +32,13 @@
 //! assert!(g.add_edge("butterfly", LinkKind::LeadsTo, "flight").is_err());
 //! ```
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt;
+
+use crate::cache::PlanCache;
 
 /// The 3 node meta-types of Semantic Spacetime γ(3,4) (`arXiv:2506.07756v2` §3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -116,6 +119,19 @@ impl LinkKind {
             ),
             Self::Expresses => matches!(dst, NodeKind::Concept),
             Self::ExpressedBy => matches!(src, NodeKind::Concept),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::Near => 1 << 0,
+            Self::LeadsTo => 1 << 1,
+            Self::Follows => 1 << 2,
+            Self::Contains => 1 << 3,
+            Self::ContainedBy => 1 << 4,
+            Self::Expresses => 1 << 5,
+            Self::ExpressedBy => 1 << 6,
         }
     }
 
@@ -225,16 +241,216 @@ impl<N: fmt::Debug, M: fmt::Debug> fmt::Display for CoarseGrainError<N, M> {
 
 impl<N: fmt::Debug, M: fmt::Debug> core::error::Error for CoarseGrainError<N, M> {}
 
+#[inline]
+fn to_usize(x: u32) -> usize {
+    usize::try_from(x).unwrap_or(0)
+}
+
+#[inline]
+fn to_u32(x: usize) -> u32 {
+    u32::try_from(x).unwrap_or(u32::MAX)
+}
+
+fn build_csr(num_buckets: usize, pairs: &[(u32, u32)]) -> (Vec<usize>, Vec<u32>) {
+    if num_buckets == 0 || pairs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut offsets = vec![0usize; num_buckets.saturating_add(1)];
+    for &(b, _) in pairs {
+        if let Some(slot) = offsets.get_mut(to_usize(b).saturating_add(1)) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut running = 0usize;
+    for slot in &mut offsets {
+        running = running.saturating_add(*slot);
+        *slot = running;
+    }
+    let mut data = vec![0u32; pairs.len()];
+    for &(b, item) in pairs {
+        let b_i = to_usize(b);
+        if b_i < num_buckets
+            && let Some(pos) = offsets.get_mut(b_i)
+        {
+            if let Some(dst) = data.get_mut(*pos) {
+                *dst = item;
+            }
+            *pos = pos.saturating_add(1);
+        }
+    }
+    offsets.rotate_right(1);
+    if let Some(first) = offsets.first_mut() {
+        *first = 0;
+    }
+    (offsets, data)
+}
+
+/// Cached dense CSR index over `NodeKind::Event` nodes for $O(|V_{\text{cone}}| + |E_{\text{cone}}|)$
+/// zero-`BTreeMap` forward and reverse causal light-cone queries.
+struct CausalCsr<N> {
+    events: Vec<N>,
+    fwd_offsets: Vec<usize>,
+    fwd_data: Vec<u32>,
+    rev_offsets: Vec<usize>,
+    rev_data: Vec<u32>,
+}
+
+impl<N: Ord + Clone> CausalCsr<N> {
+    fn build(nodes: &BTreeMap<N, NodeKind>, edges: &BTreeSet<SstEdge<N>>) -> Self {
+        let events: Vec<N> = nodes
+            .iter()
+            .filter(|(_, k)| **k == NodeKind::Event)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let n = events.len();
+        if n == 0 {
+            return Self {
+                events,
+                fwd_offsets: Vec::new(),
+                fwd_data: Vec::new(),
+                rev_offsets: Vec::new(),
+                rev_data: Vec::new(),
+            };
+        }
+        let mut fwd_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut rev_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut last_src: Option<(&N, Option<u32>)> = None;
+
+        for e in edges {
+            let is_fwd = match e.kind {
+                LinkKind::LeadsTo => true,
+                LinkKind::Follows => false,
+                _ => continue,
+            };
+            let src_id = match last_src {
+                Some((prev, cached)) if prev == &e.src => cached,
+                _ => {
+                    let id = events.binary_search(&e.src).ok().map(to_u32);
+                    last_src = Some((&e.src, id));
+                    id
+                }
+            };
+            let Some(u) = src_id else { continue };
+            let Ok(v_idx) = events.binary_search(&e.dst) else {
+                continue;
+            };
+            let v = to_u32(v_idx);
+            if is_fwd {
+                fwd_pairs.push((u, v));
+                rev_pairs.push((v, u));
+            } else {
+                fwd_pairs.push((v, u));
+                rev_pairs.push((u, v));
+            }
+        }
+
+        let (fwd_offsets, fwd_data) = build_csr(n, &fwd_pairs);
+        let (rev_offsets, rev_data) = build_csr(n, &rev_pairs);
+        Self {
+            events,
+            fwd_offsets,
+            fwd_data,
+            rev_offsets,
+            rev_data,
+        }
+    }
+
+    fn bfs<Q: ?Sized + Ord>(&self, start: &Q, reverse: bool) -> BTreeSet<N>
+    where
+        N: Borrow<Q>,
+    {
+        let Ok(start_idx) = self.events.binary_search_by(|n| n.borrow().cmp(start)) else {
+            return BTreeSet::new();
+        };
+        let (offsets, data) = if reverse {
+            (&self.rev_offsets, &self.rev_data)
+        } else {
+            (&self.fwd_offsets, &self.fwd_data)
+        };
+        if offsets.is_empty() {
+            let mut out = BTreeSet::new();
+            if let Some(n) = self.events.get(start_idx) {
+                out.insert(n.clone());
+            }
+            return out;
+        }
+        let mut visited = vec![false; self.events.len()];
+        let mut queue: Vec<u32> = Vec::new();
+        if let Some(slot) = visited.get_mut(start_idx) {
+            *slot = true;
+        }
+        queue.push(to_u32(start_idx));
+        let mut head = 0usize;
+
+        while let Some(&u) = queue.get(head) {
+            head = head.saturating_add(1);
+            let u_i = to_usize(u);
+            let (Some(&s), Some(&e)) = (offsets.get(u_i), offsets.get(u_i.saturating_add(1)))
+            else {
+                continue;
+            };
+            if let Some(neighbors) = data.get(s..e) {
+                for &v in neighbors {
+                    let v_i = to_usize(v);
+                    if let Some(seen) = visited.get_mut(v_i)
+                        && !*seen
+                    {
+                        *seen = true;
+                        queue.push(v);
+                    }
+                }
+            }
+        }
+
+        if queue.len() > 1 {
+            queue.sort_unstable();
+        }
+        queue
+            .into_iter()
+            .filter_map(|i| self.events.get(to_usize(i)).cloned())
+            .collect()
+    }
+}
+
 /// A well-formed typed Semantic Spacetime γ(3,4) graph.
 ///
 /// Both [`SstGraph::add_node`] (rejecting conflicting re-typing) and
 /// [`SstGraph::add_edge`] (enforcing [`LinkKind::allowed`]) maintain γ(3,4)
 /// well-formedness as an unbreakable structural invariant.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SstGraph<N> {
     nodes: BTreeMap<N, NodeKind>,
     edges: BTreeSet<SstEdge<N>>,
+    present_links: u8,
+    causal_cache: PlanCache<CausalCsr<N>>,
 }
+
+impl<N: Clone> Clone for SstGraph<N> {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+            present_links: self.present_links,
+            causal_cache: self.causal_cache.clone(),
+        }
+    }
+}
+
+impl<N: fmt::Debug> fmt::Debug for SstGraph<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SstGraph")
+            .field("nodes", &self.nodes)
+            .field("edges", &self.edges)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<N: PartialEq> PartialEq for SstGraph<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes && self.edges == other.edges
+    }
+}
+
+impl<N: Eq> Eq for SstGraph<N> {}
 
 impl<N: Ord + Clone> Default for SstGraph<N> {
     fn default() -> Self {
@@ -249,6 +465,23 @@ impl<N: Ord + Clone> SstGraph<N> {
         Self {
             nodes: BTreeMap::new(),
             edges: BTreeSet::new(),
+            present_links: 0,
+            causal_cache: PlanCache::new(),
+        }
+    }
+
+    /// Constructs a pre-verified [`SstGraph`] directly from bulk-built collections.
+    #[inline]
+    pub(crate) const fn from_parts_unchecked(
+        nodes: BTreeMap<N, NodeKind>,
+        edges: BTreeSet<SstEdge<N>>,
+        present_links: u8,
+    ) -> Self {
+        Self {
+            nodes,
+            edges,
+            present_links,
+            causal_cache: PlanCache::new(),
         }
     }
 
@@ -269,22 +502,13 @@ impl<N: Ord + Clone> SstGraph<N> {
                 }
             }
             alloc::collections::btree_map::Entry::Vacant(vac) => {
+                if kind == NodeKind::Event {
+                    self.causal_cache.clear();
+                }
                 vac.insert(kind);
             }
         }
         Ok(())
-    }
-
-    /// Internal unchecked node insertion for formally verified functors (`project_sst`).
-    #[inline]
-    pub(crate) fn add_node_unchecked(&mut self, id: N, kind: NodeKind) {
-        self.nodes.insert(id, kind);
-    }
-
-    /// Internal unchecked edge insertion for formally verified functors (`project_sst`).
-    #[inline]
-    pub(crate) fn add_edge_unchecked(&mut self, src: N, kind: LinkKind, dst: N) {
-        self.edges.insert(SstEdge { src, kind, dst });
     }
 
     /// Returns the map of registered nodes and their meta-types.
@@ -330,6 +554,10 @@ impl<N: Ord + Clone> SstGraph<N> {
                 dst_kind,
             });
         }
+        if matches!(kind, LinkKind::LeadsTo | LinkKind::Follows) {
+            self.causal_cache.clear();
+        }
+        self.present_links |= kind.bit();
         self.edges.insert(SstEdge { src, kind, dst });
         Ok(())
     }
@@ -382,38 +610,66 @@ impl<N: Ord + Clone> SstGraph<N> {
     where
         N: Borrow<Q>,
     {
-        let Some((start_ref, _)) = self.nodes.get_key_value(start) else {
+        let Some((start_ref, &start_kind)) = self.nodes.get_key_value(start) else {
             return BTreeSet::new();
         };
         let inv = axis.inv();
-        let mut adj: BTreeMap<&N, Vec<&N>> = BTreeMap::new();
+        if !LinkKind::allows_node(start_kind, axis)
+            || (self.present_links & (axis.bit() | inv.bit())) == 0
+        {
+            let mut out = BTreeSet::new();
+            out.insert(start_ref.clone());
+            return out;
+        }
+        // Causal fast path (`LeadsTo` / `Follows`): automatic lazy dense CSR over `Event` nodes.
+        if matches!(axis, LinkKind::LeadsTo | LinkKind::Follows) {
+            let eff_reverse = if axis == LinkKind::Follows {
+                !reverse
+            } else {
+                reverse
+            };
+            return self.causal_cache.with_plan(
+                || CausalCsr::build(&self.nodes, &self.edges),
+                |csr| csr.bfs(start, eff_reverse),
+            );
+        }
+
+        // General axis fast path: single flat sorted edge list instead of `BTreeMap<&N, Vec<&N>>`.
+        let mut pairs: Vec<(&N, &N)> = Vec::new();
         for e in &self.edges {
             if e.kind == axis {
                 if reverse {
-                    adj.entry(&e.dst).or_default().push(&e.src);
+                    pairs.push((&e.dst, &e.src));
                 } else {
-                    adj.entry(&e.src).or_default().push(&e.dst);
+                    pairs.push((&e.src, &e.dst));
                 }
             }
             if e.kind == inv {
                 if reverse {
-                    adj.entry(&e.src).or_default().push(&e.dst);
+                    pairs.push((&e.src, &e.dst));
                 } else {
-                    adj.entry(&e.dst).or_default().push(&e.src);
+                    pairs.push((&e.dst, &e.src));
                 }
             }
         }
+        pairs.sort_unstable_by_key(|&(u, _)| u);
 
         let mut visited: BTreeSet<&N> = BTreeSet::new();
-        let mut queue: VecDeque<&N> = VecDeque::new();
+        let mut queue: Vec<&N> = Vec::new();
         visited.insert(start_ref);
-        queue.push_back(start_ref);
+        queue.push(start_ref);
+        let mut head = 0usize;
 
-        while let Some(cur) = queue.pop_front() {
-            if let Some(neighbors) = adj.get(cur) {
-                for &next in neighbors {
+        while let Some(&cur) = queue.get(head) {
+            head = head.saturating_add(1);
+            let pos = pairs.partition_point(|&(u, _)| u < cur);
+            if let Some(tail) = pairs.get(pos..) {
+                for &(u, next) in tail {
+                    if u != cur {
+                        break;
+                    }
                     if visited.insert(next) {
-                        queue.push_back(next);
+                        queue.push(next);
                     }
                 }
             }
@@ -518,6 +774,7 @@ impl<N: Ord + Clone> SstGraph<N> {
             let src = partition(&e.src);
             let dst = partition(&e.dst);
             if src != dst {
+                quotient.present_links |= e.kind.bit();
                 quotient.edges.insert(SstEdge {
                     src,
                     kind: e.kind,

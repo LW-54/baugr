@@ -13,7 +13,6 @@
 //! Derived from Bergstra & Burgess (`arXiv:0810.3294v5`, `1401.3381v1`, `1411.5563`,
 //! `1505.01716v1`, `2606.08552v1`) and mirrored 1:1 by `lean/Baugr/Promise.lean`.
 
-mod cache;
 mod columns;
 mod containment;
 mod index;
@@ -31,7 +30,7 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use cache::PlanCache;
+use crate::cache::PlanCache;
 use columns::{
     BodyColumn, BodyLoc, ColumnPlanner, ColumnSpec, MakeColumnPairFn, is_loc_active, lookup_body,
     make_column_pair_for,
@@ -273,34 +272,63 @@ impl<'a, A, V> Observed<'a, A, V> {
     }
 }
 
-type ObservesFn<A> = Arc<dyn Fn(PromiseRef<'_, A>) -> bool + Send + Sync>;
-type EvalIntoFn<A, V> = Arc<dyn Fn(&[Observed<'_, A, V>], &mut dyn Any) -> bool + Send + Sync>;
+/// Single-allocation type-erased kernel unifying observation filter, evaluation,
+/// closure batching identity, and typed column factory in one `Arc`.
+trait ComputedKernel<A, V>: Send + Sync {
+    fn observes(&self, other: PromiseRef<'_, A>) -> bool;
+    fn eval_into(&self, obs: &[Observed<'_, A, V>], staging: &mut dyn Any) -> bool;
+    fn kernel_type_id(&self) -> TypeId;
+    fn make_pair_fn(&self) -> MakeColumnPairFn;
+}
+
+struct KernelImpl<B, O, E> {
+    observes: O,
+    eval: E,
+    _body: PhantomData<fn() -> B>,
+}
+
+impl<A, B, V, O, E> ComputedKernel<A, V> for KernelImpl<B, O, E>
+where
+    B: Send + Sync + 'static,
+    O: Fn(PromiseRef<'_, A>) -> bool + Send + Sync + 'static,
+    E: Fn(&[Observed<'_, A, V>]) -> Option<B> + Send + Sync + 'static,
+{
+    #[inline]
+    fn observes(&self, other: PromiseRef<'_, A>) -> bool {
+        (self.observes)(other)
+    }
+
+    #[inline]
+    fn eval_into(&self, obs: &[Observed<'_, A, V>], staging: &mut dyn Any) -> bool {
+        staging.downcast_mut::<Option<B>>().is_some_and(|slot| {
+            let val = (self.eval)(obs);
+            let active = val.is_some();
+            *slot = val;
+            active
+        })
+    }
+
+    #[inline]
+    fn kernel_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+
+    #[inline]
+    fn make_pair_fn(&self) -> MakeColumnPairFn {
+        make_column_pair_for::<B>
+    }
+}
 
 enum Behavior<A, V> {
     Fixed(Arc<dyn Any + Send + Sync>),
-    Computed {
-        observes: ObservesFn<A>,
-        eval_into: EvalIntoFn<A, V>,
-        eval_type_id: TypeId,
-        make_pair: MakeColumnPairFn,
-    },
+    Computed(Arc<dyn ComputedKernel<A, V>>),
 }
 
 impl<A, V> Clone for Behavior<A, V> {
     fn clone(&self) -> Self {
         match self {
             Self::Fixed(val) => Self::Fixed(Arc::clone(val)),
-            Self::Computed {
-                observes,
-                eval_into,
-                eval_type_id,
-                make_pair,
-            } => Self::Computed {
-                observes: Arc::clone(observes),
-                eval_into: Arc::clone(eval_into),
-                eval_type_id: *eval_type_id,
-                make_pair: *make_pair,
-            },
+            Self::Computed(kernel) => Self::Computed(Arc::clone(kernel)),
         }
     }
 }
@@ -477,19 +505,11 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
                 target,
                 scope: None,
                 body_type_id: TypeId::of::<B>(),
-                behavior: Behavior::Computed {
-                    observes: Arc::new(observes),
-                    eval_into: Arc::new(move |obs, staging| {
-                        staging.downcast_mut::<Option<B>>().is_some_and(|slot| {
-                            let val = eval(obs);
-                            let active = val.is_some();
-                            *slot = val;
-                            active
-                        })
-                    }),
-                    eval_type_id: TypeId::of::<E>(),
-                    make_pair: make_column_pair_for::<B>,
-                },
+                behavior: Behavior::Computed(Arc::new(KernelImpl {
+                    observes,
+                    eval,
+                    _body: PhantomData::<fn() -> B>,
+                })),
             },
             _body: PhantomData,
         }
@@ -993,7 +1013,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     ) where
         F: FnMut(&'a ErasedPromise<A, V>),
     {
-        let Behavior::Computed { observes, .. } = &p.behavior else {
+        let Behavior::Computed(kernel) = &p.behavior else {
             return;
         };
         let a = &p.promiser;
@@ -1004,10 +1024,16 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         };
         let a_is_super = !ctx.superagents.is_empty() && ctx.superagents.contains(a);
         for d in &self.promises {
-            if self.can_depend_with_cached(p, ca, a_is_super, d, ctx) && observes(d.as_ref()) {
+            if self.can_depend_with_cached(p, ca, a_is_super, d, ctx) && kernel.observes(d.as_ref())
+            {
                 f(d);
             }
         }
+    }
+
+    #[inline]
+    pub(crate) const fn promise_count(&self) -> usize {
+        self.promises.len()
     }
 
     /// Visits every directed dependency edge `(dep, promise)`, reusing the cached
@@ -1086,13 +1112,15 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         let idx = DenseIndex::build(&self.containment, &self.promises, false);
         let mut out = Vec::new();
         let mut owned_buf: Vec<u32> = Vec::new();
+        let mut reachable_targets: Vec<&A> = Vec::new();
 
         for (p_i, p) in idx.promises.iter().enumerate() {
             let promiser = &p.promiser;
             let a_id = idx.promiser.get(p_i).copied().unwrap_or(u32::MAX);
+            let check_ci = matches!(p.behavior, Behavior::Computed(_)) && idx.owned_count(a_id) > 1;
+            reachable_targets.clear();
 
-            for t in &p.target {
-                let t_id = idx.agent_id(t);
+            idx.for_each_agent_lookup(&p.target, |t, t_id| {
                 if t_id.is_none() {
                     out.push(Diagnostic::UnknownAgent {
                         promise: p.id,
@@ -1108,30 +1136,34 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         target: t.clone(),
                     });
                 }
-                if !idx.no_opaque_wall_opt(a_id, t_id) {
+                if idx.no_opaque_wall_opt(a_id, t_id) {
+                    if check_ci {
+                        reachable_targets.push(t);
+                    }
+                } else {
                     out.push(Diagnostic::TargetBehindOpaqueWall {
                         promise: p.id,
                         target: t.clone(),
                     });
                 }
-            }
+            });
             if let Some(explicit_scope) = &p.scope {
-                for s in explicit_scope {
-                    if !p.target.contains(s) && idx.agent_id(s).is_none() {
+                idx.for_each_agent_lookup(explicit_scope, |s, s_id| {
+                    if s_id.is_none() && !p.target.contains(s) {
                         out.push(Diagnostic::UnknownAgent {
                             promise: p.id,
                             agent: s.clone(),
                         });
                     }
-                }
+                });
             }
 
             // Complete Information: if `p` depends on another promise `d` by the SAME promiser,
             // every reachable target of `p` should be able to observe `d`.
-            if p.target.is_empty() {
+            if reachable_targets.is_empty() {
                 continue;
             }
-            let Behavior::Computed { observes, .. } = &p.behavior else {
+            let Behavior::Computed(kernel) = &p.behavior else {
                 continue;
             };
             idx.owned_into(a_id, &mut owned_buf);
@@ -1142,13 +1174,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 let Some(dep) = idx.promises.get(to_usize(d_idx)) else {
                     continue;
                 };
-                if !observes(dep.as_ref()) {
+                if !kernel.observes(dep.as_ref()) {
                     continue;
                 }
-                for t in &p.target {
-                    if !idx.no_opaque_wall_agent(a_id, t) {
-                        continue;
-                    }
+                for &t in &reachable_targets {
                     let target_sees_dep = t == &dep.promiser || dep.effective_scope().contains(t);
                     if !target_sees_dep {
                         out.push(Diagnostic::IncompleteInformation {
@@ -1310,8 +1339,8 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         *slot = planner.add_fixed(Arc::clone(val));
                     }
                 }
-                Behavior::Computed { eval_type_id, .. } => {
-                    computed_keys.push((to_u32(rank), *eval_type_id, to_u32(p_i)));
+                Behavior::Computed(kernel) => {
+                    computed_keys.push((to_u32(rank), kernel.kernel_type_id(), to_u32(p_i)));
                 }
             }
         }
@@ -1332,8 +1361,8 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             let Some(p) = self.promises.get(p_i) else {
                 continue;
             };
-            if let Behavior::Computed { make_pair, .. } = &p.behavior {
-                let loc = planner.add_computed(p.body_type_id, *make_pair);
+            if let Behavior::Computed(kernel) = &p.behavior {
+                let loc = planner.add_computed(p.body_type_id, kernel.make_pair_fn());
                 if let Some(slot) = locs.get_mut(p_i) {
                     *slot = loc;
                 }
@@ -1420,7 +1449,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         plan: &CompiledPlan<A>,
         columns: &[Box<dyn BodyColumn>],
         promiser: &A,
-        eval_into: &EvalIntoFn<A, V>,
+        kernel: &dyn ComputedKernel<A, V>,
         dep_slice: &[u32],
         staging: &mut dyn Any,
         assess: &mut F,
@@ -1429,12 +1458,12 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
         match dep_slice {
-            [] => eval_into(&[], staging),
+            [] => kernel.eval_into(&[], staging),
             &[d0] => {
                 if let Some(o0) = self.build_observed(plan, columns, promiser, d0, assess) {
-                    eval_into(&[o0], staging)
+                    kernel.eval_into(&[o0], staging)
                 } else {
-                    eval_into(&[], staging)
+                    kernel.eval_into(&[], staging)
                 }
             }
             &[d0, d1] => {
@@ -1442,9 +1471,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                     self.build_observed(plan, columns, promiser, d0, assess),
                     self.build_observed(plan, columns, promiser, d1, assess),
                 ) {
-                    eval_into(&[o0, o1], staging)
+                    kernel.eval_into(&[o0, o1], staging)
                 } else {
-                    eval_into(&[], staging)
+                    kernel.eval_into(&[], staging)
                 }
             }
             &[d0, d1, d2] => {
@@ -1453,9 +1482,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                     self.build_observed(plan, columns, promiser, d1, assess),
                     self.build_observed(plan, columns, promiser, d2, assess),
                 ) {
-                    eval_into(&[o0, o1, o2], staging)
+                    kernel.eval_into(&[o0, o1, o2], staging)
                 } else {
-                    eval_into(&[], staging)
+                    kernel.eval_into(&[], staging)
                 }
             }
             &[d0, d1, d2, d3] => {
@@ -1465,9 +1494,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                     self.build_observed(plan, columns, promiser, d2, assess),
                     self.build_observed(plan, columns, promiser, d3, assess),
                 ) {
-                    eval_into(&[o0, o1, o2, o3], staging)
+                    kernel.eval_into(&[o0, o1, o2, o3], staging)
                 } else {
-                    eval_into(&[], staging)
+                    kernel.eval_into(&[], staging)
                 }
             }
             many => {
@@ -1477,7 +1506,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         obs_slice.push(obs);
                     }
                 }
-                eval_into(&obs_slice, staging)
+                kernel.eval_into(&obs_slice, staging)
             }
         }
     }
@@ -1511,7 +1540,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             let Some(p) = self.promises.get(to_usize(step.promise)) else {
                 continue;
             };
-            let Behavior::Computed { eval_into, .. } = &p.behavior else {
+            let Behavior::Computed(kernel) = &p.behavior else {
                 continue;
             };
             let col_i = to_usize(step.col);
@@ -1522,7 +1551,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 plan,
                 &columns,
                 &p.promiser,
-                eval_into,
+                kernel.as_ref(),
                 dep_slice,
                 stage.as_mut(),
                 &mut assess,

@@ -119,7 +119,7 @@ fn slice_contains_u32(slice: &[u32], needle: u32) -> bool {
 /// advancing `*lo`. Hits in 1 comparison on consecutive keys and takes $O(1 + \log d)$
 /// comparisons when the index gap is $d$.
 #[inline]
-fn gallop_agent<A: Ord>(agents: &[&A], lo: &mut usize, key: &A) -> Option<u32> {
+pub(super) fn gallop_agent<A: Ord>(agents: &[&A], lo: &mut usize, key: &A) -> Option<u32> {
     let base = *lo;
     let tail = agents.get(base..)?;
     let &first = tail.first()?;
@@ -561,11 +561,6 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
     }
 
     #[inline]
-    pub(super) fn agent_id(&self, a: &A) -> Option<u32> {
-        self.agents.binary_search(&a).ok().map(to_u32)
-    }
-
-    #[inline]
     pub(super) fn no_opaque_wall(&self, a: u32, b: u32) -> bool {
         if !self.has_opaque || a == b {
             return true;
@@ -587,13 +582,39 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         )
     }
 
-    /// Opaque-wall check against an arbitrary agent `&A`, skipping lookup when no opaque walls exist.
+    /// Visits every element of sorted `set` along with its dense `Option<u32>` agent ID,
+    /// using binary search on the first element and exponential galloping thereafter.
     #[inline]
-    pub(super) fn no_opaque_wall_agent(&self, a: u32, b: &A) -> bool {
-        if !self.has_opaque {
-            return true;
+    pub(super) fn for_each_agent_lookup<'b, F>(&self, set: &'b BTreeSet<A>, mut f: F)
+    where
+        F: FnMut(&'b A, Option<u32>),
+    {
+        let mut iter = set.iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let mut lo = match self.agents.binary_search(&first) {
+            Ok(idx) => {
+                f(first, Some(to_u32(idx)));
+                idx.saturating_add(1)
+            }
+            Err(idx) => {
+                f(first, None);
+                idx
+            }
+        };
+        for elem in iter {
+            let id = gallop_agent(&self.agents, &mut lo, elem);
+            f(elem, id);
         }
-        self.no_opaque_wall_opt(a, self.agent_id(b))
+    }
+
+    #[inline]
+    pub(super) fn owned_count(&self, a: u32) -> usize {
+        self.by_promiser_plus
+            .slice(a)
+            .len()
+            .saturating_add(self.by_promiser_minus.slice(a).len())
     }
 
     #[inline]
@@ -630,7 +651,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         let Some(p) = self.promises.get(to_usize(p_idx)) else {
             return;
         };
-        let Behavior::Computed { observes, .. } = &p.behavior else {
+        let Behavior::Computed(kernel) = &p.behavior else {
             return;
         };
         let a = self
@@ -650,7 +671,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
             }
             *slot = epoch;
             if let Some(d) = self.promises.get(d_u)
-                && observes(d.as_ref())
+                && kernel.observes(d.as_ref())
             {
                 out.push(d_idx);
             }

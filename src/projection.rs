@@ -24,10 +24,11 @@
 //! assert!(sst.reverse_causal_cone(&SstNode::Promise(p2.id())).contains(&SstNode::Promise(p1.id())));
 //! ```
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
 use crate::promise::{PromiseGraph, PromiseId};
-use crate::spacetime::{LinkKind, NodeKind, SstGraph};
+use crate::spacetime::{LinkKind, NodeKind, SstEdge, SstGraph};
 
 /// Typed node in the canonical γ(3,4) projection of a [`PromiseGraph`]:
 /// - [`SstNode::Agent`] maps to [`NodeKind::Thing`] (`t`)
@@ -73,53 +74,75 @@ pub struct CoarseGrainingDirectory<A, P> {
 pub fn project_sst<A: Ord + Clone, V>(
     graph: &PromiseGraph<A, V>,
 ) -> SstGraph<SstNode<A, PromiseId>> {
-    let mut sst = SstGraph::new();
-
     // Well-formedness of every node & edge emitted here is formally proved by
     // Lean 4 theorem `projectSst_wellFormed` (`lean/Baugr/Projection.lean`).
-    for a in graph.agents() {
-        sst.add_node_unchecked(SstNode::Agent(a.clone()), NodeKind::Thing);
-    }
-    for p in graph.promises() {
-        sst.add_node_unchecked(SstNode::Promise(p.id()), NodeKind::Event);
-        sst.add_node_unchecked(SstNode::Intent(p.id()), NodeKind::Concept);
-    }
+    // Chaining `Agent < Promise < Intent` yields a strictly sorted sequence so
+    // `BTreeMap::from_iter` builds packed leaves in O(V) with zero tree searches.
+    let nodes: BTreeMap<SstNode<A, PromiseId>, NodeKind> = graph
+        .agents()
+        .iter()
+        .map(|a| (SstNode::Agent(a.clone()), NodeKind::Thing))
+        .chain(
+            graph
+                .promises()
+                .map(|p| (SstNode::Promise(p.id()), NodeKind::Event)),
+        )
+        .chain(
+            graph
+                .promises()
+                .map(|p| (SstNode::Intent(p.id()), NodeKind::Concept)),
+        )
+        .collect();
 
-    for (child, par) in graph.parents() {
-        sst.add_edge_unchecked(
-            SstNode::Agent(par.clone()),
-            LinkKind::Contains,
-            SstNode::Agent(child.clone()),
-        );
+    let n_promises = graph.promise_count();
+    let mut present_links = 0u8;
+    if !graph.parents().is_empty() {
+        present_links |= LinkKind::Contains.bit();
     }
-
-    for p in graph.promises() {
-        sst.add_edge_unchecked(
-            SstNode::Promise(p.id()),
-            LinkKind::Contains,
-            SstNode::Agent(p.promiser().clone()),
-        );
-        sst.add_edge_unchecked(
-            SstNode::Agent(p.promiser().clone()),
-            LinkKind::Expresses,
-            SstNode::Intent(p.id()),
-        );
-        sst.add_edge_unchecked(
-            SstNode::Promise(p.id()),
-            LinkKind::Expresses,
-            SstNode::Intent(p.id()),
-        );
+    if n_promises > 0 {
+        present_links |= LinkKind::Contains.bit() | LinkKind::Expresses.bit();
+    }
+    let mut dep_edges: Vec<(PromiseId, PromiseId)> = Vec::new();
+    graph.visit_all_dependencies(|dep, p_id| dep_edges.push((dep, p_id)));
+    if !dep_edges.is_empty() {
+        present_links |= LinkKind::LeadsTo.bit();
     }
 
-    graph.visit_all_dependencies(|dep, p_id| {
-        sst.add_edge_unchecked(
-            SstNode::Promise(dep),
-            LinkKind::LeadsTo,
-            SstNode::Promise(p_id),
-        );
-    });
-
-    sst
+    let edges: BTreeSet<SstEdge<SstNode<A, PromiseId>>> = graph
+        .parents()
+        .iter()
+        .map(|(child, par)| SstEdge {
+            src: SstNode::Agent(par.clone()),
+            kind: LinkKind::Contains,
+            dst: SstNode::Agent(child.clone()),
+        })
+        .chain(graph.promises().map(|p| SstEdge {
+            src: SstNode::Agent(p.promiser().clone()),
+            kind: LinkKind::Expresses,
+            dst: SstNode::Intent(p.id()),
+        }))
+        .chain(dep_edges.into_iter().map(|(dep, p_id)| SstEdge {
+            src: SstNode::Promise(dep),
+            kind: LinkKind::LeadsTo,
+            dst: SstNode::Promise(p_id),
+        }))
+        .chain(graph.promises().flat_map(|p| {
+            let p_id = p.id();
+            [
+                SstEdge {
+                    src: SstNode::Promise(p_id),
+                    kind: LinkKind::Contains,
+                    dst: SstNode::Agent(p.promiser().clone()),
+                },
+                SstEdge {
+                    src: SstNode::Promise(p_id),
+                    kind: LinkKind::Expresses,
+                    dst: SstNode::Intent(p_id),
+                },
+            ]
+        }))
+        .collect();
+    SstGraph::from_parts_unchecked(nodes, edges, present_links)
 }
 
 /// Extracts the [`CoarseGrainingDirectory`] of `superagent`.
