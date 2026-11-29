@@ -6,11 +6,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 
-use super::index::{to_u32, to_usize};
+use crate::backend::repr::search::{to_u32, to_usize};
 
 const FIXED_COL: u32 = u32::MAX;
 
-/// Compact 8-byte dense location of a promise's resolved body inside [`super::Resolved`].
+/// Compact 8-byte dense location of a promise's resolved body inside [`super::ResolvedCore`].
 ///
 /// `col == u32::MAX` denotes an immutable unconditional promise stored once in `fixed[slot]`;
 /// any other `col` denotes a computed promise stored in `columns[col]` at index `slot`.
@@ -54,7 +54,7 @@ impl BodyLoc {
 }
 
 /// Type-erased dense column holding `Vec<Option<B>>` for all computed promises of payload type `B`.
-pub(super) trait BodyColumn: Send + Sync {
+pub(in crate::backend::promise) trait BodyColumn: Send + Sync {
     fn as_any(&self) -> &(dyn Any + Send + Sync);
     fn get_any(&self, slot: usize) -> Option<&(dyn Any + Send + Sync)>;
     fn is_some(&self, slot: usize) -> bool;
@@ -88,9 +88,10 @@ impl<B: Send + Sync + 'static> BodyColumn for Vec<Option<B>> {
     }
 }
 
-pub(super) type MakeColumnPairFn = fn(usize) -> (Box<dyn BodyColumn>, Box<dyn Any + Send + Sync>);
+pub(in crate::backend::promise) type MakeColumnPairFn =
+    fn(usize) -> (Box<dyn BodyColumn>, Box<dyn Any + Send + Sync>);
 
-pub(super) fn make_column_pair_for<B: Send + Sync + 'static>(
+pub(in crate::backend::promise) fn make_column_pair_for<B: Send + Sync + 'static>(
     len: usize,
 ) -> (Box<dyn BodyColumn>, Box<dyn Any + Send + Sync>) {
     let mut v: Vec<Option<B>> = Vec::with_capacity(len);

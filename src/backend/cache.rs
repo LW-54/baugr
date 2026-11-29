@@ -10,32 +10,36 @@ use alloc::sync::Arc;
 use std::sync::OnceLock;
 
 #[cfg(feature = "std")]
-pub struct PlanCache<T> {
+pub(in crate::backend) struct PlanCache<T> {
     cell: OnceLock<Arc<T>>,
 }
 
 #[cfg(feature = "std")]
 impl<T> PlanCache<T> {
     #[inline]
-    pub const fn new() -> Self {
+    pub(in crate::backend) const fn new() -> Self {
         Self {
             cell: OnceLock::new(),
         }
     }
 
     #[inline]
-    pub fn get(&self) -> Option<&T> {
+    pub(in crate::backend) fn get(&self) -> Option<&T> {
         self.cell.get().map(Arc::as_ref)
     }
 
     #[inline]
-    pub fn with_plan<R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&T) -> R) -> R {
+    pub(in crate::backend) fn with_plan<R>(
+        &self,
+        init: impl FnOnce() -> T,
+        f: impl FnOnce(&T) -> R,
+    ) -> R {
         let plan = self.cell.get_or_init(|| Arc::new(init()));
         f(plan)
     }
 
     #[inline]
-    pub fn clear(&mut self) {
+    pub(in crate::backend) fn clear(&mut self) {
         self.cell = OnceLock::new();
     }
 }
@@ -53,31 +57,33 @@ impl<T> Clone for PlanCache<T> {
 }
 
 #[cfg(not(feature = "std"))]
-pub struct PlanCache<T>(core::marker::PhantomData<fn() -> T>);
+pub(in crate::backend) struct PlanCache<T>(core::marker::PhantomData<fn() -> T>);
 
 #[cfg(not(feature = "std"))]
 #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
 impl<T> PlanCache<T> {
     #[inline]
-    pub const fn new() -> Self {
+    pub(in crate::backend) const fn new() -> Self {
         Self(core::marker::PhantomData)
     }
 
     #[inline]
-    pub const fn get(&self) -> Option<&T> {
+    pub(in crate::backend) const fn get(&self) -> Option<&T> {
         None
     }
 
     #[inline]
-    pub fn with_plan<R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&T) -> R) -> R {
+    pub(in crate::backend) fn with_plan<R>(
+        &self,
+        init: impl FnOnce() -> T,
+        f: impl FnOnce(&T) -> R,
+    ) -> R {
         let plan = init();
         f(&plan)
     }
 
     #[inline]
-    pub const fn clear(&mut self) {
-        let _ = self;
-    }
+    pub(in crate::backend) const fn clear(&mut self) {}
 }
 
 #[cfg(not(feature = "std"))]

@@ -1,69 +1,28 @@
 //! Acyclic spatial containment forest & Opaque-Chamber boundaries (`arXiv:1505.01716v1` §§3.3–3.7).
+//!
+//! Internally branches across adaptive tiers:
+//! - Flat / Transparent fast paths (`opaque.is_empty()` or `parent.is_empty()`)
+//! - Zero-scratch small-forest walks (`|A| <= 32`)
+//! - $O(|A|)$ memoized bit-packed dense chamber computation (`|A| > 32`)
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
-use core::fmt;
 
-use super::index::{gallop_agent, to_u32, to_usize};
-
-/// Error returned when a containment edge violates the acyclic forest invariant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ContainmentError<A> {
-    /// An agent cannot contain itself.
-    SelfContainment(A),
-    /// Placing `child` inside `superagent` would create a containment cycle because
-    /// `child` already contains `superagent`.
-    Cycle {
-        /// Intended containing superagent.
-        superagent: A,
-        /// Intended child that already contains `superagent`.
-        child: A,
-    },
-    /// `child` is already contained inside a different superagent (preventing silent reparenting).
-    AlreadyContained {
-        /// Agent already belonging to another superagent.
-        child: A,
-        /// Currently registered containing superagent.
-        existing_parent: A,
-        /// Attempted conflicting superagent.
-        attempted_parent: A,
-    },
-}
-
-impl<A: fmt::Debug> fmt::Display for ContainmentError<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SelfContainment(a) => write!(f, "agent {a:?} cannot contain itself"),
-            Self::Cycle { superagent, child } => write!(
-                f,
-                "containment cycle: placing {child:?} inside {superagent:?} closes a cycle"
-            ),
-            Self::AlreadyContained {
-                child,
-                existing_parent,
-                attempted_parent,
-            } => write!(
-                f,
-                "agent {child:?} is already contained in {existing_parent:?}, cannot reparent into {attempted_parent:?}"
-            ),
-        }
-    }
-}
-
-impl<A: fmt::Debug> core::error::Error for ContainmentError<A> {}
+use crate::backend::repr::search::{gallop_agent, to_u32, to_usize};
+use crate::promise::ContainmentError;
 
 /// Acyclic containment forest with opaque event-horizon boundary flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Containment<A> {
-    pub agents: BTreeSet<A>,
-    pub parent: BTreeMap<A, A>,
-    pub opaque: BTreeSet<A>,
+pub(in crate::backend) struct Containment<A> {
+    pub(in crate::backend) agents: BTreeSet<A>,
+    pub(in crate::backend) parent: BTreeMap<A, A>,
+    pub(in crate::backend) opaque: BTreeSet<A>,
 }
 
 impl<A: Ord + Clone> Containment<A> {
-    pub const fn new() -> Self {
+    pub(in crate::backend) const fn new() -> Self {
         Self {
             agents: BTreeSet::new(),
             parent: BTreeMap::new(),
@@ -71,11 +30,11 @@ impl<A: Ord + Clone> Containment<A> {
         }
     }
 
-    pub fn add_agent(&mut self, agent: A) {
+    pub(in crate::backend) fn add_agent(&mut self, agent: A) {
         self.agents.insert(agent);
     }
 
-    pub fn set_opaque(&mut self, agent: A, opaque: bool) {
+    pub(in crate::backend) fn set_opaque(&mut self, agent: A, opaque: bool) {
         self.agents.insert(agent.clone());
         if opaque {
             self.opaque.insert(agent);
@@ -84,7 +43,11 @@ impl<A: Ord + Clone> Containment<A> {
         }
     }
 
-    pub fn contain(&mut self, superagent: A, child: A) -> Result<(), ContainmentError<A>> {
+    pub(in crate::backend) fn contain(
+        &mut self,
+        superagent: A,
+        child: A,
+    ) -> Result<(), ContainmentError<A>> {
         if superagent == child {
             return Err(ContainmentError::SelfContainment(child));
         }
@@ -107,14 +70,14 @@ impl<A: Ord + Clone> Containment<A> {
         Ok(())
     }
 
-    pub fn parent_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
+    pub(in crate::backend) fn parent_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
     where
         A: Borrow<Q>,
     {
         self.parent.get(agent)
     }
 
-    pub fn is_opaque<Q: ?Sized + Ord>(&self, agent: &Q) -> bool
+    pub(in crate::backend) fn is_opaque<Q: ?Sized + Ord>(&self, agent: &Q) -> bool
     where
         A: Borrow<Q>,
     {
@@ -122,7 +85,7 @@ impl<A: Ord + Clone> Containment<A> {
     }
 
     /// Nearest strict opaque ancestor ("chamber") of `agent`, or `None` at top level.
-    pub fn chamber_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
+    pub(in crate::backend) fn chamber_of<Q: ?Sized + Ord>(&self, agent: &Q) -> Option<&A>
     where
         A: Borrow<Q>,
     {
@@ -140,7 +103,7 @@ impl<A: Ord + Clone> Containment<A> {
 
     /// Precomputes the nearest strict opaque ancestor for every registered agent in $O(|A|)$
     /// via memoized parent walks over dense integer indices.
-    pub fn chamber_map(&self) -> BTreeMap<A, Option<A>> {
+    pub(in crate::backend) fn chamber_map(&self) -> BTreeMap<A, Option<A>> {
         const OPAQUE_BIT: u32 = 1u32 << 31;
         const PARENT_MASK: u32 = OPAQUE_BIT ^ u32::MAX;
         const NO_CHAMBER: u32 = PARENT_MASK;
@@ -235,10 +198,7 @@ impl<A: Ord + Clone> Containment<A> {
     }
 
     /// Borrowed zero-clone nearest-opaque-ancestor map for internal graph passes.
-    ///
-    /// Returns an empty map when no agent is marked opaque, letting hot checks
-    /// short-circuit in $O(1)$ without touching any `BTreeMap`.
-    pub fn chamber_map_ref(&self) -> BTreeMap<&A, Option<&A>> {
+    pub(in crate::backend) fn chamber_map_ref(&self) -> BTreeMap<&A, Option<&A>> {
         if self.opaque.is_empty() {
             return BTreeMap::new();
         }
@@ -249,13 +209,15 @@ impl<A: Ord + Clone> Containment<A> {
     }
 
     /// Borrowed set of agents that strictly contain at least one child.
-    ///
-    /// Used by dependency discovery to skip `is_strict_ancestor(a, b)` for leaf agents.
-    pub fn superagents_ref(&self) -> BTreeSet<&A> {
+    pub(in crate::backend) fn superagents_ref(&self) -> BTreeSet<&A> {
         self.parent.values().collect()
     }
 
-    pub fn is_strict_ancestor<Q: ?Sized + Ord>(&self, ancestor: &Q, node: &Q) -> bool
+    pub(in crate::backend) fn is_strict_ancestor<Q: ?Sized + Ord>(
+        &self,
+        ancestor: &Q,
+        node: &Q,
+    ) -> bool
     where
         A: Borrow<Q>,
     {
@@ -273,11 +235,9 @@ impl<A: Ord + Clone> Containment<A> {
         }
     }
 
-    /// Exact Opaque-Chamber relation (`noOpaqueWall_iff_sameChamberOrBorder`):
-    /// two agents have no opaque wall between them iff they share a chamber or
-    /// one is the enclosing opaque surface of the other's chamber.
+    /// Exact Opaque-Chamber relation (`noOpaqueWall_iff_sameChamberOrBorder`).
     #[inline]
-    pub fn no_opaque_wall(&self, a: &A, b: &A) -> bool {
+    pub(in crate::backend) fn no_opaque_wall(&self, a: &A, b: &A) -> bool {
         if self.opaque.is_empty() || a == b {
             return true;
         }
@@ -289,7 +249,7 @@ impl<A: Ord + Clone> Containment<A> {
     /// $O(1)$ Opaque-Chamber check using a borrowed [`Self::chamber_map_ref`] and a
     /// loop-invariant pre-fetched chamber `ca` for `a`.
     #[inline]
-    pub fn no_opaque_wall_with_cached(
+    pub(in crate::backend) fn no_opaque_wall_with_cached(
         chambers: &BTreeMap<&A, Option<&A>>,
         a: &A,
         ca: Option<&A>,

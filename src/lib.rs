@@ -58,10 +58,8 @@
 //! ```
 //!
 //! ## Modules
-//! - [`promise`]: Concrete [`Promise<A, B, V>`] type, [`Polarity`] (`+`/`-`), plain
-//!   `BTreeSet` `target` (who can bind/act) & `scope` (who can observe/assess), typed
-//!   [`PromiseHandle<B>`], generic subjective assessments `α(observer, promise) -> V`,
-//!   the Bilateral Promise Law (`can_depend`), opaque containment chambers, and
+//! - [`promise`]: Pure public interface for [`Promise<A, B, V>`], [`Polarity`] (`+`/`-`),
+//!   [`PromiseHandle<B>`], [`Observations<A, V>`], opaque containment chambers, and
 //!   single-pass acyclic resolution over [`PromiseGraph<A, V>`].
 //! - [`spacetime`]: Strict typed Semantic Spacetime γ(3,4) with 3 node meta-types
 //!   (`Event`, `Thing`, `Concept`), 4 signed link meta-types (`Near`, `±LeadsTo`,
@@ -74,7 +72,7 @@
 
 extern crate alloc;
 
-mod cache;
+mod backend;
 pub mod projection;
 pub mod promise;
 pub mod spacetime;

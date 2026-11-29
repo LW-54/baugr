@@ -7,187 +7,17 @@
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
-use super::containment::Containment;
-use super::{Behavior, ErasedPromise, Polarity};
+use crate::backend::containment::Containment;
+use crate::backend::promise::kernel::{Behavior, ErasedPromise};
+use crate::backend::repr::csr::Csr;
+use crate::backend::repr::search::{
+    NONE_U32, for_each_interned, gallop_agent, slice_contains_u32, to_u32, to_usize,
+};
+use crate::promise::Polarity;
 
-const NONE_U32: u32 = u32::MAX;
 const FLAG_IS_PLUS: u8 = 1 << 0;
 const FLAG_EXPLICIT_SCOPE: u8 = 1 << 1;
-
-#[inline]
-pub(super) fn to_usize(x: u32) -> usize {
-    usize::try_from(x).unwrap_or(0)
-}
-
-#[inline]
-pub(super) fn to_u32(x: usize) -> u32 {
-    u32::try_from(x).unwrap_or(NONE_U32)
-}
-
-/// Compact Compressed Sparse Row (CSR) adjacency list over dense `u32` IDs.
-#[derive(Clone)]
-pub(super) struct Csr {
-    offsets: Vec<usize>,
-    data: Vec<u32>,
-}
-
-impl Csr {
-    pub(super) const fn empty() -> Self {
-        Self {
-            offsets: Vec::new(),
-            data: Vec::new(),
-        }
-    }
-
-    pub(super) const fn from_raw(offsets: Vec<usize>, data: Vec<u32>) -> Self {
-        Self { offsets, data }
-    }
-
-    #[inline]
-    pub(super) const fn data_len(&self) -> usize {
-        self.data.len()
-    }
-
-    /// Builds a CSR from a slice of `(bucket_idx, item)` pairs via two-pass counting scatter.
-    pub(super) fn from_pairs(num_buckets: usize, pairs: &[(u32, u32)]) -> Self {
-        if num_buckets == 0 || pairs.is_empty() {
-            return Self::empty();
-        }
-        let mut offsets = vec![0usize; num_buckets.saturating_add(1)];
-        for &(b, _) in pairs {
-            if let Some(slot) = offsets.get_mut(to_usize(b).saturating_add(1)) {
-                *slot = slot.saturating_add(1);
-            }
-        }
-        let mut running = 0usize;
-        for slot in &mut offsets {
-            running = running.saturating_add(*slot);
-            *slot = running;
-        }
-        let mut data = vec![0u32; pairs.len()];
-        for &(b, item) in pairs {
-            let b_i = to_usize(b);
-            if b_i < num_buckets
-                && let Some(pos) = offsets.get_mut(b_i)
-            {
-                if let Some(dst) = data.get_mut(*pos) {
-                    *dst = item;
-                }
-                *pos = pos.saturating_add(1);
-            }
-        }
-        offsets.rotate_right(1);
-        if let Some(first) = offsets.first_mut() {
-            *first = 0;
-        }
-        Self { offsets, data }
-    }
-
-    #[inline]
-    pub(super) fn slice(&self, bucket: u32) -> &[u32] {
-        let i = to_usize(bucket);
-        let (Some(&start), Some(&end)) =
-            (self.offsets.get(i), self.offsets.get(i.saturating_add(1)))
-        else {
-            return &[];
-        };
-        self.data.get(start..end).unwrap_or(&[])
-    }
-
-    /// Streams every bucket's slice sequentially without per-step offset indexing.
-    #[inline]
-    pub(super) fn iter_slices(&self) -> impl Iterator<Item = &[u32]> {
-        self.offsets.windows(2).map(|w| match w {
-            &[start, end] => self.data.get(start..end).unwrap_or(&[]),
-            _ => &[],
-        })
-    }
-}
-
-#[inline]
-fn slice_contains_u32(slice: &[u32], needle: u32) -> bool {
-    if slice.len() <= 8 {
-        slice.contains(&needle)
-    } else {
-        slice.binary_search(&needle).is_ok()
-    }
-}
-
-/// Exponential (galloping) lookup for strictly ascending keys in sorted `agents`,
-/// advancing `*lo`. Hits in 1 comparison on consecutive keys and takes $O(1 + \log d)$
-/// comparisons when the index gap is $d$.
-#[inline]
-pub(super) fn gallop_agent<A: Ord>(agents: &[&A], lo: &mut usize, key: &A) -> Option<u32> {
-    let base = *lo;
-    let tail = agents.get(base..)?;
-    let &first = tail.first()?;
-    match first.cmp(key) {
-        Ordering::Equal => {
-            *lo = base.saturating_add(1);
-            return Some(to_u32(base));
-        }
-        Ordering::Greater => return None,
-        Ordering::Less => {}
-    }
-    let len = tail.len();
-    let mut prev = 1usize;
-    let mut hi = 1usize;
-    while hi < len {
-        match tail.get(hi).map(|&a| a.cmp(key)) {
-            Some(Ordering::Equal) => {
-                let found = base.saturating_add(hi);
-                *lo = found.saturating_add(1);
-                return Some(to_u32(found));
-            }
-            Some(Ordering::Greater) | None => break,
-            Some(Ordering::Less) => {
-                prev = hi.saturating_add(1);
-                hi = hi.saturating_mul(2).saturating_add(1);
-            }
-        }
-    }
-    let end = hi.min(len);
-    let sub = tail.get(prev..end)?;
-    match sub.binary_search(&key) {
-        Ok(rel) => {
-            let found = base.saturating_add(prev).saturating_add(rel);
-            *lo = found.saturating_add(1);
-            Some(to_u32(found))
-        }
-        Err(rel) => {
-            *lo = base.saturating_add(prev).saturating_add(rel);
-            None
-        }
-    }
-}
-
-/// Interns every element of sorted `set` present in sorted `agents`, passing its dense
-/// `u32` ID to `emit`. Uses direct binary search for the first element (optimal for
-/// 1-element sets and distant offsets) and exponential galloping for subsequent elements.
-#[inline]
-fn for_each_interned<A: Ord, F>(agents: &[&A], set: &BTreeSet<A>, mut emit: F)
-where
-    F: FnMut(u32),
-{
-    let mut iter = set.iter();
-    let Some(first) = iter.next() else {
-        return;
-    };
-    let mut lo = match agents.binary_search(&first) {
-        Ok(idx) => {
-            emit(to_u32(idx));
-            idx.saturating_add(1)
-        }
-        Err(idx) => idx,
-    };
-    for elem in iter {
-        if let Some(id) = gallop_agent(agents, &mut lo, elem) {
-            emit(id);
-        }
-    }
-}
 
 struct ContainmentTour {
     has_opaque: bool,
@@ -263,6 +93,8 @@ fn run_euler_dfs(
     };
     let mut timer = 0u32;
     let mut stack: Vec<(u32, usize, u32)> = Vec::new();
+    let ch_offsets = children.offsets();
+    let ch_data = children.data();
 
     for r in 0..n_agents {
         if parent_idx.get(r).copied().unwrap_or(NONE_U32) != NONE_U32 {
@@ -278,18 +110,17 @@ fn run_euler_dfs(
         } else {
             NONE_U32
         };
-        let start_off = children.offsets.get(r).copied().unwrap_or(0);
+        let start_off = ch_offsets.get(r).copied().unwrap_or(0);
         stack.push((r_u32, start_off, child_ch));
 
         while let Some((u, pos, cur_ch)) = stack.last_mut() {
             let u_idx = to_usize(*u);
-            let end = children
-                .offsets
+            let end = ch_offsets
                 .get(u_idx.saturating_add(1))
                 .copied()
                 .unwrap_or(0);
             if *pos < end {
-                let c = children.data.get(*pos).copied().unwrap_or(NONE_U32);
+                let c = ch_data.get(*pos).copied().unwrap_or(NONE_U32);
                 *pos = pos.saturating_add(1);
                 let inherited = *cur_ch;
                 let c_idx = to_usize(c);
@@ -305,7 +136,7 @@ fn run_euler_dfs(
                 } else {
                     inherited
                 };
-                let c_start = children.offsets.get(c_idx).copied().unwrap_or(0);
+                let c_start = ch_offsets.get(c_idx).copied().unwrap_or(0);
                 stack.push((c, c_start, next_ch));
             } else {
                 if let Some(slot) = tout.get_mut(u_idx) {
@@ -325,19 +156,13 @@ fn run_euler_dfs(
     }
 }
 
-/// Dense integer-interned snapshot of a [`super::PromiseGraph`] built once per graph pass.
-///
-/// - Agents `A` are mapped to dense indices `0..num_agents` (sorted by `A: Ord`).
-/// - Promises are stored in strictly ascending `PromiseId` order as `0..num_promises`.
-/// - Containment is flattened via iterative DFS into $O(1)$ Euler-tour intervals `(tin, tout)`
-///   and $O(1)$ nearest-opaque-ancestor `chamber` IDs.
-/// - Bilateral and superagent-interior candidate lists are pre-indexed in flat CSR arrays.
-pub(super) struct DenseIndex<'a, A, V> {
-    pub(super) agents: Vec<&'a A>,
-    pub(super) promises: &'a [ErasedPromise<A, V>],
-    pub(super) promiser: Vec<u32>,
+/// Dense integer-interned snapshot built once per graph discovery/lint pass.
+pub(in crate::backend::promise) struct DenseIndex<'a, A, V> {
+    pub(in crate::backend::promise) agents: Vec<&'a A>,
+    pub(in crate::backend::promise) promises: &'a [ErasedPromise<A, V>],
+    pub(in crate::backend::promise) promiser: Vec<u32>,
     flags: Vec<u8>,
-    pub(super) has_opaque: bool,
+    has_opaque: bool,
     has_containment: bool,
     chamber: Vec<u32>,
     tin: Vec<u32>,
@@ -458,13 +283,11 @@ impl DiscoveryBuffers {
                     Self::record_interior(&mut self.interior, tour, a, a_tin, a_ch, s_id, p_idx);
                 }
             });
-        } else if tour.has_containment {
-            // Default `scope == target`: reuse the just-interned `target_data` IDs with
-            // zero duplicate `binary_search` calls and zero `scope_data` storage.
-            if let Some(t_ids) = self.target_data.get(target_start..target_end) {
-                for &s_id in t_ids {
-                    Self::record_interior(&mut self.interior, tour, a, a_tin, a_ch, s_id, p_idx);
-                }
+        } else if tour.has_containment
+            && let Some(t_ids) = self.target_data.get(target_start..target_end)
+        {
+            for &s_id in t_ids {
+                Self::record_interior(&mut self.interior, tour, a, a_tin, a_ch, s_id, p_idx);
             }
         }
         self.scope_offsets.push(self.scope_data.len());
@@ -472,7 +295,7 @@ impl DiscoveryBuffers {
 }
 
 impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
-    pub(super) fn build(
+    pub(in crate::backend::promise) fn build(
         containment: &'a Containment<A>,
         promises: &'a [ErasedPromise<A, V>],
         full_discovery: bool,
@@ -561,7 +384,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
     }
 
     #[inline]
-    pub(super) fn no_opaque_wall(&self, a: u32, b: u32) -> bool {
+    pub(in crate::backend::promise) fn no_opaque_wall(&self, a: u32, b: u32) -> bool {
         if !self.has_opaque || a == b {
             return true;
         }
@@ -570,9 +393,8 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         ca == cb || ca == b || cb == a
     }
 
-    /// Opaque-wall check when `b` may be an unregistered agent (`None`).
     #[inline]
-    pub(super) fn no_opaque_wall_opt(&self, a: u32, b: Option<u32>) -> bool {
+    pub(in crate::backend::promise) fn no_opaque_wall_opt(&self, a: u32, b: Option<u32>) -> bool {
         if !self.has_opaque {
             return true;
         }
@@ -582,11 +404,12 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         )
     }
 
-    /// Visits every element of sorted `set` along with its dense `Option<u32>` agent ID,
-    /// using binary search on the first element and exponential galloping thereafter.
     #[inline]
-    pub(super) fn for_each_agent_lookup<'b, F>(&self, set: &'b BTreeSet<A>, mut f: F)
-    where
+    pub(in crate::backend::promise) fn for_each_agent_lookup<'b, F>(
+        &self,
+        set: &'b BTreeSet<A>,
+        mut f: F,
+    ) where
         F: FnMut(&'b A, Option<u32>),
     {
         let mut iter = set.iter();
@@ -610,7 +433,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
     }
 
     #[inline]
-    pub(super) fn owned_count(&self, a: u32) -> usize {
+    pub(in crate::backend::promise) fn owned_count(&self, a: u32) -> usize {
         self.by_promiser_plus
             .slice(a)
             .len()
@@ -618,7 +441,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
     }
 
     #[inline]
-    pub(super) fn owned_into(&self, a: u32, out: &mut Vec<u32>) {
+    pub(in crate::backend::promise) fn owned_into(&self, a: u32, out: &mut Vec<u32>) {
         out.clear();
         out.extend_from_slice(self.by_promiser_plus.slice(a));
         out.extend_from_slice(self.by_promiser_minus.slice(a));
@@ -640,7 +463,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
 
     /// Collects all dependencies of `p_idx` into `out` in strictly ascending `PromiseId`
     /// (`d_idx`) order, using `seen_epoch` + `epoch` for $O(1)$ zero-allocation deduplication.
-    pub(super) fn deps_into(
+    pub(in crate::backend::promise) fn deps_into(
         &self,
         p_idx: u32,
         seen_epoch: &mut [u32],
@@ -710,7 +533,6 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
                     if b == a {
                         continue;
                     }
-                    // `a ∈ d.target` already holds; default `scope == target` skips scope lookup.
                     if slice_contains_u32(p_targets, b)
                         && (!self.has_explicit_scope(d_idx)
                             || slice_contains_u32(self.scopes.slice(d_idx), a))
