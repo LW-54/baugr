@@ -107,15 +107,15 @@ pub fn project_sst<A: Ord + Clone, V>(
             LinkKind::Expresses,
             SstNode::Intent(p.id()),
         );
-
-        for dep in graph.dependencies_of(p.id()) {
-            let _ = sst.add_edge(
-                SstNode::Promise(dep),
-                LinkKind::LeadsTo,
-                SstNode::Promise(p.id()),
-            );
-        }
     }
+
+    graph.visit_all_dependencies(|dep, p_id| {
+        let _ = sst.add_edge(
+            SstNode::Promise(dep),
+            LinkKind::LeadsTo,
+            SstNode::Promise(p_id),
+        );
+    });
 
     sst
 }

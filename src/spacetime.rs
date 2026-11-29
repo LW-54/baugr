@@ -69,6 +69,7 @@ pub enum LinkKind {
 
 impl LinkKind {
     /// Returns the exact algebraic inverse `r⁻¹` satisfying `(r⁻¹)⁻¹ = r`.
+    #[inline]
     #[must_use]
     pub const fn inv(self) -> Self {
         match self {
@@ -90,6 +91,7 @@ impl LinkKind {
     /// - `Contains`: realized non-ascending (`e->e`, `e->t`, `t->t`).
     /// - `Expresses`: target is strictly `Concept` (`e->c`, `t->c`, `c->c`).
     /// - Negative links: exact antisymmetric converse of their positive duals.
+    #[inline]
     #[must_use]
     pub const fn allowed(src: NodeKind, link: Self, dst: NodeKind) -> bool {
         match link {
@@ -99,16 +101,21 @@ impl LinkKind {
                     | (NodeKind::Thing, NodeKind::Thing)
                     | (NodeKind::Concept, NodeKind::Concept)
             ),
-            Self::LeadsTo => matches!((src, dst), (NodeKind::Event, NodeKind::Event)),
+            Self::LeadsTo | Self::Follows => {
+                matches!((src, dst), (NodeKind::Event, NodeKind::Event))
+            }
             Self::Contains => matches!(
                 (src, dst),
                 (NodeKind::Event, NodeKind::Event | NodeKind::Thing)
                     | (NodeKind::Thing, NodeKind::Thing)
             ),
+            Self::ContainedBy => matches!(
+                (dst, src),
+                (NodeKind::Event, NodeKind::Event | NodeKind::Thing)
+                    | (NodeKind::Thing, NodeKind::Thing)
+            ),
             Self::Expresses => matches!(dst, NodeKind::Concept),
-            Self::Follows | Self::ContainedBy | Self::ExpressedBy => {
-                Self::allowed(dst, link.inv(), src)
-            }
+            Self::ExpressedBy => matches!(src, NodeKind::Concept),
         }
     }
 
@@ -362,12 +369,22 @@ impl<N: Ord + Clone> SstGraph<N> {
         let Some((start_ref, _)) = self.nodes.get_key_value(start) else {
             return BTreeSet::new();
         };
+        let inv = axis.inv();
         let mut adj: BTreeMap<&N, Vec<&N>> = BTreeMap::new();
-        for (u, v) in self.axis_edges(axis) {
-            if reverse {
-                adj.entry(v).or_default().push(u);
-            } else {
-                adj.entry(u).or_default().push(v);
+        for e in &self.edges {
+            if e.kind == axis {
+                if reverse {
+                    adj.entry(&e.dst).or_default().push(&e.src);
+                } else {
+                    adj.entry(&e.src).or_default().push(&e.dst);
+                }
+            }
+            if e.kind == inv {
+                if reverse {
+                    adj.entry(&e.src).or_default().push(&e.dst);
+                } else {
+                    adj.entry(&e.dst).or_default().push(&e.src);
+                }
             }
         }
 

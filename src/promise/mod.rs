@@ -74,6 +74,7 @@ pub struct PromiseHandle<B> {
 
 impl<B> PromiseHandle<B> {
     /// Returns the underlying untyped [`PromiseId`].
+    #[inline]
     #[must_use]
     pub const fn id(&self) -> PromiseId {
         self.id
@@ -121,12 +122,14 @@ impl<B> Hash for PromiseHandle<B> {
 }
 
 impl<B> From<PromiseHandle<B>> for PromiseId {
+    #[inline]
     fn from(handle: PromiseHandle<B>) -> Self {
         handle.id
     }
 }
 
 impl<B> From<&PromiseHandle<B>> for PromiseId {
+    #[inline]
     fn from(handle: &PromiseHandle<B>) -> Self {
         handle.id
     }
@@ -166,48 +169,56 @@ impl<A: fmt::Debug> fmt::Debug for PromiseRef<'_, A> {
 
 impl<'a, A> PromiseRef<'a, A> {
     /// Returns this promise's unique [`PromiseId`].
+    #[inline]
     #[must_use]
     pub const fn id(&self) -> PromiseId {
         self.id
     }
 
     /// Returns `true` if this reference points to the exact promise identified by `handle`.
+    #[inline]
     #[must_use]
     pub const fn is<B>(&self, handle: PromiseHandle<B>) -> bool {
         self.id.0 == handle.id.0
     }
 
     /// Returns the autonomous agent making this promise.
+    #[inline]
     #[must_use]
     pub const fn promiser(&self) -> &'a A {
         self.promiser
     }
 
     /// Returns the algebraic polarity (`+` offer or `-` acceptance).
+    #[inline]
     #[must_use]
     pub const fn polarity(&self) -> Polarity {
         self.polarity
     }
 
     /// Returns the intended recipients addressed by this promise (who can act on it).
+    #[inline]
     #[must_use]
     pub const fn target(&self) -> &'a BTreeSet<A> {
         self.target
     }
 
     /// Returns the visibility scope `σ` (who can observe this promise; `promiser` always observes its own).
+    #[inline]
     #[must_use]
     pub const fn scope(&self) -> &'a BTreeSet<A> {
         self.scope
     }
 
     /// Returns the [`TypeId`] of this promise's resolved payload type `B`.
+    #[inline]
     #[must_use]
     pub const fn body_type_id(&self) -> TypeId {
         self.body_type_id
     }
 
     /// Returns `true` if this promise produces payload type `B`.
+    #[inline]
     #[must_use]
     pub fn body_is<B: 'static>(&self) -> bool {
         self.body_type_id == TypeId::of::<B>()
@@ -235,12 +246,14 @@ impl<A: fmt::Debug, V: fmt::Debug> fmt::Debug for Observed<'_, A, V> {
 
 impl<'a, A, V> Observed<'a, A, V> {
     /// Returns the observed promise's resolved body if active and of type `B`.
+    #[inline]
     #[must_use]
     pub fn body<B: 'static>(&self) -> Option<&'a B> {
         self.body.and_then(|b| b.downcast_ref::<B>())
     }
 
     /// Returns `true` if the observed promise resolved to an active body (`Some(_)`).
+    #[inline]
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.body.is_some()
@@ -308,6 +321,7 @@ impl<A: fmt::Debug, V> fmt::Debug for ErasedPromise<A, V> {
 }
 
 impl<A, V> ErasedPromise<A, V> {
+    #[inline]
     const fn as_ref(&self) -> PromiseRef<'_, A> {
         PromiseRef {
             id: self.id,
@@ -319,19 +333,25 @@ impl<A, V> ErasedPromise<A, V> {
         }
     }
 
-    fn observes(&self, other: PromiseRef<'_, A>) -> bool {
-        match &self.behavior {
-            Behavior::Fixed(_) => false,
-            Behavior::Computed { observes, .. } => observes(other),
-        }
-    }
-
+    #[inline]
     fn eval(&self, observed: &[Observed<'_, A, V>]) -> Option<Box<dyn Any + Send + Sync>> {
         match &self.behavior {
             Behavior::Fixed(make_body) => Some(make_body()),
             Behavior::Computed { eval, .. } => eval(observed),
         }
     }
+}
+
+/// Borrowed precomputed containment context shared across a single graph pass.
+struct DepContext<'a, A> {
+    chambers: BTreeMap<&'a A, Option<&'a A>>,
+    superagents: BTreeSet<&'a A>,
+}
+
+/// Output of a single-pass Kahn stratification optionally retaining resolved dependency slices.
+struct Stratification<'a, A, V> {
+    strata: BTreeMap<PromiseId, usize>,
+    deps: BTreeMap<PromiseId, Vec<&'a ErasedPromise<A, V>>>,
 }
 
 /// Concrete autonomous Promise (`arXiv:0810.3294v5`, `1401.3381v1`, `2606.08552v1`).
@@ -799,28 +819,94 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         let Some(d) = self.promises.get(&dep.into()) else {
             return false;
         };
-        let chambers = self.containment.chamber_map();
-        self.can_depend_with_chambers(p, d, &chambers)
+        if d.id == p.id {
+            return false;
+        }
+        let a = &p.promiser;
+        let b = &d.promiser;
+        if a == b {
+            return true;
+        }
+        if p.polarity != d.polarity && p.target.contains(b) && d.target.contains(a) {
+            return d.scope.contains(a) && self.containment.no_opaque_wall(a, b);
+        }
+        d.scope.contains(a)
+            && self.containment.no_opaque_wall(a, b)
+            && self.containment.is_strict_ancestor(a, b)
     }
 
-    fn can_depend_with_chambers(
+    fn dep_context(&self) -> DepContext<'_, A> {
+        DepContext {
+            chambers: self.containment.chamber_map_ref(),
+            superagents: self.containment.superagents_ref(),
+        }
+    }
+
+    #[inline]
+    fn can_depend_with_cached(
         &self,
         p: &ErasedPromise<A, V>,
+        ca: Option<&A>,
+        a_is_super: bool,
         d: &ErasedPromise<A, V>,
-        chambers: &BTreeMap<A, Option<A>>,
+        ctx: &DepContext<'_, A>,
     ) -> bool {
         if d.id == p.id {
             return false;
         }
         let a = &p.promiser;
         let b = &d.promiser;
-        let in_scope = b == a || d.scope.contains(a);
-        if !in_scope || !Containment::no_opaque_wall_with_chambers(chambers, a, b) {
-            return false;
+        if a == b {
+            return true;
         }
-        let in_boundary = a == b || self.containment.is_strict_ancestor(a, b);
-        let bilateral = p.polarity != d.polarity && d.target.contains(a) && p.target.contains(b);
-        in_boundary || bilateral
+        // Fast bilateral path: keep L1-hot `p.target` & 1-byte `polarity` ahead of cold `d.*` trees.
+        if p.polarity != d.polarity && p.target.contains(b) && d.target.contains(a) {
+            return d.scope.contains(a)
+                && Containment::no_opaque_wall_with_cached(&ctx.chambers, a, ca, b);
+        }
+        // Superagent interior emergence (`a ≺⁺ b`): filter by cheap `d.scope` & O(1) chamber
+        // BEFORE walking the containment forest in `is_strict_ancestor`.
+        a_is_super
+            && d.scope.contains(a)
+            && Containment::no_opaque_wall_with_cached(&ctx.chambers, a, ca, b)
+            && self.containment.is_strict_ancestor(a, b)
+    }
+
+    fn visit_deps_for<'a, F>(
+        &'a self,
+        p: &'a ErasedPromise<A, V>,
+        ctx: &DepContext<'a, A>,
+        mut f: F,
+    ) where
+        F: FnMut(&'a ErasedPromise<A, V>),
+    {
+        let Behavior::Computed { observes, .. } = &p.behavior else {
+            return;
+        };
+        let a = &p.promiser;
+        let ca = if ctx.chambers.is_empty() {
+            None
+        } else {
+            ctx.chambers.get(a).copied().flatten()
+        };
+        let a_is_super = !ctx.superagents.is_empty() && ctx.superagents.contains(a);
+        for d in self.promises.values() {
+            if self.can_depend_with_cached(p, ca, a_is_super, d, ctx) && observes(d.as_ref()) {
+                f(d);
+            }
+        }
+    }
+
+    /// Visits every directed dependency edge `(dep, promise)` using a single shared
+    /// containment context and zero intermediate dependency vectors.
+    pub(crate) fn visit_all_dependencies<F>(&self, mut f: F)
+    where
+        F: FnMut(PromiseId, PromiseId),
+    {
+        let ctx = self.dep_context();
+        for p in self.promises.values() {
+            self.visit_deps_for(p, &ctx, |dep| f(dep.id, p.id));
+        }
     }
 
     /// Exact autonomy-, polarity-, target-, and boundary-guarded static dependencies of `promise`.
@@ -830,33 +916,29 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         let Some(p) = self.promises.get(&id) else {
             return Vec::new();
         };
-        let chambers = self.containment.chamber_map();
-        self.deps_with_chambers(p, &chambers)
-    }
-
-    fn deps_with_chambers(
-        &self,
-        p: &ErasedPromise<A, V>,
-        chambers: &BTreeMap<A, Option<A>>,
-    ) -> Vec<PromiseId> {
-        self.promises
-            .values()
-            .filter_map(|d| {
-                (self.can_depend_with_chambers(p, d, chambers) && p.observes(d.as_ref()))
-                    .then_some(d.id)
-            })
-            .collect()
+        if matches!(p.behavior, Behavior::Fixed(_)) {
+            return Vec::new();
+        }
+        let ctx = self.dep_context();
+        let mut out = Vec::new();
+        self.visit_deps_for(p, &ctx, |dep| out.push(dep.id));
+        out
     }
 
     /// Runs static structural diagnostics across targets, scopes, opaque walls, and
     /// Burgess Complete Information (`arXiv:1505.01716v1` Def. L475).
     #[must_use]
     pub fn lint(&self) -> Vec<Diagnostic<A, PromiseId>> {
-        let chambers = self.containment.chamber_map();
+        let chambers = self.containment.chamber_map_ref();
         let mut out = Vec::new();
 
         for p in self.promises.values() {
             let promiser = &p.promiser;
+            let ca = if chambers.is_empty() {
+                None
+            } else {
+                chambers.get(promiser).copied().flatten()
+            };
             for t in &p.target {
                 if !self.containment.agents.contains(t) {
                     out.push(Diagnostic::UnknownAgent {
@@ -870,7 +952,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         target: t.clone(),
                     });
                 }
-                if !Containment::no_opaque_wall_with_chambers(&chambers, promiser, t) {
+                if !Containment::no_opaque_wall_with_cached(&chambers, promiser, ca, t) {
                     out.push(Diagnostic::TargetBehindOpaqueWall {
                         promise: p.id,
                         target: t.clone(),
@@ -888,22 +970,27 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
 
             // Complete Information: if `p` depends on another promise `d` by the SAME promiser,
             // every reachable target of `p` should be able to observe `d`.
-            for dep_id in self.deps_with_chambers(p, &chambers) {
-                let Some(dep) = self.promises.get(&dep_id) else {
-                    continue;
-                };
-                if &dep.promiser != promiser {
+            // Since `d.promiser == p.promiser` unconditionally satisfies `can_depend(p, d)` for
+            // `d.id != p.id`, we only need to check same-promiser promises directly.
+            if p.target.is_empty() {
+                continue;
+            }
+            let Behavior::Computed { observes, .. } = &p.behavior else {
+                continue;
+            };
+            for dep in self.promises.values() {
+                if dep.id == p.id || &dep.promiser != promiser || !observes(dep.as_ref()) {
                     continue;
                 }
                 for t in &p.target {
-                    if !Containment::no_opaque_wall_with_chambers(&chambers, promiser, t) {
+                    if !Containment::no_opaque_wall_with_cached(&chambers, promiser, ca, t) {
                         continue;
                     }
                     let target_sees_dep = t == &dep.promiser || dep.scope.contains(t);
                     if !target_sees_dep {
                         out.push(Diagnostic::IncompleteInformation {
                             promise: p.id,
-                            dependency: dep_id,
+                            dependency: dep.id,
                             blind_target: t.clone(),
                         });
                     }
@@ -914,25 +1001,38 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         out
     }
 
-    /// Computes minimal acyclic topological stratum ranks via Kahn's algorithm.
-    ///
-    /// Every dependency `d ∈ deps(p)` receives `rank(d) < rank(p)`.
-    ///
-    /// # Errors
-    /// Returns [`CycleError`] if the observation dependency graph contains any causal cycle.
-    pub fn stratify(&self) -> Result<BTreeMap<PromiseId, usize>, CycleError<PromiseId>> {
-        let chambers = self.containment.chamber_map();
+    fn stratify_core(
+        &self,
+        collect_deps: bool,
+    ) -> Result<Stratification<'_, A, V>, CycleError<PromiseId>> {
+        let ctx = self.dep_context();
         let mut in_deg: BTreeMap<PromiseId, usize> =
             self.promises.keys().map(|id| (*id, 0usize)).collect();
         let mut dependents: BTreeMap<PromiseId, Vec<PromiseId>> = BTreeMap::new();
+        let mut deps_by_promise: BTreeMap<PromiseId, Vec<&ErasedPromise<A, V>>> = BTreeMap::new();
 
         for p in self.promises.values() {
-            let ds = self.deps_with_chambers(p, &chambers);
-            if let Some(slot) = in_deg.get_mut(&p.id) {
-                *slot = ds.len();
+            let mut deg = 0usize;
+            if collect_deps {
+                let mut ds = Vec::new();
+                self.visit_deps_for(p, &ctx, |dep| {
+                    deg = deg.saturating_add(1);
+                    dependents.entry(dep.id).or_default().push(p.id);
+                    ds.push(dep);
+                });
+                if !ds.is_empty() {
+                    deps_by_promise.insert(p.id, ds);
+                }
+            } else {
+                self.visit_deps_for(p, &ctx, |dep| {
+                    deg = deg.saturating_add(1);
+                    dependents.entry(dep.id).or_default().push(p.id);
+                });
             }
-            for d in ds {
-                dependents.entry(d).or_default().push(p.id);
+            if deg > 0
+                && let Some(slot) = in_deg.get_mut(&p.id)
+            {
+                *slot = deg;
             }
         }
 
@@ -971,7 +1071,20 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             return Err(CycleError { cycle });
         }
 
-        Ok(strata)
+        Ok(Stratification {
+            strata,
+            deps: deps_by_promise,
+        })
+    }
+
+    /// Computes minimal acyclic topological stratum ranks via Kahn's algorithm.
+    ///
+    /// Every dependency `d ∈ deps(p)` receives `rank(d) < rank(p)`.
+    ///
+    /// # Errors
+    /// Returns [`CycleError`] if the observation dependency graph contains any causal cycle.
+    pub fn stratify(&self) -> Result<BTreeMap<PromiseId, usize>, CycleError<PromiseId>> {
+        Ok(self.stratify_core(false)?.strata)
     }
 
     /// Evaluates the entire promise graph in a single topological pass under the
@@ -983,39 +1096,56 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     where
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
-        let strata = self.stratify()?;
-        let chambers = self.containment.chamber_map();
+        let Stratification {
+            strata,
+            deps: deps_by_promise,
+        } = self.stratify_core(true)?;
 
-        let mut by_stratum: BTreeMap<usize, Vec<PromiseId>> = BTreeMap::new();
-        for (&id, &rank) in &strata {
-            by_stratum.entry(rank).or_default().push(id);
+        let max_rank = strata.values().copied().max().unwrap_or(0);
+        let mut by_stratum: Vec<Vec<&ErasedPromise<A, V>>> = Vec::new();
+        if !strata.is_empty() {
+            by_stratum.resize_with(max_rank.saturating_add(1), Vec::new);
+            for (&id, &rank) in &strata {
+                if let (Some(bucket), Some(p)) = (by_stratum.get_mut(rank), self.promises.get(&id))
+                {
+                    bucket.push(p);
+                }
+            }
         }
 
         let mut bodies: BTreeMap<PromiseId, Option<Box<dyn Any + Send + Sync>>> = BTreeMap::new();
         let mut owners: BTreeMap<PromiseId, A> = BTreeMap::new();
 
-        for ids in by_stratum.values() {
-            for &id in ids {
-                let Some(p) = self.promises.get(&id) else {
-                    continue;
+        for bucket in &by_stratum {
+            for &p in bucket {
+                let result = match deps_by_promise.get(&p.id).map(Vec::as_slice) {
+                    None | Some([]) => p.eval(&[]),
+                    Some([dep]) => {
+                        let body = bodies.get(&dep.id).and_then(Option::as_deref);
+                        let val = assess(&p.promiser, dep.as_ref());
+                        let obs = Observed {
+                            promise: dep.as_ref(),
+                            body,
+                            assessment: val,
+                        };
+                        p.eval(core::slice::from_ref(&obs))
+                    }
+                    Some(deps) => {
+                        let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(deps.len());
+                        for &dep in deps {
+                            let body = bodies.get(&dep.id).and_then(Option::as_deref);
+                            let val = assess(&p.promiser, dep.as_ref());
+                            obs_slice.push(Observed {
+                                promise: dep.as_ref(),
+                                body,
+                                assessment: val,
+                            });
+                        }
+                        p.eval(&obs_slice)
+                    }
                 };
-                let dep_ids = self.deps_with_chambers(p, &chambers);
-                let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(dep_ids.len());
-                for dep_id in dep_ids {
-                    let Some(dep) = self.promises.get(&dep_id) else {
-                        continue;
-                    };
-                    let body = bodies.get(&dep_id).and_then(Option::as_deref);
-                    let val = assess(&p.promiser, dep.as_ref());
-                    obs_slice.push(Observed {
-                        promise: dep.as_ref(),
-                        body,
-                        assessment: val,
-                    });
-                }
-                let result = p.eval(&obs_slice);
-                bodies.insert(id, result);
-                owners.insert(id, p.promiser.clone());
+                bodies.insert(p.id, result);
+                owners.insert(p.id, p.promiser.clone());
             }
         }
 

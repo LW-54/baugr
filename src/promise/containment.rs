@@ -122,6 +122,9 @@ impl<A: Ord + Clone> Containment<A> {
     where
         A: Borrow<Q>,
     {
+        if self.opaque.is_empty() {
+            return None;
+        }
         let mut cur = self.parent.get(agent)?;
         loop {
             if self.opaque.contains(cur.borrow()) {
@@ -133,10 +136,34 @@ impl<A: Ord + Clone> Containment<A> {
 
     /// Precomputes the nearest strict opaque ancestor for every registered agent.
     pub fn chamber_map(&self) -> BTreeMap<A, Option<A>> {
+        if self.opaque.is_empty() {
+            return self.agents.iter().map(|a| (a.clone(), None)).collect();
+        }
         self.agents
             .iter()
             .map(|a| (a.clone(), self.chamber_of(a).cloned()))
             .collect()
+    }
+
+    /// Borrowed zero-clone nearest-opaque-ancestor map for internal graph passes.
+    ///
+    /// Returns an empty map when no agent is marked opaque, letting hot checks
+    /// short-circuit in $O(1)$ without touching any `BTreeMap`.
+    pub fn chamber_map_ref(&self) -> BTreeMap<&A, Option<&A>> {
+        if self.opaque.is_empty() {
+            return BTreeMap::new();
+        }
+        self.agents
+            .iter()
+            .map(|a| (a, self.chamber_of(a)))
+            .collect()
+    }
+
+    /// Borrowed set of agents that strictly contain at least one child.
+    ///
+    /// Used by dependency discovery to skip `is_strict_ancestor(a, b)` for leaf agents.
+    pub fn superagents_ref(&self) -> BTreeSet<&A> {
+        self.parent.values().collect()
     }
 
     pub fn is_strict_ancestor<Q: ?Sized + Ord>(&self, ancestor: &Q, node: &Q) -> bool
@@ -160,16 +187,29 @@ impl<A: Ord + Clone> Containment<A> {
     /// Exact Opaque-Chamber relation (`noOpaqueWall_iff_sameChamberOrBorder`):
     /// two agents have no opaque wall between them iff they share a chamber or
     /// one is the enclosing opaque surface of the other's chamber.
+    #[inline]
     pub fn no_opaque_wall(&self, a: &A, b: &A) -> bool {
+        if self.opaque.is_empty() || a == b {
+            return true;
+        }
         let ca = self.chamber_of(a);
         let cb = self.chamber_of(b);
         ca == cb || ca == Some(b) || cb == Some(a)
     }
 
-    /// $O(1)$ Opaque-Chamber check using a precomputed [`Self::chamber_map`].
-    pub fn no_opaque_wall_with_chambers(chambers: &BTreeMap<A, Option<A>>, a: &A, b: &A) -> bool {
-        let ca = chambers.get(a).and_then(Option::as_ref);
-        let cb = chambers.get(b).and_then(Option::as_ref);
+    /// $O(1)$ Opaque-Chamber check using a borrowed [`Self::chamber_map_ref`] and a
+    /// loop-invariant pre-fetched chamber `ca` for `a`.
+    #[inline]
+    pub fn no_opaque_wall_with_cached(
+        chambers: &BTreeMap<&A, Option<&A>>,
+        a: &A,
+        ca: Option<&A>,
+        b: &A,
+    ) -> bool {
+        if chambers.is_empty() || a == b {
+            return true;
+        }
+        let cb = chambers.get(b).copied().flatten();
         ca == cb || ca == Some(b) || cb == Some(a)
     }
 }
