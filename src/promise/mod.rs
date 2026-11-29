@@ -13,6 +13,7 @@
 //! Derived from Bergstra & Burgess (`arXiv:0810.3294v5`, `1401.3381v1`, `1411.5563`,
 //! `1505.01716v1`, `2606.08552v1`) and mirrored 1:1 by `lean/Baugr/Promise.lean`.
 
+mod columns;
 mod containment;
 mod index;
 
@@ -29,6 +30,10 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+use columns::{
+    BodyColumn, BodyLoc, ColumnPlanner, ColumnSpec, MakeColumnPairFn, is_loc_active, lookup_body,
+    make_column_pair_for,
+};
 use containment::Containment;
 pub use containment::ContainmentError;
 use index::{Csr, DenseIndex, to_u32, to_usize};
@@ -252,6 +257,9 @@ impl<'a, A, V> Observed<'a, A, V> {
     #[inline]
     #[must_use]
     pub fn body<B: 'static>(&self) -> Option<&'a B> {
+        if self.promise.body_type_id != TypeId::of::<B>() {
+            return None;
+        }
         self.body.and_then(|b| b.downcast_ref::<B>())
     }
 
@@ -264,24 +272,32 @@ impl<'a, A, V> Observed<'a, A, V> {
 }
 
 type ObservesFn<A> = Arc<dyn Fn(PromiseRef<'_, A>) -> bool + Send + Sync>;
-type EvalFn<A, V> =
-    Arc<dyn Fn(&[Observed<'_, A, V>]) -> Option<Box<dyn Any + Send + Sync>> + Send + Sync>;
+type EvalIntoFn<A, V> = Arc<dyn Fn(&[Observed<'_, A, V>], &mut dyn Any) -> bool + Send + Sync>;
 
 enum Behavior<A, V> {
-    Fixed(Arc<dyn Fn() -> Box<dyn Any + Send + Sync> + Send + Sync>),
+    Fixed(Arc<dyn Any + Send + Sync>),
     Computed {
         observes: ObservesFn<A>,
-        eval: EvalFn<A, V>,
+        eval_into: EvalIntoFn<A, V>,
+        eval_type_id: TypeId,
+        make_pair: MakeColumnPairFn,
     },
 }
 
 impl<A, V> Clone for Behavior<A, V> {
     fn clone(&self) -> Self {
         match self {
-            Self::Fixed(f) => Self::Fixed(Arc::clone(f)),
-            Self::Computed { observes, eval } => Self::Computed {
+            Self::Fixed(val) => Self::Fixed(Arc::clone(val)),
+            Self::Computed {
+                observes,
+                eval_into,
+                eval_type_id,
+                make_pair,
+            } => Self::Computed {
                 observes: Arc::clone(observes),
-                eval: Arc::clone(eval),
+                eval_into: Arc::clone(eval_into),
+                eval_type_id: *eval_type_id,
+                make_pair: *make_pair,
             },
         }
     }
@@ -344,14 +360,6 @@ impl<A, V> ErasedPromise<A, V> {
             body_type_id: self.body_type_id,
         }
     }
-
-    #[inline]
-    fn eval(&self, observed: &[Observed<'_, A, V>]) -> Option<Box<dyn Any + Send + Sync>> {
-        match &self.behavior {
-            Behavior::Fixed(make_body) => Some(make_body()),
-            Behavior::Computed { eval, .. } => eval(observed),
-        }
-    }
 }
 
 /// Borrowed precomputed containment context shared across single-promise queries.
@@ -365,6 +373,14 @@ struct DenseStratification<'a, A, V> {
     index: DenseIndex<'a, A, V>,
     ranks: Vec<usize>,
     deps: Csr,
+}
+
+/// Pre-planned typed-column storage and closure-batched execution steps for a graph.
+struct ColumnPlan<A, V> {
+    locs: Vec<BodyLoc>,
+    fixed: Vec<Arc<dyn Any + Send + Sync>>,
+    specs: Vec<ColumnSpec>,
+    eval_steps: Vec<EvalStep<A, V>>,
 }
 
 /// Concrete autonomous Promise (`arXiv:0810.3294v5`, `1401.3381v1`, `2606.08552v1`).
@@ -415,7 +431,7 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
                 target,
                 scope: None,
                 body_type_id: TypeId::of::<B>(),
-                behavior: Behavior::Fixed(Arc::new(move || Box::new(body.clone()))),
+                behavior: Behavior::Fixed(Arc::new(body)),
             },
             _body: PhantomData,
         }
@@ -446,9 +462,16 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
                 body_type_id: TypeId::of::<B>(),
                 behavior: Behavior::Computed {
                     observes: Arc::new(observes),
-                    eval: Arc::new(move |obs| {
-                        eval(obs).map(|b| -> Box<dyn Any + Send + Sync> { Box::new(b) })
+                    eval_into: Arc::new(move |obs, staging| {
+                        staging.downcast_mut::<Option<B>>().is_some_and(|slot| {
+                            let val = eval(obs);
+                            let active = val.is_some();
+                            *slot = val;
+                            active
+                        })
                     }),
+                    eval_type_id: TypeId::of::<E>(),
+                    make_pair: make_column_pair_for::<B>,
                 },
             },
             _body: PhantomData,
@@ -562,7 +585,9 @@ pub enum Diagnostic<A, P> {
 /// Resolved state of a [`PromiseGraph`] under a subjective observer-local assessment `α`.
 pub struct Resolved<A> {
     ids: Arc<[PromiseId]>,
-    bodies: Vec<Option<Box<dyn Any + Send + Sync>>>,
+    locs: Arc<[BodyLoc]>,
+    fixed: Arc<[Arc<dyn Any + Send + Sync>]>,
+    columns: Vec<Box<dyn BodyColumn>>,
     owners: Arc<[A]>,
     /// Assigned topological stratum rank per promise (`0` for root promises).
     pub strata: BTreeMap<PromiseId, usize>,
@@ -573,8 +598,8 @@ impl<A: fmt::Debug> fmt::Debug for Resolved<A> {
         let active: BTreeMap<PromiseId, bool> = self
             .ids
             .iter()
-            .zip(&self.bodies)
-            .map(|(id, body)| (*id, body.is_some()))
+            .zip(self.locs.iter())
+            .map(|(id, &loc)| (*id, is_loc_active(loc, &self.columns)))
             .collect();
         f.debug_struct("Resolved")
             .field("active", &active)
@@ -596,10 +621,16 @@ impl<A: Eq> Resolved<A> {
     #[must_use]
     pub fn get_by_id<B: 'static>(&self, id: PromiseId) -> Option<&B> {
         let idx = self.ids.binary_search(&id).ok()?;
-        self.bodies
-            .get(idx)
-            .and_then(Option::as_deref)
-            .and_then(|b| b.downcast_ref::<B>())
+        match *self.locs.get(idx)? {
+            BodyLoc::Fixed(f_i) => self.fixed.get(to_usize(f_i))?.downcast_ref::<B>(),
+            BodyLoc::Column { col, slot } => self
+                .columns
+                .get(to_usize(col))?
+                .as_any()
+                .downcast_ref::<Vec<Option<B>>>()?
+                .get(to_usize(slot))?
+                .as_ref(),
+        }
     }
 
     /// Returns `true` if `promise` resolved to an active body (`Some(_)`).
@@ -610,8 +641,8 @@ impl<A: Eq> Resolved<A> {
         self.ids
             .binary_search(&id)
             .ok()
-            .and_then(|idx| self.bodies.get(idx))
-            .is_some_and(Option::is_some)
+            .and_then(|idx| self.locs.get(idx).copied())
+            .is_some_and(|loc| is_loc_active(loc, &self.columns))
     }
 
     /// Iterates over all promise IDs owned by `agent`.
@@ -624,43 +655,30 @@ impl<A: Eq> Resolved<A> {
     }
 }
 
-enum CompiledBehavior<A, V> {
-    Fixed(Arc<dyn Fn() -> Box<dyn Any + Send + Sync> + Send + Sync>),
-    Computed(EvalFn<A, V>),
-}
-
-impl<A, V> Clone for CompiledBehavior<A, V> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Fixed(f) => Self::Fixed(Arc::clone(f)),
-            Self::Computed(eval) => Self::Computed(Arc::clone(eval)),
-        }
-    }
-}
-
-struct CompiledPromise<A, V> {
+/// Cold read-only metadata needed only when a promise is observed as a dependency.
+struct DepMeta<A> {
     id: PromiseId,
+    loc: BodyLoc,
     polarity: Polarity,
     target: BTreeSet<A>,
     scope: Option<BTreeSet<A>>,
     body_type_id: TypeId,
-    behavior: CompiledBehavior<A, V>,
 }
 
-impl<A: Clone, V> Clone for CompiledPromise<A, V> {
+impl<A: Clone> Clone for DepMeta<A> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
+            loc: self.loc,
             polarity: self.polarity,
             target: self.target.clone(),
             scope: self.scope.clone(),
             body_type_id: self.body_type_id,
-            behavior: self.behavior.clone(),
         }
     }
 }
 
-impl<A, V> CompiledPromise<A, V> {
+impl<A> DepMeta<A> {
     #[inline]
     const fn effective_scope(&self) -> &BTreeSet<A> {
         match &self.scope {
@@ -680,12 +698,24 @@ impl<A, V> CompiledPromise<A, V> {
             body_type_id: self.body_type_id,
         }
     }
+}
 
-    #[inline]
-    fn eval(&self, observed: &[Observed<'_, A, V>]) -> Option<Box<dyn Any + Send + Sync>> {
-        match &self.behavior {
-            CompiledBehavior::Fixed(make_body) => Some(make_body()),
-            CompiledBehavior::Computed(eval) => eval(observed),
+/// Hot 32-byte execution record stored sequentially in batched topological order
+/// `(rank, eval_type_id, promise_idx)` for computed promises only (`Fixed` skipped).
+struct EvalStep<A, V> {
+    owner_idx: u32,
+    col_idx: u32,
+    slot_idx: u32,
+    eval_into: EvalIntoFn<A, V>,
+}
+
+impl<A, V> Clone for EvalStep<A, V> {
+    fn clone(&self) -> Self {
+        Self {
+            owner_idx: self.owner_idx,
+            col_idx: self.col_idx,
+            slot_idx: self.slot_idx,
+            eval_into: Arc::clone(&self.eval_into),
         }
     }
 }
@@ -694,15 +724,18 @@ impl<A, V> CompiledPromise<A, V> {
 /// sweeps over a [`PromiseGraph`].
 ///
 /// Built once via [`PromiseGraph::compile`], which validates acyclicity and freezes
-/// dependency discovery, opaque-chamber boundaries, and topological strata so every
-/// subsequent [`CompiledGraph::resolve`] runs infallibly without rebuilding indices
-/// or re-invoking observation filters.
+/// dependency discovery, opaque-chamber boundaries, topological strata, and typed
+/// column storage so every subsequent [`CompiledGraph::resolve`] runs infallibly
+/// without rebuilding indices, re-invoking observation filters, or per-promise boxing.
 pub struct CompiledGraph<A, V> {
     ids: Arc<[PromiseId]>,
+    locs: Arc<[BodyLoc]>,
+    fixed: Arc<[Arc<dyn Any + Send + Sync>]>,
     owners: Arc<[A]>,
-    promises: Vec<CompiledPromise<A, V>>,
-    eval_order: Vec<u32>,
-    deps: Csr,
+    dep_metas: Vec<DepMeta<A>>,
+    column_specs: Vec<ColumnSpec>,
+    eval_steps: Vec<EvalStep<A, V>>,
+    step_deps: Csr,
     strata: BTreeMap<PromiseId, usize>,
 }
 
@@ -710,10 +743,13 @@ impl<A: Clone, V> Clone for CompiledGraph<A, V> {
     fn clone(&self) -> Self {
         Self {
             ids: Arc::clone(&self.ids),
+            locs: Arc::clone(&self.locs),
+            fixed: Arc::clone(&self.fixed),
             owners: Arc::clone(&self.owners),
-            promises: self.promises.clone(),
-            eval_order: self.eval_order.clone(),
-            deps: self.deps.clone(),
+            dep_metas: self.dep_metas.clone(),
+            column_specs: self.column_specs.clone(),
+            eval_steps: self.eval_steps.clone(),
+            step_deps: self.step_deps.clone(),
             strata: self.strata.clone(),
         }
     }
@@ -722,7 +758,7 @@ impl<A: Clone, V> Clone for CompiledGraph<A, V> {
 impl<A: fmt::Debug, V> fmt::Debug for CompiledGraph<A, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledGraph")
-            .field("len", &self.promises.len())
+            .field("len", &self.ids.len())
             .field("strata", &self.strata)
             .finish_non_exhaustive()
     }
@@ -733,14 +769,14 @@ impl<A, V> CompiledGraph<A, V> {
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.promises.len()
+        self.dep_metas.len()
     }
 
     /// Returns `true` if this execution plan contains no promises.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.promises.is_empty()
+        self.dep_metas.is_empty()
     }
 
     /// Returns the precomputed topological stratum ranks (`0` for root promises).
@@ -753,7 +789,7 @@ impl<A, V> CompiledGraph<A, V> {
     #[inline]
     fn build_observed<'a, F>(
         &'a self,
-        bodies_dense: &'a [Option<Box<dyn Any + Send + Sync>>],
+        columns: &'a [Box<dyn BodyColumn>],
         promiser: &A,
         d_idx: u32,
         assess: &mut F,
@@ -762,10 +798,10 @@ impl<A, V> CompiledGraph<A, V> {
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
         let d_i = to_usize(d_idx);
-        let dep = self.promises.get(d_i)?;
+        let meta = self.dep_metas.get(d_i)?;
         let dep_owner = self.owners.get(d_i)?;
-        let body = bodies_dense.get(d_i).and_then(Option::as_deref);
-        let dep_ref = dep.as_ref(dep_owner);
+        let body = lookup_body(meta.loc, &self.fixed, columns);
+        let dep_ref = meta.as_ref(dep_owner);
         let assessment = assess(promiser, dep_ref);
         Some(Observed {
             promise: dep_ref,
@@ -774,63 +810,68 @@ impl<A, V> CompiledGraph<A, V> {
         })
     }
 
-    fn eval_promise<F>(
+    fn eval_step<F>(
         &self,
-        bodies_dense: &[Option<Box<dyn Any + Send + Sync>>],
-        p: &CompiledPromise<A, V>,
+        columns: &[Box<dyn BodyColumn>],
         promiser: &A,
+        eval_into: &EvalIntoFn<A, V>,
         dep_slice: &[u32],
+        staging: &mut dyn Any,
         assess: &mut F,
-    ) -> Option<Box<dyn Any + Send + Sync>>
+    ) -> bool
     where
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
         match dep_slice {
-            [] => p.eval(&[]),
-            &[d0] => self
-                .build_observed(bodies_dense, promiser, d0, assess)
-                .map_or_else(|| p.eval(&[]), |o0| p.eval(&[o0])),
+            [] => eval_into(&[], staging),
+            &[d0] => {
+                if let Some(o0) = self.build_observed(columns, promiser, d0, assess) {
+                    eval_into(&[o0], staging)
+                } else {
+                    eval_into(&[], staging)
+                }
+            }
             &[d0, d1] => {
                 if let (Some(o0), Some(o1)) = (
-                    self.build_observed(bodies_dense, promiser, d0, assess),
-                    self.build_observed(bodies_dense, promiser, d1, assess),
+                    self.build_observed(columns, promiser, d0, assess),
+                    self.build_observed(columns, promiser, d1, assess),
                 ) {
-                    p.eval(&[o0, o1])
+                    eval_into(&[o0, o1], staging)
                 } else {
-                    p.eval(&[])
+                    eval_into(&[], staging)
                 }
             }
             &[d0, d1, d2] => {
                 if let (Some(o0), Some(o1), Some(o2)) = (
-                    self.build_observed(bodies_dense, promiser, d0, assess),
-                    self.build_observed(bodies_dense, promiser, d1, assess),
-                    self.build_observed(bodies_dense, promiser, d2, assess),
+                    self.build_observed(columns, promiser, d0, assess),
+                    self.build_observed(columns, promiser, d1, assess),
+                    self.build_observed(columns, promiser, d2, assess),
                 ) {
-                    p.eval(&[o0, o1, o2])
+                    eval_into(&[o0, o1, o2], staging)
                 } else {
-                    p.eval(&[])
+                    eval_into(&[], staging)
                 }
             }
             &[d0, d1, d2, d3] => {
                 if let (Some(o0), Some(o1), Some(o2), Some(o3)) = (
-                    self.build_observed(bodies_dense, promiser, d0, assess),
-                    self.build_observed(bodies_dense, promiser, d1, assess),
-                    self.build_observed(bodies_dense, promiser, d2, assess),
-                    self.build_observed(bodies_dense, promiser, d3, assess),
+                    self.build_observed(columns, promiser, d0, assess),
+                    self.build_observed(columns, promiser, d1, assess),
+                    self.build_observed(columns, promiser, d2, assess),
+                    self.build_observed(columns, promiser, d3, assess),
                 ) {
-                    p.eval(&[o0, o1, o2, o3])
+                    eval_into(&[o0, o1, o2, o3], staging)
                 } else {
-                    p.eval(&[])
+                    eval_into(&[], staging)
                 }
             }
             many => {
                 let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
                 for &d_idx in many {
-                    if let Some(obs) = self.build_observed(bodies_dense, promiser, d_idx, assess) {
+                    if let Some(obs) = self.build_observed(columns, promiser, d_idx, assess) {
                         obs_slice.push(obs);
                     }
                 }
-                p.eval(&obs_slice)
+                eval_into(&obs_slice, staging)
             }
         }
     }
@@ -842,30 +883,41 @@ impl<A, V> CompiledGraph<A, V> {
     where
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
-        let n = self.promises.len();
-        let mut bodies_dense: Vec<Option<Box<dyn Any + Send + Sync>>> = Vec::with_capacity(n);
-        bodies_dense.resize_with(n, || None);
+        let k = self.column_specs.len();
+        let mut columns: Vec<Box<dyn BodyColumn>> = Vec::with_capacity(k);
+        let mut staging: Vec<Box<dyn Any + Send + Sync>> = Vec::with_capacity(k);
+        for &spec in &self.column_specs {
+            let (col, stage) = spec.alloc_pair();
+            columns.push(col);
+            staging.push(stage);
+        }
 
-        for &p_u32 in &self.eval_order {
-            let p_i = to_usize(p_u32);
-            let (Some(p), Some(promiser)) = (self.promises.get(p_i), self.owners.get(p_i)) else {
+        for (step, dep_slice) in self.eval_steps.iter().zip(self.step_deps.iter_slices()) {
+            let Some(promiser) = self.owners.get(to_usize(step.owner_idx)) else {
                 continue;
             };
-            let result = self.eval_promise(
-                &bodies_dense,
-                p,
+            let col_i = to_usize(step.col_idx);
+            let Some(stage) = staging.get_mut(col_i) else {
+                continue;
+            };
+            let active = self.eval_step(
+                &columns,
                 promiser,
-                self.deps.slice(p_u32),
+                &step.eval_into,
+                dep_slice,
+                stage.as_mut(),
                 &mut assess,
             );
-            if let Some(slot) = bodies_dense.get_mut(p_i) {
-                *slot = result;
+            if active && let Some(col) = columns.get_mut(col_i) {
+                col.commit_slot(stage.as_mut(), to_usize(step.slot_idx));
             }
         }
 
         Resolved {
             ids: Arc::clone(&self.ids),
-            bodies: bodies_dense,
+            locs: Arc::clone(&self.locs),
+            fixed: Arc::clone(&self.fixed),
+            columns,
             owners: Arc::clone(&self.owners),
             strata: self.strata.clone(),
         }
@@ -1426,7 +1478,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     #[inline]
     fn build_observed<'a, F>(
         index: &DenseIndex<'a, A, V>,
-        bodies_dense: &'a [Option<Box<dyn Any + Send + Sync>>],
+        locs: &[BodyLoc],
+        fixed: &'a [Arc<dyn Any + Send + Sync>],
+        columns: &'a [Box<dyn BodyColumn>],
         promiser: &A,
         d_idx: u32,
         assess: &mut F,
@@ -1436,7 +1490,8 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     {
         let d_i = to_usize(d_idx);
         let &dep = index.promises.get(d_i)?;
-        let body = bodies_dense.get(d_i).and_then(Option::as_deref);
+        let loc = locs.get(d_i).copied()?;
+        let body = lookup_body(loc, fixed, columns);
         let dep_ref = dep.as_ref();
         let assessment = assess(promiser, dep_ref);
         Some(Observed {
@@ -1446,64 +1501,136 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         })
     }
 
-    fn eval_promise<F>(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_step<F>(
         index: &DenseIndex<'_, A, V>,
-        bodies_dense: &[Option<Box<dyn Any + Send + Sync>>],
-        p: &ErasedPromise<A, V>,
+        locs: &[BodyLoc],
+        fixed: &[Arc<dyn Any + Send + Sync>],
+        columns: &[Box<dyn BodyColumn>],
+        promiser: &A,
+        eval_into: &EvalIntoFn<A, V>,
         dep_slice: &[u32],
+        staging: &mut dyn Any,
         assess: &mut F,
-    ) -> Option<Box<dyn Any + Send + Sync>>
+    ) -> bool
     where
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
         match dep_slice {
-            [] => p.eval(&[]),
-            &[d0] => Self::build_observed(index, bodies_dense, &p.promiser, d0, assess)
-                .map_or_else(|| p.eval(&[]), |o0| p.eval(&[o0])),
+            [] => eval_into(&[], staging),
+            &[d0] => {
+                if let Some(o0) =
+                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess)
+                {
+                    eval_into(&[o0], staging)
+                } else {
+                    eval_into(&[], staging)
+                }
+            }
             &[d0, d1] => {
                 if let (Some(o0), Some(o1)) = (
-                    Self::build_observed(index, bodies_dense, &p.promiser, d0, assess),
-                    Self::build_observed(index, bodies_dense, &p.promiser, d1, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d1, assess),
                 ) {
-                    p.eval(&[o0, o1])
+                    eval_into(&[o0, o1], staging)
                 } else {
-                    p.eval(&[])
+                    eval_into(&[], staging)
                 }
             }
             &[d0, d1, d2] => {
                 if let (Some(o0), Some(o1), Some(o2)) = (
-                    Self::build_observed(index, bodies_dense, &p.promiser, d0, assess),
-                    Self::build_observed(index, bodies_dense, &p.promiser, d1, assess),
-                    Self::build_observed(index, bodies_dense, &p.promiser, d2, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d1, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d2, assess),
                 ) {
-                    p.eval(&[o0, o1, o2])
+                    eval_into(&[o0, o1, o2], staging)
                 } else {
-                    p.eval(&[])
+                    eval_into(&[], staging)
                 }
             }
             &[d0, d1, d2, d3] => {
                 if let (Some(o0), Some(o1), Some(o2), Some(o3)) = (
-                    Self::build_observed(index, bodies_dense, &p.promiser, d0, assess),
-                    Self::build_observed(index, bodies_dense, &p.promiser, d1, assess),
-                    Self::build_observed(index, bodies_dense, &p.promiser, d2, assess),
-                    Self::build_observed(index, bodies_dense, &p.promiser, d3, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d1, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d2, assess),
+                    Self::build_observed(index, locs, fixed, columns, promiser, d3, assess),
                 ) {
-                    p.eval(&[o0, o1, o2, o3])
+                    eval_into(&[o0, o1, o2, o3], staging)
                 } else {
-                    p.eval(&[])
+                    eval_into(&[], staging)
                 }
             }
             many => {
                 let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
                 for &d_idx in many {
                     if let Some(obs) =
-                        Self::build_observed(index, bodies_dense, &p.promiser, d_idx, assess)
+                        Self::build_observed(index, locs, fixed, columns, promiser, d_idx, assess)
                     {
                         obs_slice.push(obs);
                     }
                 }
-                p.eval(&obs_slice)
+                eval_into(&obs_slice, staging)
             }
+        }
+    }
+
+    /// Assigns dense [`BodyLoc`]s and batched topological order `(rank, eval_type_id, p_i)`
+    /// across fixed and computed promises for zero-per-promise-allocation column evaluation.
+    fn plan_columns(promises: &[&ErasedPromise<A, V>], ranks: &[usize]) -> ColumnPlan<A, V> {
+        let n = promises.len();
+        let mut planner = ColumnPlanner::new();
+        let mut locs = vec![BodyLoc::Fixed(0); n];
+        let mut computed_keys: Vec<(usize, TypeId, u32)> = Vec::with_capacity(n);
+
+        for (p_i, (&p, &rank)) in promises.iter().zip(ranks).enumerate() {
+            match &p.behavior {
+                Behavior::Fixed(val) => {
+                    if let Some(slot) = locs.get_mut(p_i) {
+                        *slot = planner.add_fixed(Arc::clone(val));
+                    }
+                }
+                Behavior::Computed { eval_type_id, .. } => {
+                    computed_keys.push((rank, *eval_type_id, to_u32(p_i)));
+                }
+            }
+        }
+
+        // Batch identical closure types within each stratum for BTB & L1i/L1d locality
+        // (valid under `stratification_independent`: every dep has strictly smaller `rank`).
+        computed_keys.sort_unstable();
+
+        let mut eval_steps = Vec::with_capacity(computed_keys.len());
+        for (_, _, p_u32) in computed_keys {
+            let p_i = to_usize(p_u32);
+            let Some(&p) = promises.get(p_i) else {
+                continue;
+            };
+            if let Behavior::Computed {
+                eval_into,
+                make_pair,
+                ..
+            } = &p.behavior
+            {
+                let loc = planner.add_computed(p.body_type_id, *make_pair);
+                if let Some(slot) = locs.get_mut(p_i) {
+                    *slot = loc;
+                }
+                if let BodyLoc::Column { col, slot } = loc {
+                    eval_steps.push(EvalStep {
+                        owner_idx: p_u32,
+                        col_idx: col,
+                        slot_idx: slot,
+                        eval_into: Arc::clone(eval_into),
+                    });
+                }
+            }
+        }
+
+        ColumnPlan {
+            locs,
+            fixed: planner.fixed,
+            specs: planner.specs,
+            eval_steps,
         }
     }
 
@@ -1520,18 +1647,57 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         let n = index.promises.len();
         let order = stratum_order(&ranks);
 
-        let mut bodies_dense: Vec<Option<Box<dyn Any + Send + Sync>>> = Vec::with_capacity(n);
-        bodies_dense.resize_with(n, || None);
+        // One-shot linear planning: zero `TypeId` sort, zero `EvalStep` vec, zero `Arc::clone` of eval closures.
+        let mut planner = ColumnPlanner::new();
+        let mut locs = vec![BodyLoc::Fixed(0); n];
+        for (p_i, &p) in index.promises.iter().enumerate() {
+            if let Some(slot) = locs.get_mut(p_i) {
+                *slot = match &p.behavior {
+                    Behavior::Fixed(val) => planner.add_fixed(Arc::clone(val)),
+                    Behavior::Computed { make_pair, .. } => {
+                        planner.add_computed(p.body_type_id, *make_pair)
+                    }
+                };
+            }
+        }
+
+        let k = planner.specs.len();
+        let mut columns: Vec<Box<dyn BodyColumn>> = Vec::with_capacity(k);
+        let mut staging: Vec<Box<dyn Any + Send + Sync>> = Vec::with_capacity(k);
+        for &spec in &planner.specs {
+            let (col, stage) = spec.alloc_pair();
+            columns.push(col);
+            staging.push(stage);
+        }
 
         for p_u32 in order {
             let p_i = to_usize(p_u32);
             let Some(&p) = index.promises.get(p_i) else {
                 continue;
             };
-            let result =
-                Self::eval_promise(&index, &bodies_dense, p, deps.slice(p_u32), &mut assess);
-            if let Some(slot) = bodies_dense.get_mut(p_i) {
-                *slot = result;
+            let Behavior::Computed { eval_into, .. } = &p.behavior else {
+                continue;
+            };
+            let Some(BodyLoc::Column { col, slot }) = locs.get(p_i).copied() else {
+                continue;
+            };
+            let col_i = to_usize(col);
+            let Some(stage) = staging.get_mut(col_i) else {
+                continue;
+            };
+            let active = Self::eval_step(
+                &index,
+                &locs,
+                &planner.fixed,
+                &columns,
+                &p.promiser,
+                eval_into,
+                deps.slice(p_u32),
+                stage.as_mut(),
+                &mut assess,
+            );
+            if active && let Some(c) = columns.get_mut(col_i) {
+                c.commit_slot(stage.as_mut(), to_usize(slot));
             }
         }
 
@@ -1544,7 +1710,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
 
         Ok(Resolved {
             ids,
-            bodies: bodies_dense,
+            locs: Arc::from(locs),
+            fixed: Arc::from(planner.fixed),
+            columns,
             owners,
             strata,
         })
@@ -1555,40 +1723,54 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     ///
     /// Performs dependency discovery, opaque-chamber validation, and topological
     /// stratification once so subsequent sweeps execute infallibly with zero graph
-    /// re-indexing or observation-filter re-evaluation.
+    /// re-indexing, zero observation-filter re-evaluation, and typed column storage.
     ///
     /// # Errors
     /// Returns [`CycleError`] if the graph contains a causal dependency cycle.
     pub fn compile(&self) -> Result<CompiledGraph<A, V>, CycleError<PromiseId>> {
         let DenseStratification { index, ranks, deps } = self.stratify_dense(true)?;
-        let eval_order = stratum_order(&ranks);
+        let ColumnPlan {
+            locs,
+            fixed,
+            specs: column_specs,
+            eval_steps,
+        } = Self::plan_columns(&index.promises, &ranks);
+
+        // Repack dependency lists sequentially by `step_idx` for linear L1d streaming.
+        let mut step_dep_offsets = Vec::with_capacity(eval_steps.len().saturating_add(1));
+        step_dep_offsets.push(0usize);
+        let mut step_dep_data = Vec::with_capacity(eval_steps.len().saturating_mul(2));
+        for step in &eval_steps {
+            step_dep_data.extend_from_slice(deps.slice(step.owner_idx));
+            step_dep_offsets.push(step_dep_data.len());
+        }
+        let step_deps = Csr::from_raw(step_dep_offsets, step_dep_data);
+
         let ids: Arc<[PromiseId]> = index.promises.iter().map(|p| p.id).collect();
         let owners: Arc<[A]> = index.promises.iter().map(|p| p.promiser.clone()).collect();
-
-        let mut promises = Vec::with_capacity(index.promises.len());
+        let mut dep_metas = Vec::with_capacity(index.promises.len());
         let mut strata = BTreeMap::new();
-        for (&p, &rank) in index.promises.iter().zip(&ranks) {
+        for ((&p, &rank), &loc) in index.promises.iter().zip(&ranks).zip(&locs) {
             strata.insert(p.id, rank);
-            let behavior = match &p.behavior {
-                Behavior::Fixed(make_body) => CompiledBehavior::Fixed(Arc::clone(make_body)),
-                Behavior::Computed { eval, .. } => CompiledBehavior::Computed(Arc::clone(eval)),
-            };
-            promises.push(CompiledPromise {
+            dep_metas.push(DepMeta {
                 id: p.id,
+                loc,
                 polarity: p.polarity,
                 target: p.target.clone(),
                 scope: p.scope.clone(),
                 body_type_id: p.body_type_id,
-                behavior,
             });
         }
 
         Ok(CompiledGraph {
             ids,
+            locs: Arc::from(locs),
+            fixed: Arc::from(fixed),
             owners,
-            promises,
-            eval_order,
-            deps,
+            dep_metas,
+            column_specs,
+            eval_steps,
+            step_deps,
             strata,
         })
     }

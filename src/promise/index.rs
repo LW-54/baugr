@@ -90,6 +90,15 @@ impl Csr {
         };
         self.data.get(start..end).unwrap_or(&[])
     }
+
+    /// Streams every bucket's slice sequentially without per-step offset indexing.
+    #[inline]
+    pub(super) fn iter_slices(&self) -> impl Iterator<Item = &[u32]> {
+        self.offsets.windows(2).map(|w| match w {
+            &[start, end] => self.data.get(start..end).unwrap_or(&[]),
+            _ => &[],
+        })
+    }
 }
 
 #[inline]
