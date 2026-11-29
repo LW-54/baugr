@@ -13,6 +13,7 @@
 //! Derived from Bergstra & Burgess (`arXiv:0810.3294v5`, `1401.3381v1`, `1411.5563`,
 //! `1505.01716v1`, `2606.08552v1`) and mirrored 1:1 by `lean/Baugr/Promise.lean`.
 
+mod cache;
 mod columns;
 mod containment;
 mod index;
@@ -30,6 +31,7 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+use cache::PlanCache;
 use columns::{
     BodyColumn, BodyLoc, ColumnPlanner, ColumnSpec, MakeColumnPairFn, is_loc_active, lookup_body,
     make_column_pair_for,
@@ -369,18 +371,33 @@ struct DepContext<'a, A> {
 }
 
 /// Output of a single-pass dense Kahn stratification optionally retaining CSR dependencies.
-struct DenseStratification<'a, A, V> {
-    index: DenseIndex<'a, A, V>,
+struct DenseStratification {
     ranks: Vec<usize>,
     deps: Csr,
 }
 
-/// Pre-planned typed-column storage and closure-batched execution steps for a graph.
-struct ColumnPlan<A, V> {
-    locs: Vec<BodyLoc>,
-    fixed: Vec<Arc<dyn Any + Send + Sync>>,
-    specs: Vec<ColumnSpec>,
-    eval_steps: Vec<EvalStep<A, V>>,
+/// Hot 12-byte execution step stored sequentially in batched topological order
+/// `(rank, eval_type_id, promise)` for computed promises only (`Fixed` skipped).
+#[derive(Clone, Copy)]
+struct StepLoc {
+    promise: u32,
+    col: u32,
+    slot: u32,
+}
+
+/// Internal acyclic execution plan lazily compiled and cached inside [`PromiseGraph`].
+///
+/// References [`PromiseGraph::promises`] directly by dense `u32` index (`promise_idx`),
+/// avoiding any cloning of `target`, `scope`, or `eval_into` closures during plan construction.
+struct CompiledPlan<A> {
+    ids: Arc<[PromiseId]>,
+    locs: Arc<[BodyLoc]>,
+    fixed: Arc<[Arc<dyn Any + Send + Sync>]>,
+    owners: Arc<[A]>,
+    column_specs: Vec<ColumnSpec>,
+    steps: Vec<StepLoc>,
+    step_deps: Csr,
+    strata: BTreeMap<PromiseId, usize>,
 }
 
 /// Concrete autonomous Promise (`arXiv:0810.3294v5`, `1401.3381v1`, `2606.08552v1`).
@@ -621,15 +638,18 @@ impl<A: Eq> Resolved<A> {
     #[must_use]
     pub fn get_by_id<B: 'static>(&self, id: PromiseId) -> Option<&B> {
         let idx = self.ids.binary_search(&id).ok()?;
-        match *self.locs.get(idx)? {
-            BodyLoc::Fixed(f_i) => self.fixed.get(to_usize(f_i))?.downcast_ref::<B>(),
-            BodyLoc::Column { col, slot } => self
-                .columns
+        let loc = *self.locs.get(idx)?;
+        if let Some(f_i) = loc.as_fixed() {
+            self.fixed.get(to_usize(f_i))?.downcast_ref::<B>()
+        } else if let Some((col, slot)) = loc.as_column() {
+            self.columns
                 .get(to_usize(col))?
                 .as_any()
                 .downcast_ref::<Vec<Option<B>>>()?
                 .get(to_usize(slot))?
-                .as_ref(),
+                .as_ref()
+        } else {
+            None
         }
     }
 
@@ -655,288 +675,16 @@ impl<A: Eq> Resolved<A> {
     }
 }
 
-/// Cold read-only metadata needed only when a promise is observed as a dependency.
-struct DepMeta<A> {
-    id: PromiseId,
-    loc: BodyLoc,
-    polarity: Polarity,
-    target: BTreeSet<A>,
-    scope: Option<BTreeSet<A>>,
-    body_type_id: TypeId,
-}
-
-impl<A: Clone> Clone for DepMeta<A> {
-    fn clone(&self) -> Self {
-        Self {
-            id: self.id,
-            loc: self.loc,
-            polarity: self.polarity,
-            target: self.target.clone(),
-            scope: self.scope.clone(),
-            body_type_id: self.body_type_id,
-        }
-    }
-}
-
-impl<A> DepMeta<A> {
-    #[inline]
-    const fn effective_scope(&self) -> &BTreeSet<A> {
-        match &self.scope {
-            Some(s) => s,
-            None => &self.target,
-        }
-    }
-
-    #[inline]
-    const fn as_ref<'a>(&'a self, promiser: &'a A) -> PromiseRef<'a, A> {
-        PromiseRef {
-            id: self.id,
-            promiser,
-            polarity: self.polarity,
-            target: &self.target,
-            scope: self.effective_scope(),
-            body_type_id: self.body_type_id,
-        }
-    }
-}
-
-/// Hot 32-byte execution record stored sequentially in batched topological order
-/// `(rank, eval_type_id, promise_idx)` for computed promises only (`Fixed` skipped).
-struct EvalStep<A, V> {
-    owner_idx: u32,
-    col_idx: u32,
-    slot_idx: u32,
-    eval_into: EvalIntoFn<A, V>,
-}
-
-impl<A, V> Clone for EvalStep<A, V> {
-    fn clone(&self) -> Self {
-        Self {
-            owner_idx: self.owner_idx,
-            col_idx: self.col_idx,
-            slot_idx: self.slot_idx,
-            eval_into: Arc::clone(&self.eval_into),
-        }
-    }
-}
-
-/// Pre-compiled, acyclic, immutable execution plan for repeated subjective resolution
-/// sweeps over a [`PromiseGraph`].
-///
-/// Built once via [`PromiseGraph::compile`], which validates acyclicity and freezes
-/// dependency discovery, opaque-chamber boundaries, topological strata, and typed
-/// column storage so every subsequent [`CompiledGraph::resolve`] runs infallibly
-/// without rebuilding indices, re-invoking observation filters, or per-promise boxing.
-pub struct CompiledGraph<A, V> {
-    ids: Arc<[PromiseId]>,
-    locs: Arc<[BodyLoc]>,
-    fixed: Arc<[Arc<dyn Any + Send + Sync>]>,
-    owners: Arc<[A]>,
-    dep_metas: Vec<DepMeta<A>>,
-    column_specs: Vec<ColumnSpec>,
-    eval_steps: Vec<EvalStep<A, V>>,
-    step_deps: Csr,
-    strata: BTreeMap<PromiseId, usize>,
-}
-
-impl<A: Clone, V> Clone for CompiledGraph<A, V> {
-    fn clone(&self) -> Self {
-        Self {
-            ids: Arc::clone(&self.ids),
-            locs: Arc::clone(&self.locs),
-            fixed: Arc::clone(&self.fixed),
-            owners: Arc::clone(&self.owners),
-            dep_metas: self.dep_metas.clone(),
-            column_specs: self.column_specs.clone(),
-            eval_steps: self.eval_steps.clone(),
-            step_deps: self.step_deps.clone(),
-            strata: self.strata.clone(),
-        }
-    }
-}
-
-impl<A: fmt::Debug, V> fmt::Debug for CompiledGraph<A, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompiledGraph")
-            .field("len", &self.ids.len())
-            .field("strata", &self.strata)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<A, V> CompiledGraph<A, V> {
-    /// Returns the number of compiled promises in this execution plan.
-    #[inline]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.dep_metas.len()
-    }
-
-    /// Returns `true` if this execution plan contains no promises.
-    #[inline]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.dep_metas.is_empty()
-    }
-
-    /// Returns the precomputed topological stratum ranks (`0` for root promises).
-    #[inline]
-    #[must_use]
-    pub const fn strata(&self) -> &BTreeMap<PromiseId, usize> {
-        &self.strata
-    }
-
-    #[inline]
-    fn build_observed<'a, F>(
-        &'a self,
-        columns: &'a [Box<dyn BodyColumn>],
-        promiser: &A,
-        d_idx: u32,
-        assess: &mut F,
-    ) -> Option<Observed<'a, A, V>>
-    where
-        F: FnMut(&A, PromiseRef<'_, A>) -> V,
-    {
-        let d_i = to_usize(d_idx);
-        let meta = self.dep_metas.get(d_i)?;
-        let dep_owner = self.owners.get(d_i)?;
-        let body = lookup_body(meta.loc, &self.fixed, columns);
-        let dep_ref = meta.as_ref(dep_owner);
-        let assessment = assess(promiser, dep_ref);
-        Some(Observed {
-            promise: dep_ref,
-            body,
-            assessment,
-        })
-    }
-
-    fn eval_step<F>(
-        &self,
-        columns: &[Box<dyn BodyColumn>],
-        promiser: &A,
-        eval_into: &EvalIntoFn<A, V>,
-        dep_slice: &[u32],
-        staging: &mut dyn Any,
-        assess: &mut F,
-    ) -> bool
-    where
-        F: FnMut(&A, PromiseRef<'_, A>) -> V,
-    {
-        match dep_slice {
-            [] => eval_into(&[], staging),
-            &[d0] => {
-                if let Some(o0) = self.build_observed(columns, promiser, d0, assess) {
-                    eval_into(&[o0], staging)
-                } else {
-                    eval_into(&[], staging)
-                }
-            }
-            &[d0, d1] => {
-                if let (Some(o0), Some(o1)) = (
-                    self.build_observed(columns, promiser, d0, assess),
-                    self.build_observed(columns, promiser, d1, assess),
-                ) {
-                    eval_into(&[o0, o1], staging)
-                } else {
-                    eval_into(&[], staging)
-                }
-            }
-            &[d0, d1, d2] => {
-                if let (Some(o0), Some(o1), Some(o2)) = (
-                    self.build_observed(columns, promiser, d0, assess),
-                    self.build_observed(columns, promiser, d1, assess),
-                    self.build_observed(columns, promiser, d2, assess),
-                ) {
-                    eval_into(&[o0, o1, o2], staging)
-                } else {
-                    eval_into(&[], staging)
-                }
-            }
-            &[d0, d1, d2, d3] => {
-                if let (Some(o0), Some(o1), Some(o2), Some(o3)) = (
-                    self.build_observed(columns, promiser, d0, assess),
-                    self.build_observed(columns, promiser, d1, assess),
-                    self.build_observed(columns, promiser, d2, assess),
-                    self.build_observed(columns, promiser, d3, assess),
-                ) {
-                    eval_into(&[o0, o1, o2, o3], staging)
-                } else {
-                    eval_into(&[], staging)
-                }
-            }
-            many => {
-                let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
-                for &d_idx in many {
-                    if let Some(obs) = self.build_observed(columns, promiser, d_idx, assess) {
-                        obs_slice.push(obs);
-                    }
-                }
-                eval_into(&obs_slice, staging)
-            }
-        }
-    }
-
-    /// Evaluates the pre-compiled acyclic graph infallibly under subjective observer-local
-    /// assessment `assess(observer, promise) -> V`.
-    #[must_use]
-    pub fn resolve<F>(&self, mut assess: F) -> Resolved<A>
-    where
-        F: FnMut(&A, PromiseRef<'_, A>) -> V,
-    {
-        let k = self.column_specs.len();
-        let mut columns: Vec<Box<dyn BodyColumn>> = Vec::with_capacity(k);
-        let mut staging: Vec<Box<dyn Any + Send + Sync>> = Vec::with_capacity(k);
-        for &spec in &self.column_specs {
-            let (col, stage) = spec.alloc_pair();
-            columns.push(col);
-            staging.push(stage);
-        }
-
-        for (step, dep_slice) in self.eval_steps.iter().zip(self.step_deps.iter_slices()) {
-            let Some(promiser) = self.owners.get(to_usize(step.owner_idx)) else {
-                continue;
-            };
-            let col_i = to_usize(step.col_idx);
-            let Some(stage) = staging.get_mut(col_i) else {
-                continue;
-            };
-            let active = self.eval_step(
-                &columns,
-                promiser,
-                &step.eval_into,
-                dep_slice,
-                stage.as_mut(),
-                &mut assess,
-            );
-            if active && let Some(col) = columns.get_mut(col_i) {
-                col.commit_slot(stage.as_mut(), to_usize(step.slot_idx));
-            }
-        }
-
-        Resolved {
-            ids: Arc::clone(&self.ids),
-            locs: Arc::clone(&self.locs),
-            fixed: Arc::clone(&self.fixed),
-            columns,
-            owners: Arc::clone(&self.owners),
-            strata: self.strata.clone(),
-        }
-    }
-}
-
-impl<A> CompiledGraph<A, bool> {
-    /// Resolves the pre-compiled graph infallibly under the optimistic assessment `α(_, _) = true`.
-    #[must_use]
-    pub fn resolve_optimistic(&self) -> Resolved<A> {
-        self.resolve(|_, _| true)
-    }
-}
-
 /// Complete Promise Graph (`arXiv:0810.3294v5`): autonomous agents, spatial containment
 /// with opaque boundaries, and heterogeneous [`Promise<A, B, V>`] values.
+///
+/// Internally caches its acyclic execution plan lazily on first resolution/stratification
+/// (under the default `std` feature) and invalidates automatically on every mutation.
 pub struct PromiseGraph<A, V> {
     containment: Containment<A>,
-    promises: BTreeMap<PromiseId, ErasedPromise<A, V>>,
+    /// Promises kept strictly sorted in ascending [`PromiseId`] order (`O(1)` append fast path).
+    promises: Vec<ErasedPromise<A, V>>,
+    plan_cache: PlanCache<Result<CompiledPlan<A>, CycleError<PromiseId>>>,
 }
 
 impl<A: Clone, V> Clone for PromiseGraph<A, V> {
@@ -944,6 +692,7 @@ impl<A: Clone, V> Clone for PromiseGraph<A, V> {
         Self {
             containment: self.containment.clone(),
             promises: self.promises.clone(),
+            plan_cache: self.plan_cache.clone(),
         }
     }
 }
@@ -953,7 +702,7 @@ impl<A: fmt::Debug, V> fmt::Debug for PromiseGraph<A, V> {
         f.debug_struct("PromiseGraph")
             .field("containment", &self.containment)
             .field("promises", &self.promises)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -969,17 +718,46 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     pub const fn new() -> Self {
         Self {
             containment: Containment::new(),
-            promises: BTreeMap::new(),
+            promises: Vec::new(),
+            plan_cache: PlanCache::new(),
         }
+    }
+
+    /// Inserts a promise while preserving strictly ascending [`PromiseId`] order.
+    ///
+    /// Monotonic `PromiseId::fresh()` insertions hit the $O(1)$ append fast path;
+    /// out-of-order insertions (e.g. [`Self::merge`]) escape to `binary_search`.
+    #[inline]
+    fn insert_promise(&mut self, p: ErasedPromise<A, V>) {
+        if self.promises.last().is_none_or(|last| last.id < p.id) {
+            self.promises.push(p);
+            return;
+        }
+        match self.promises.binary_search_by_key(&p.id, |item| item.id) {
+            Ok(idx) => {
+                if let Some(slot) = self.promises.get_mut(idx) {
+                    *slot = p;
+                }
+            }
+            Err(idx) => self.promises.insert(idx, p),
+        }
+    }
+
+    #[inline]
+    fn get_promise(&self, id: PromiseId) -> Option<&ErasedPromise<A, V>> {
+        let idx = self.promises.binary_search_by_key(&id, |p| p.id).ok()?;
+        self.promises.get(idx)
     }
 
     /// Registers an autonomous agent.
     pub fn add_agent(&mut self, agent: A) {
+        self.plan_cache.clear();
         self.containment.add_agent(agent);
     }
 
     /// Sets whether `agent`'s boundary acts as an opaque event horizon (registering `agent`).
     pub fn set_opaque(&mut self, agent: A, opaque: bool) {
+        self.plan_cache.clear();
         self.containment.set_opaque(agent, opaque);
     }
 
@@ -988,7 +766,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// # Errors
     /// Returns [`ContainmentError`] on self-containment, cycles, or conflicting reparenting.
     pub fn contain(&mut self, superagent: A, child: A) -> Result<(), ContainmentError<A>> {
-        self.containment.contain(superagent, child)
+        self.containment.contain(superagent, child)?;
+        self.plan_cache.clear();
+        Ok(())
     }
 
     /// Inserts a heterogeneous [`Promise<A, B, V>`] into the graph (registering its promiser)
@@ -997,9 +777,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         &mut self,
         promise: Promise<A, B, V>,
     ) -> PromiseHandle<B> {
+        self.plan_cache.clear();
         let handle = promise.handle();
         self.containment.add_agent(promise.inner.promiser.clone());
-        self.promises.insert(handle.id, promise.inner);
+        self.insert_promise(promise.inner);
         handle
     }
 
@@ -1009,6 +790,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// # Errors
     /// Returns [`ContainmentError`] if merging containment edges causes a cycle or conflicting parent.
     pub fn merge(&mut self, other: Self) -> Result<(), ContainmentError<A>> {
+        self.plan_cache.clear();
         for a in other.containment.agents {
             self.containment.add_agent(a);
         }
@@ -1018,9 +800,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         for (child, parent) in other.containment.parent {
             self.containment.contain(parent, child)?;
         }
-        for (id, p) in other.promises {
+        self.promises.reserve(other.promises.len());
+        for p in other.promises {
             self.containment.add_agent(p.promiser.clone());
-            self.promises.insert(id, p);
+            self.insert_promise(p);
         }
         Ok(())
     }
@@ -1054,18 +837,18 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// Looks up a read-only view of promise `id`.
     #[must_use]
     pub fn promise(&self, id: impl Into<PromiseId>) -> Option<PromiseRef<'_, A>> {
-        self.promises.get(&id.into()).map(ErasedPromise::as_ref)
+        self.get_promise(id.into()).map(ErasedPromise::as_ref)
     }
 
     /// Iterates over all promises in deterministic order.
     pub fn promises(&self) -> impl Iterator<Item = PromiseRef<'_, A>> {
-        self.promises.values().map(ErasedPromise::as_ref)
+        self.promises.iter().map(ErasedPromise::as_ref)
     }
 
     /// Iterates over all promises owned by `agent`.
     pub fn promises_by<'a>(&'a self, agent: &'a A) -> impl Iterator<Item = PromiseRef<'a, A>> {
         self.promises
-            .values()
+            .iter()
             .filter(move |p| &p.promiser == agent)
             .map(ErasedPromise::as_ref)
     }
@@ -1117,8 +900,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// Returns `true` if `observer` is in `promise`'s effective visibility scope (`inScope`).
     #[must_use]
     pub fn in_scope(&self, observer: &A, promise: impl Into<PromiseId>) -> bool {
-        self.promises
-            .get(&promise.into())
+        self.get_promise(promise.into())
             .is_some_and(|p| &p.promiser == observer || p.effective_scope().contains(observer))
     }
 
@@ -1127,7 +909,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// `observer` from `promise`'s promiser.
     #[must_use]
     pub fn can_observe(&self, observer: &A, promise: impl Into<PromiseId>) -> bool {
-        self.promises.get(&promise.into()).is_some_and(|p| {
+        self.get_promise(promise.into()).is_some_and(|p| {
             (&p.promiser == observer || p.effective_scope().contains(observer))
                 && self.containment.no_opaque_wall(observer, &p.promiser)
         })
@@ -1143,10 +925,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     ///   (`polarity != dep.polarity && promiser ∈ dep.target && dep.promiser ∈ promise.target`).
     #[must_use]
     pub fn can_depend(&self, promise: impl Into<PromiseId>, dep: impl Into<PromiseId>) -> bool {
-        let Some(p) = self.promises.get(&promise.into()) else {
+        let Some(p) = self.get_promise(promise.into()) else {
             return false;
         };
-        let Some(d) = self.promises.get(&dep.into()) else {
+        let Some(d) = self.get_promise(dep.into()) else {
             return false;
         };
         if d.id == p.id {
@@ -1221,15 +1003,15 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             ctx.chambers.get(a).copied().flatten()
         };
         let a_is_super = !ctx.superagents.is_empty() && ctx.superagents.contains(a);
-        for d in self.promises.values() {
+        for d in &self.promises {
             if self.can_depend_with_cached(p, ca, a_is_super, d, ctx) && observes(d.as_ref()) {
                 f(d);
             }
         }
     }
 
-    /// Visits every directed dependency edge `(dep, promise)` using the dense CSR index
-    /// and zero per-promise heap allocations.
+    /// Visits every directed dependency edge `(dep, promise)`, reusing the cached
+    /// acyclic plan when already warm and falling back to [`DenseIndex`] otherwise.
     pub(crate) fn visit_all_dependencies<F>(&self, mut f: F)
     where
         F: FnMut(PromiseId, PromiseId),
@@ -1237,15 +1019,28 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         if self.promises.is_empty() {
             return;
         }
+        if let Some(Ok(plan)) = self.plan_cache.get() {
+            for (&step, dep_slice) in plan.steps.iter().zip(plan.step_deps.iter_slices()) {
+                let Some(p) = self.promises.get(to_usize(step.promise)) else {
+                    continue;
+                };
+                for &d_idx in dep_slice {
+                    if let Some(dep) = self.promises.get(to_usize(d_idx)) {
+                        f(dep.id, p.id);
+                    }
+                }
+            }
+            return;
+        }
         let idx = DenseIndex::build(&self.containment, &self.promises, true);
         let n = idx.promises.len();
         let mut seen_epoch = vec![0u32; n];
         let mut deps_buf: Vec<u32> = Vec::new();
-        for (p_i, &p) in idx.promises.iter().enumerate() {
+        for (p_i, p) in idx.promises.iter().enumerate() {
             let epoch = to_u32(p_i.saturating_add(1));
             idx.deps_into(to_u32(p_i), &mut seen_epoch, epoch, &mut deps_buf);
             for &d_idx in &deps_buf {
-                if let Some(&dep) = idx.promises.get(to_usize(d_idx)) {
+                if let Some(dep) = idx.promises.get(to_usize(d_idx)) {
                     f(dep.id, p.id);
                 }
             }
@@ -1256,11 +1051,24 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     #[must_use]
     pub fn dependencies_of(&self, promise: impl Into<PromiseId>) -> Vec<PromiseId> {
         let id = promise.into();
-        let Some(p) = self.promises.get(&id) else {
+        let Ok(p_i) = self.promises.binary_search_by_key(&id, |p| p.id) else {
+            return Vec::new();
+        };
+        let Some(p) = self.promises.get(p_i) else {
             return Vec::new();
         };
         if matches!(p.behavior, Behavior::Fixed(_)) {
             return Vec::new();
+        }
+        if let Some(Ok(plan)) = self.plan_cache.get()
+            && let Some(step_i) = plan.steps.iter().position(|s| s.promise == to_u32(p_i))
+        {
+            return plan
+                .step_deps
+                .slice(to_u32(step_i))
+                .iter()
+                .filter_map(|&d_idx| self.promises.get(to_usize(d_idx)).map(|d| d.id))
+                .collect();
         }
         let ctx = self.dep_context();
         let mut out = Vec::new();
@@ -1279,7 +1087,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         let mut out = Vec::new();
         let mut owned_buf: Vec<u32> = Vec::new();
 
-        for (p_i, &p) in idx.promises.iter().enumerate() {
+        for (p_i, p) in idx.promises.iter().enumerate() {
             let promiser = &p.promiser;
             let a_id = idx.promiser.get(p_i).copied().unwrap_or(u32::MAX);
 
@@ -1331,7 +1139,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 if to_usize(d_idx) == p_i {
                     continue;
                 }
-                let Some(&dep) = idx.promises.get(to_usize(d_idx)) else {
+                let Some(dep) = idx.promises.get(to_usize(d_idx)) else {
                     continue;
                 };
                 if !observes(dep.as_ref()) {
@@ -1356,15 +1164,11 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         out
     }
 
-    fn stratify_dense(
-        &self,
-        keep_deps: bool,
-    ) -> Result<DenseStratification<'_, A, V>, CycleError<PromiseId>> {
+    fn stratify_dense(&self) -> Result<DenseStratification, CycleError<PromiseId>> {
         let idx = DenseIndex::build(&self.containment, &self.promises, true);
-        let n = idx.promises.len();
+        let n = self.promises.len();
         if n == 0 {
             return Ok(DenseStratification {
-                index: idx,
                 ranks: Vec::new(),
                 deps: Csr::empty(),
             });
@@ -1372,18 +1176,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
 
         let mut in_deg = vec![0u32; n];
         let mut rev_edges: Vec<(u32, u32)> = Vec::with_capacity(n.saturating_mul(2));
-        let mut dep_offsets = if keep_deps {
-            let mut v = Vec::with_capacity(n.saturating_add(1));
-            v.push(0usize);
-            v
-        } else {
-            Vec::new()
-        };
-        let mut dep_data: Vec<u32> = if keep_deps {
-            Vec::with_capacity(n.saturating_mul(2))
-        } else {
-            Vec::new()
-        };
+        let mut dep_offsets = Vec::with_capacity(n.saturating_add(1));
+        dep_offsets.push(0usize);
+        let mut dep_data: Vec<u32> = Vec::with_capacity(n.saturating_mul(2));
 
         let mut seen_epoch = vec![0u32; n];
         let mut deps_buf: Vec<u32> = Vec::new();
@@ -1397,10 +1192,8 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             for &d_idx in &deps_buf {
                 rev_edges.push((d_idx, p_u32));
             }
-            if keep_deps {
-                dep_data.extend_from_slice(&deps_buf);
-                dep_offsets.push(dep_data.len());
-            }
+            dep_data.extend_from_slice(&deps_buf);
+            dep_offsets.push(dep_data.len());
         }
 
         let dependents = Csr::from_pairs(n, &rev_edges);
@@ -1440,23 +1233,143 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 .enumerate()
                 .filter_map(|(i, &deg)| {
                     (deg > 0)
-                        .then(|| idx.promises.get(i).map(|p| p.id))
+                        .then(|| self.promises.get(i).map(|p| p.id))
                         .flatten()
                 })
                 .collect();
             return Err(CycleError { cycle });
         }
 
-        let deps = if keep_deps {
-            Csr::from_raw(dep_offsets, dep_data)
-        } else {
-            Csr::empty()
-        };
-
         Ok(DenseStratification {
-            index: idx,
             ranks,
-            deps,
+            deps: Csr::from_raw(dep_offsets, dep_data),
+        })
+    }
+
+    fn build_fixed_plan(&self) -> CompiledPlan<A> {
+        let n = self.promises.len();
+        let mut locs = Vec::with_capacity(n);
+        let mut fixed = Vec::with_capacity(n);
+        for p in &self.promises {
+            if let Behavior::Fixed(val) = &p.behavior {
+                locs.push(BodyLoc::fixed(to_u32(fixed.len())));
+                fixed.push(Arc::clone(val));
+            }
+        }
+        let ids: Arc<[PromiseId]> = self.promises.iter().map(|p| p.id).collect();
+        let owners: Arc<[A]> = self.promises.iter().map(|p| p.promiser.clone()).collect();
+        let strata: BTreeMap<PromiseId, usize> = self.promises.iter().map(|p| (p.id, 0)).collect();
+        CompiledPlan {
+            ids,
+            locs: Arc::from(locs),
+            fixed: Arc::from(fixed),
+            owners,
+            column_specs: Vec::new(),
+            steps: Vec::new(),
+            step_deps: Csr::empty(),
+            strata,
+        }
+    }
+
+    /// Builds the internal acyclic execution plan (automatically fast-pathing empty and
+    /// all-`Fixed` graphs, and batching computed closures by `(rank, eval_type_id, p_i)`).
+    fn build_plan(&self) -> Result<CompiledPlan<A>, CycleError<PromiseId>> {
+        let n = self.promises.len();
+        if n == 0 {
+            return Ok(CompiledPlan {
+                ids: Arc::from([]),
+                locs: Arc::from([]),
+                fixed: Arc::from([]),
+                owners: Arc::from([]),
+                column_specs: Vec::new(),
+                steps: Vec::new(),
+                step_deps: Csr::empty(),
+                strata: BTreeMap::new(),
+            });
+        }
+
+        // All-`Fixed` fast path: unconditional promises have zero dependencies, so skip
+        // index building, containment DFS, and Kahn stratification completely.
+        if self
+            .promises
+            .iter()
+            .all(|p| matches!(p.behavior, Behavior::Fixed(_)))
+        {
+            return Ok(self.build_fixed_plan());
+        }
+
+        let DenseStratification { ranks, deps } = self.stratify_dense()?;
+        let mut planner = ColumnPlanner::new();
+        let mut locs = vec![BodyLoc::fixed(0); n];
+        let mut computed_keys: Vec<(u32, TypeId, u32)> = Vec::with_capacity(n);
+
+        for (p_i, (p, &rank)) in self.promises.iter().zip(&ranks).enumerate() {
+            match &p.behavior {
+                Behavior::Fixed(val) => {
+                    if let Some(slot) = locs.get_mut(p_i) {
+                        *slot = planner.add_fixed(Arc::clone(val));
+                    }
+                }
+                Behavior::Computed { eval_type_id, .. } => {
+                    computed_keys.push((to_u32(rank), *eval_type_id, to_u32(p_i)));
+                }
+            }
+        }
+
+        // Batch identical closure types within each stratum for BTB & L1i/L1d locality
+        // (valid under `stratification_independent`: every dep has strictly smaller `rank`).
+        if computed_keys.len() > 1 {
+            computed_keys.sort_unstable();
+        }
+
+        let mut steps = Vec::with_capacity(computed_keys.len());
+        let mut step_dep_offsets = Vec::with_capacity(computed_keys.len().saturating_add(1));
+        step_dep_offsets.push(0usize);
+        let mut step_dep_data = Vec::with_capacity(deps.data_len());
+
+        for (_, _, p_u32) in computed_keys {
+            let p_i = to_usize(p_u32);
+            let Some(p) = self.promises.get(p_i) else {
+                continue;
+            };
+            if let Behavior::Computed { make_pair, .. } = &p.behavior {
+                let loc = planner.add_computed(p.body_type_id, *make_pair);
+                if let Some(slot) = locs.get_mut(p_i) {
+                    *slot = loc;
+                }
+                if let Some((col, slot)) = loc.as_column() {
+                    steps.push(StepLoc {
+                        promise: p_u32,
+                        col,
+                        slot,
+                    });
+                    step_dep_data.extend_from_slice(deps.slice(p_u32));
+                    step_dep_offsets.push(step_dep_data.len());
+                }
+            }
+        }
+        let step_deps = Csr::from_raw(step_dep_offsets, step_dep_data);
+
+        let ids: Arc<[PromiseId]> = self.promises.iter().map(|p| p.id).collect();
+        let owners: Arc<[A]> = self.promises.iter().map(|p| p.promiser.clone()).collect();
+        // `self.promises` is strictly sorted by ascending `PromiseId`, so `collect()` triggers
+        // `BTreeMap`'s O(N) bulk sorted builder: zero tree searches and ~2x denser leaf packing!
+        let strata: BTreeMap<PromiseId, usize> = self
+            .promises
+            .iter()
+            .zip(&ranks)
+            .map(|(p, &rank)| (p.id, rank))
+            .collect();
+
+        Ok(CompiledPlan {
+            ids,
+            locs: Arc::from(locs),
+            fixed: Arc::from(planner.fixed),
+            owners,
+            column_specs: planner.specs,
+            steps,
+            step_deps,
+            strata,
         })
     }
 
@@ -1467,19 +1380,19 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// # Errors
     /// Returns [`CycleError`] if the observation dependency graph contains any causal cycle.
     pub fn stratify(&self) -> Result<BTreeMap<PromiseId, usize>, CycleError<PromiseId>> {
-        let DenseStratification { index, ranks, .. } = self.stratify_dense(false)?;
-        let mut strata = BTreeMap::new();
-        for (p, &rank) in index.promises.iter().zip(&ranks) {
-            strata.insert(p.id, rank);
-        }
-        Ok(strata)
+        self.plan_cache.with_plan(
+            || self.build_plan(),
+            |plan| match plan {
+                Ok(compiled) => Ok(compiled.strata.clone()),
+                Err(err) => Err(err.clone()),
+            },
+        )
     }
 
     #[inline]
     fn build_observed<'a, F>(
-        index: &DenseIndex<'a, A, V>,
-        locs: &[BodyLoc],
-        fixed: &'a [Arc<dyn Any + Send + Sync>],
+        &'a self,
+        plan: &'a CompiledPlan<A>,
         columns: &'a [Box<dyn BodyColumn>],
         promiser: &A,
         d_idx: u32,
@@ -1489,9 +1402,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
         let d_i = to_usize(d_idx);
-        let &dep = index.promises.get(d_i)?;
-        let loc = locs.get(d_i).copied()?;
-        let body = lookup_body(loc, fixed, columns);
+        let dep = self.promises.get(d_i)?;
+        let loc = plan.locs.get(d_i).copied()?;
+        let body = lookup_body(loc, &plan.fixed, columns);
         let dep_ref = dep.as_ref();
         let assessment = assess(promiser, dep_ref);
         Some(Observed {
@@ -1503,9 +1416,8 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
 
     #[allow(clippy::too_many_arguments)]
     fn eval_step<F>(
-        index: &DenseIndex<'_, A, V>,
-        locs: &[BodyLoc],
-        fixed: &[Arc<dyn Any + Send + Sync>],
+        &self,
+        plan: &CompiledPlan<A>,
         columns: &[Box<dyn BodyColumn>],
         promiser: &A,
         eval_into: &EvalIntoFn<A, V>,
@@ -1519,9 +1431,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         match dep_slice {
             [] => eval_into(&[], staging),
             &[d0] => {
-                if let Some(o0) =
-                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess)
-                {
+                if let Some(o0) = self.build_observed(plan, columns, promiser, d0, assess) {
                     eval_into(&[o0], staging)
                 } else {
                     eval_into(&[], staging)
@@ -1529,8 +1439,8 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             }
             &[d0, d1] => {
                 if let (Some(o0), Some(o1)) = (
-                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess),
-                    Self::build_observed(index, locs, fixed, columns, promiser, d1, assess),
+                    self.build_observed(plan, columns, promiser, d0, assess),
+                    self.build_observed(plan, columns, promiser, d1, assess),
                 ) {
                     eval_into(&[o0, o1], staging)
                 } else {
@@ -1539,9 +1449,9 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             }
             &[d0, d1, d2] => {
                 if let (Some(o0), Some(o1), Some(o2)) = (
-                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess),
-                    Self::build_observed(index, locs, fixed, columns, promiser, d1, assess),
-                    Self::build_observed(index, locs, fixed, columns, promiser, d2, assess),
+                    self.build_observed(plan, columns, promiser, d0, assess),
+                    self.build_observed(plan, columns, promiser, d1, assess),
+                    self.build_observed(plan, columns, promiser, d2, assess),
                 ) {
                     eval_into(&[o0, o1, o2], staging)
                 } else {
@@ -1550,10 +1460,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             }
             &[d0, d1, d2, d3] => {
                 if let (Some(o0), Some(o1), Some(o2), Some(o3)) = (
-                    Self::build_observed(index, locs, fixed, columns, promiser, d0, assess),
-                    Self::build_observed(index, locs, fixed, columns, promiser, d1, assess),
-                    Self::build_observed(index, locs, fixed, columns, promiser, d2, assess),
-                    Self::build_observed(index, locs, fixed, columns, promiser, d3, assess),
+                    self.build_observed(plan, columns, promiser, d0, assess),
+                    self.build_observed(plan, columns, promiser, d1, assess),
+                    self.build_observed(plan, columns, promiser, d2, assess),
+                    self.build_observed(plan, columns, promiser, d3, assess),
                 ) {
                     eval_into(&[o0, o1, o2, o3], staging)
                 } else {
@@ -1563,9 +1473,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             many => {
                 let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
                 for &d_idx in many {
-                    if let Some(obs) =
-                        Self::build_observed(index, locs, fixed, columns, promiser, d_idx, assess)
-                    {
+                    if let Some(obs) = self.build_observed(plan, columns, promiser, d_idx, assess) {
                         obs_slice.push(obs);
                     }
                 }
@@ -1574,240 +1482,87 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         }
     }
 
-    /// Assigns dense [`BodyLoc`]s and batched topological order `(rank, eval_type_id, p_i)`
-    /// across fixed and computed promises for zero-per-promise-allocation column evaluation.
-    fn plan_columns(promises: &[&ErasedPromise<A, V>], ranks: &[usize]) -> ColumnPlan<A, V> {
-        let n = promises.len();
-        let mut planner = ColumnPlanner::new();
-        let mut locs = vec![BodyLoc::Fixed(0); n];
-        let mut computed_keys: Vec<(usize, TypeId, u32)> = Vec::with_capacity(n);
-
-        for (p_i, (&p, &rank)) in promises.iter().zip(ranks).enumerate() {
-            match &p.behavior {
-                Behavior::Fixed(val) => {
-                    if let Some(slot) = locs.get_mut(p_i) {
-                        *slot = planner.add_fixed(Arc::clone(val));
-                    }
-                }
-                Behavior::Computed { eval_type_id, .. } => {
-                    computed_keys.push((rank, *eval_type_id, to_u32(p_i)));
-                }
-            }
+    fn execute_plan<F>(&self, plan: &CompiledPlan<A>, mut assess: F) -> Resolved<A>
+    where
+        F: FnMut(&A, PromiseRef<'_, A>) -> V,
+    {
+        // Fast path: empty or all-`Fixed` graph needs zero column/staging allocations.
+        if plan.steps.is_empty() {
+            return Resolved {
+                ids: Arc::clone(&plan.ids),
+                locs: Arc::clone(&plan.locs),
+                fixed: Arc::clone(&plan.fixed),
+                columns: Vec::new(),
+                owners: Arc::clone(&plan.owners),
+                strata: plan.strata.clone(),
+            };
         }
 
-        // Batch identical closure types within each stratum for BTB & L1i/L1d locality
-        // (valid under `stratification_independent`: every dep has strictly smaller `rank`).
-        computed_keys.sort_unstable();
+        let k = plan.column_specs.len();
+        let mut columns: Vec<Box<dyn BodyColumn>> = Vec::with_capacity(k);
+        let mut staging: Vec<Box<dyn Any + Send + Sync>> = Vec::with_capacity(k);
+        for &spec in &plan.column_specs {
+            let (col, stage) = spec.alloc_pair();
+            columns.push(col);
+            staging.push(stage);
+        }
 
-        let mut eval_steps = Vec::with_capacity(computed_keys.len());
-        for (_, _, p_u32) in computed_keys {
-            let p_i = to_usize(p_u32);
-            let Some(&p) = promises.get(p_i) else {
+        for (&step, dep_slice) in plan.steps.iter().zip(plan.step_deps.iter_slices()) {
+            let Some(p) = self.promises.get(to_usize(step.promise)) else {
                 continue;
             };
-            if let Behavior::Computed {
+            let Behavior::Computed { eval_into, .. } = &p.behavior else {
+                continue;
+            };
+            let col_i = to_usize(step.col);
+            let Some(stage) = staging.get_mut(col_i) else {
+                continue;
+            };
+            let active = self.eval_step(
+                plan,
+                &columns,
+                &p.promiser,
                 eval_into,
-                make_pair,
-                ..
-            } = &p.behavior
-            {
-                let loc = planner.add_computed(p.body_type_id, *make_pair);
-                if let Some(slot) = locs.get_mut(p_i) {
-                    *slot = loc;
-                }
-                if let BodyLoc::Column { col, slot } = loc {
-                    eval_steps.push(EvalStep {
-                        owner_idx: p_u32,
-                        col_idx: col,
-                        slot_idx: slot,
-                        eval_into: Arc::clone(eval_into),
-                    });
-                }
+                dep_slice,
+                stage.as_mut(),
+                &mut assess,
+            );
+            if active && let Some(col) = columns.get_mut(col_i) {
+                col.commit_slot(stage.as_mut(), to_usize(step.slot));
             }
         }
 
-        ColumnPlan {
-            locs,
-            fixed: planner.fixed,
-            specs: planner.specs,
-            eval_steps,
+        Resolved {
+            ids: Arc::clone(&plan.ids),
+            locs: Arc::clone(&plan.locs),
+            fixed: Arc::clone(&plan.fixed),
+            columns,
+            owners: Arc::clone(&plan.owners),
+            strata: plan.strata.clone(),
         }
     }
 
     /// Evaluates the entire promise graph in a single topological pass under the
     /// subjective observer-local assessment `assess(observer, promise) -> V`.
     ///
+    /// Automatically compiles and caches the acyclic execution plan on first use
+    /// (under the default `std` feature) so repeated subjective sweeps skip index
+    /// building, observation filters, and stratification seamlessly.
+    ///
     /// # Errors
     /// Returns [`CycleError`] if the graph contains a causal dependency cycle.
-    pub fn resolve<F>(&self, mut assess: F) -> Result<Resolved<A>, CycleError<PromiseId>>
+    pub fn resolve<F>(&self, assess: F) -> Result<Resolved<A>, CycleError<PromiseId>>
     where
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
-        let DenseStratification { index, ranks, deps } = self.stratify_dense(true)?;
-        let n = index.promises.len();
-        let order = stratum_order(&ranks);
-
-        // One-shot linear planning: zero `TypeId` sort, zero `EvalStep` vec, zero `Arc::clone` of eval closures.
-        let mut planner = ColumnPlanner::new();
-        let mut locs = vec![BodyLoc::Fixed(0); n];
-        for (p_i, &p) in index.promises.iter().enumerate() {
-            if let Some(slot) = locs.get_mut(p_i) {
-                *slot = match &p.behavior {
-                    Behavior::Fixed(val) => planner.add_fixed(Arc::clone(val)),
-                    Behavior::Computed { make_pair, .. } => {
-                        planner.add_computed(p.body_type_id, *make_pair)
-                    }
-                };
-            }
-        }
-
-        let k = planner.specs.len();
-        let mut columns: Vec<Box<dyn BodyColumn>> = Vec::with_capacity(k);
-        let mut staging: Vec<Box<dyn Any + Send + Sync>> = Vec::with_capacity(k);
-        for &spec in &planner.specs {
-            let (col, stage) = spec.alloc_pair();
-            columns.push(col);
-            staging.push(stage);
-        }
-
-        for p_u32 in order {
-            let p_i = to_usize(p_u32);
-            let Some(&p) = index.promises.get(p_i) else {
-                continue;
-            };
-            let Behavior::Computed { eval_into, .. } = &p.behavior else {
-                continue;
-            };
-            let Some(BodyLoc::Column { col, slot }) = locs.get(p_i).copied() else {
-                continue;
-            };
-            let col_i = to_usize(col);
-            let Some(stage) = staging.get_mut(col_i) else {
-                continue;
-            };
-            let active = Self::eval_step(
-                &index,
-                &locs,
-                &planner.fixed,
-                &columns,
-                &p.promiser,
-                eval_into,
-                deps.slice(p_u32),
-                stage.as_mut(),
-                &mut assess,
-            );
-            if active && let Some(c) = columns.get_mut(col_i) {
-                c.commit_slot(stage.as_mut(), to_usize(slot));
-            }
-        }
-
-        let ids: Arc<[PromiseId]> = index.promises.iter().map(|p| p.id).collect();
-        let owners: Arc<[A]> = index.promises.iter().map(|p| p.promiser.clone()).collect();
-        let mut strata = BTreeMap::new();
-        for (&p, &rank) in index.promises.iter().zip(&ranks) {
-            strata.insert(p.id, rank);
-        }
-
-        Ok(Resolved {
-            ids,
-            locs: Arc::from(locs),
-            fixed: Arc::from(planner.fixed),
-            columns,
-            owners,
-            strata,
-        })
+        self.plan_cache.with_plan(
+            || self.build_plan(),
+            |plan| match plan {
+                Ok(compiled) => Ok(self.execute_plan(compiled, assess)),
+                Err(err) => Err(err.clone()),
+            },
+        )
     }
-
-    /// Compiles this promise graph into an immutable, acyclic [`CompiledGraph<A, V>`]
-    /// execution plan for fast repeated [`CompiledGraph::resolve`] sweeps.
-    ///
-    /// Performs dependency discovery, opaque-chamber validation, and topological
-    /// stratification once so subsequent sweeps execute infallibly with zero graph
-    /// re-indexing, zero observation-filter re-evaluation, and typed column storage.
-    ///
-    /// # Errors
-    /// Returns [`CycleError`] if the graph contains a causal dependency cycle.
-    pub fn compile(&self) -> Result<CompiledGraph<A, V>, CycleError<PromiseId>> {
-        let DenseStratification { index, ranks, deps } = self.stratify_dense(true)?;
-        let ColumnPlan {
-            locs,
-            fixed,
-            specs: column_specs,
-            eval_steps,
-        } = Self::plan_columns(&index.promises, &ranks);
-
-        // Repack dependency lists sequentially by `step_idx` for linear L1d streaming.
-        let mut step_dep_offsets = Vec::with_capacity(eval_steps.len().saturating_add(1));
-        step_dep_offsets.push(0usize);
-        let mut step_dep_data = Vec::with_capacity(eval_steps.len().saturating_mul(2));
-        for step in &eval_steps {
-            step_dep_data.extend_from_slice(deps.slice(step.owner_idx));
-            step_dep_offsets.push(step_dep_data.len());
-        }
-        let step_deps = Csr::from_raw(step_dep_offsets, step_dep_data);
-
-        let ids: Arc<[PromiseId]> = index.promises.iter().map(|p| p.id).collect();
-        let owners: Arc<[A]> = index.promises.iter().map(|p| p.promiser.clone()).collect();
-        let mut dep_metas = Vec::with_capacity(index.promises.len());
-        let mut strata = BTreeMap::new();
-        for ((&p, &rank), &loc) in index.promises.iter().zip(&ranks).zip(&locs) {
-            strata.insert(p.id, rank);
-            dep_metas.push(DepMeta {
-                id: p.id,
-                loc,
-                polarity: p.polarity,
-                target: p.target.clone(),
-                scope: p.scope.clone(),
-                body_type_id: p.body_type_id,
-            });
-        }
-
-        Ok(CompiledGraph {
-            ids,
-            locs: Arc::from(locs),
-            fixed: Arc::from(fixed),
-            owners,
-            dep_metas,
-            column_specs,
-            eval_steps,
-            step_deps,
-            strata,
-        })
-    }
-}
-
-/// Stable counting sort producing promise indices grouped by ascending stratum rank
-/// (and ascending `PromiseId` within each stratum) using at most two flat allocations.
-fn stratum_order(ranks: &[usize]) -> Vec<u32> {
-    let n = ranks.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let max_rank = ranks.iter().copied().max().unwrap_or(0);
-    if max_rank == 0 {
-        return (0..n).map(to_u32).collect();
-    }
-    let mut offsets = vec![0usize; max_rank.saturating_add(2)];
-    for &r in ranks {
-        if let Some(slot) = offsets.get_mut(r.saturating_add(1)) {
-            *slot = slot.saturating_add(1);
-        }
-    }
-    let mut running = 0usize;
-    for slot in &mut offsets {
-        running = running.saturating_add(*slot);
-        *slot = running;
-    }
-    let mut order = vec![0u32; n];
-    for (p_i, &r) in ranks.iter().enumerate() {
-        if let Some(pos) = offsets.get_mut(r) {
-            if let Some(dst) = order.get_mut(*pos) {
-                *dst = to_u32(p_i);
-            }
-            *pos = pos.saturating_add(1);
-        }
-    }
-    order
 }
 
 impl<A: Ord + Clone> PromiseGraph<A, bool> {

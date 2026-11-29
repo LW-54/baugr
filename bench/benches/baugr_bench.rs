@@ -265,89 +265,63 @@ mod key_types {
     }
 }
 
-// ── Group 5: Pre-Compiled Graph Sweeps (`CompiledGraph::compile` + `resolve`) ──
+// ── Group 5: Explicit Cold First-Call vs Warm Cached-Call Isolation ──────────
 
-#[divan::bench_group(name = "05_compiled_sweeps")]
-mod compiled_sweeps {
+#[divan::bench_group(name = "05_cold_vs_warm")]
+mod cold_vs_warm {
     use super::*;
 
-    #[divan::bench(args = [("microgrid_24p", 0usize), ("fleet_154p", 15), ("fleet_404p", 40), ("stress_1004p", 100)], sample_count = 30)]
-    fn compile_only(bencher: Bencher, (_label, hosts): (&str, usize)) {
-        let w = if hosts == 0 {
+    const SCALES: &[(&str, usize)] = &[
+        ("microgrid_24p", 0),
+        ("fleet_154p", 15),
+        ("fleet_404p", 40),
+        ("stress_1004p", 100),
+    ];
+
+    fn make_scale(hosts: usize) -> workloads::BuiltWorkload<&'static str> {
+        if hosts == 0 {
             workloads::build_microgrid()
         } else {
             workloads::build_fleet_str(hosts)
-        };
-        bencher.bench(|| black_box(w.graph.compile().expect("acyclic")));
+        }
     }
 
-    #[divan::bench(args = [("microgrid_24p", 0usize), ("fleet_154p", 15), ("fleet_404p", 40), ("stress_1004p", 100)], sample_count = 40)]
-    fn compiled_resolve_sweep(bencher: Bencher, (_label, hosts): (&str, usize)) {
-        let w = if hosts == 0 {
-            workloads::build_microgrid()
-        } else {
-            workloads::build_fleet_str(hosts)
-        };
-        let compiled = w.graph.compile().expect("acyclic");
+    #[divan::bench(args = SCALES, sample_count = 20)]
+    fn cold_resolve(bencher: Bencher, &(_, hosts): &(&str, usize)) {
+        bencher
+            .with_inputs(|| make_scale(hosts))
+            .bench_refs(|w| black_box(w.resolve_sweep(false)));
+    }
+
+    #[divan::bench(args = SCALES, sample_count = 40)]
+    fn warm_resolve(bencher: Bencher, &(_, hosts): &(&str, usize)) {
+        let w = make_scale(hosts);
+        let _ = black_box(w.resolve_sweep(false));
         let mut fault = false;
         bencher.bench_local(|| {
             fault = !fault;
-            black_box(w.resolve_compiled_sweep(&compiled, fault))
+            black_box(w.resolve_sweep(fault))
         });
     }
 
-    #[divan::bench(args = [15usize, 40, 100, 200], sample_count = 30)]
-    fn compiled_fleet_ladder(bencher: Bencher, hosts: usize) {
-        let w = workloads::build_fleet_str(hosts);
-        let compiled = w.graph.compile().expect("acyclic");
-        let mut fault = false;
-        bencher.bench_local(|| {
-            fault = !fault;
-            black_box(w.resolve_compiled_sweep(&compiled, fault))
-        });
+    #[divan::bench(sample_count = 20)]
+    fn cold_resolve_u32(bencher: Bencher) {
+        bencher
+            .with_inputs(|| workloads::build_fleet_u32(25))
+            .bench_refs(|w| black_box(w.resolve_sweep(false)));
     }
 
-    #[divan::bench(args = [64usize, 256, 1024], sample_count = 25)]
-    fn compiled_wide_hub(bencher: Bencher, n: usize) {
-        let w = workloads::build_wide_hub(n);
-        let compiled = w.graph.compile().expect("acyclic");
-        let mut fault = false;
-        bencher.bench_local(|| {
-            fault = !fault;
-            black_box(w.resolve_compiled_sweep(&compiled, fault))
-        });
+    #[divan::bench(sample_count = 20)]
+    fn cold_resolve_static_str(bencher: Bencher) {
+        bencher
+            .with_inputs(|| workloads::build_fleet_str(25))
+            .bench_refs(|w| black_box(w.resolve_sweep(false)));
     }
 
-    #[divan::bench(sample_count = 40)]
-    fn compiled_resolve_u32(bencher: Bencher) {
-        let w = workloads::build_fleet_u32(25);
-        let compiled = w.graph.compile().expect("acyclic");
-        let mut fault = false;
-        bencher.bench_local(|| {
-            fault = !fault;
-            black_box(w.resolve_compiled_sweep(&compiled, fault))
-        });
-    }
-
-    #[divan::bench(sample_count = 40)]
-    fn compiled_resolve_static_str(bencher: Bencher) {
-        let w = workloads::build_fleet_str(25);
-        let compiled = w.graph.compile().expect("acyclic");
-        let mut fault = false;
-        bencher.bench_local(|| {
-            fault = !fault;
-            black_box(w.resolve_compiled_sweep(&compiled, fault))
-        });
-    }
-
-    #[divan::bench(sample_count = 40)]
-    fn compiled_resolve_owned_string(bencher: Bencher) {
-        let w = workloads::build_fleet_string(25);
-        let compiled = w.graph.compile().expect("acyclic");
-        let mut fault = false;
-        bencher.bench_local(|| {
-            fault = !fault;
-            black_box(w.resolve_compiled_sweep(&compiled, fault))
-        });
+    #[divan::bench(sample_count = 20)]
+    fn cold_resolve_owned_string(bencher: Bencher) {
+        bencher
+            .with_inputs(|| workloads::build_fleet_string(25))
+            .bench_refs(|w| black_box(w.resolve_sweep(false)));
     }
 }

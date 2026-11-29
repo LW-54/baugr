@@ -4,13 +4,13 @@
 //! Pure internal acceleration layer preserving bit-for-bit identical semantics to the
 //! Lean 4 specification (`lean/Baugr/Promise.lean`).
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use super::containment::Containment;
-use super::{Behavior, ErasedPromise, Polarity, PromiseId};
+use super::{Behavior, ErasedPromise, Polarity};
 
 const NONE_U32: u32 = u32::MAX;
 const FLAG_IS_PLUS: u8 = 1 << 0;
@@ -43,6 +43,11 @@ impl Csr {
 
     pub(super) const fn from_raw(offsets: Vec<usize>, data: Vec<u32>) -> Self {
         Self { offsets, data }
+    }
+
+    #[inline]
+    pub(super) const fn data_len(&self) -> usize {
+        self.data.len()
     }
 
     /// Builds a CSR from a slice of `(bucket_idx, item)` pairs via two-pass counting scatter.
@@ -329,7 +334,7 @@ fn run_euler_dfs(
 /// - Bilateral and superagent-interior candidate lists are pre-indexed in flat CSR arrays.
 pub(super) struct DenseIndex<'a, A, V> {
     pub(super) agents: Vec<&'a A>,
-    pub(super) promises: Vec<&'a ErasedPromise<A, V>>,
+    pub(super) promises: &'a [ErasedPromise<A, V>],
     pub(super) promiser: Vec<u32>,
     flags: Vec<u8>,
     pub(super) has_opaque: bool,
@@ -469,12 +474,11 @@ impl DiscoveryBuffers {
 impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
     pub(super) fn build(
         containment: &'a Containment<A>,
-        promise_map: &'a BTreeMap<PromiseId, ErasedPromise<A, V>>,
+        promises: &'a [ErasedPromise<A, V>],
         full_discovery: bool,
     ) -> Self {
         let agents: Vec<&'a A> = containment.agents.iter().collect();
         let n_agents = agents.len();
-        let promises: Vec<&'a ErasedPromise<A, V>> = promise_map.values().collect();
         let n_promises = promises.len();
 
         let tour = build_containment_tour(containment, &agents);
@@ -485,7 +489,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         let mut disc = DiscoveryBuffers::new(n_promises, full_discovery);
         let mut last_promiser: Option<(&A, u32)> = None;
 
-        for (p_idx_usize, &p) in promises.iter().enumerate() {
+        for (p_idx_usize, p) in promises.iter().enumerate() {
             let p_idx = to_u32(p_idx_usize);
             let a = match last_promiser {
                 Some((prev, cached)) if prev == &p.promiser => cached,
@@ -623,7 +627,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
         out: &mut Vec<u32>,
     ) {
         out.clear();
-        let Some(&p) = self.promises.get(to_usize(p_idx)) else {
+        let Some(p) = self.promises.get(to_usize(p_idx)) else {
             return;
         };
         let Behavior::Computed { observes, .. } = &p.behavior else {
@@ -645,7 +649,7 @@ impl<'a, A: Ord, V> DenseIndex<'a, A, V> {
                 return;
             }
             *slot = epoch;
-            if let Some(&d) = self.promises.get(d_u)
+            if let Some(d) = self.promises.get(d_u)
                 && observes(d.as_ref())
             {
                 out.push(d_idx);

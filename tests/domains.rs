@@ -496,12 +496,31 @@ fn l0_purity_boundary_contains_zero_domain_or_io_leakage() {
 }
 
 #[test]
-fn compiled_graph_matches_resolve_is_immutable_and_rejects_cycles() {
+fn transparent_plan_cache_handles_fast_paths_sweeps_walls_and_clones() {
     fn assert_send_sync<T: Send + Sync + Clone + core::fmt::Debug>() {}
-    assert_send_sync::<baugr::CompiledGraph<&'static str, bool>>();
+    assert_send_sync::<PromiseGraph<&'static str, bool>>();
 
+    // 1. Empty & all-Fixed fast paths.
     let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    assert!(g.stratify().expect("empty stratify").is_empty());
+    assert!(
+        g.resolve_optimistic()
+            .expect("empty resolve")
+            .strata
+            .is_empty()
+    );
+
     let offer = g.add_promise(Promise::fixed("a", Polarity::Plus, ["b"], 42u32));
+    assert_eq!(
+        g.stratify().expect("all-fixed stratify").get(&offer.id()),
+        Some(&0)
+    );
+    let all_fixed_res = g.resolve_optimistic().expect("all-fixed resolve");
+    assert_eq!(all_fixed_res.get(offer), Some(&42u32));
+    assert_eq!(g.dependencies_of(offer), Vec::<baugr::PromiseId>::new());
+    assert_eq!(project_sst(&g).edges().len(), 3);
+
+    // 2. Mutator: `add_promise` invalidates cache; warm sweeps reuse cache accurately.
     let accept = g.add_promise(Promise::new(
         "b",
         Polarity::Minus,
@@ -514,29 +533,102 @@ fn compiled_graph_matches_resolve_is_immutable_and_rejects_cycles() {
                 .map(|v| v.saturating_add(1))
         },
     ));
+    let cold_opt = g
+        .resolve_optimistic()
+        .expect("cold resolve after add_promise");
+    let warm_opt = g.resolve_optimistic().expect("warm resolve");
+    assert_eq!(cold_opt.get(offer), Some(&42u32));
+    assert_eq!(cold_opt.get(accept), Some(&43u32));
+    assert_eq!(warm_opt.get(accept), Some(&43u32));
+    assert_eq!(warm_opt.strata, cold_opt.strata);
+    assert_eq!(
+        warm_opt.by_agent(&"b").collect::<Vec<_>>(),
+        vec![accept.id()]
+    );
+    assert_eq!(g.dependencies_of(accept), vec![offer.id()]);
+    assert!(
+        project_sst(&g)
+            .reverse_causal_cone(&SstNode::Promise(accept.id()))
+            .contains(&SstNode::Promise(offer.id()))
+    );
 
-    let compiled = g.compile().expect("acyclic graph compiles");
-    assert_eq!(compiled.len(), 2);
-    assert!(!compiled.is_empty());
-    assert_eq!(compiled.strata(), &g.stratify().expect("stratify"));
-
-    // Mutate source graph after compilation: compiled plan must stay completely unaffected.
-    let _extra = g.add_promise(Promise::fixed("c", Polarity::Plus, ["a"], 99u32));
-    assert_eq!(compiled.len(), 2);
-
-    // Optimistic sweep matches.
-    let opt = compiled.resolve_optimistic();
-    assert_eq!(opt.get(offer), Some(&42u32));
-    assert_eq!(opt.get(accept), Some(&43u32));
-    assert_eq!(opt.by_agent(&"b").collect::<Vec<_>>(), vec![accept.id()]);
-
-    // Fault sweep matches.
-    let fault = compiled.resolve(|obs, p| !(*obs == "b" && p.is(offer)));
+    // Fault sweep on warm cache produces exact fault result.
+    let fault = g
+        .resolve(|obs, p| !(*obs == "b" && p.is(offer)))
+        .expect("warm fault sweep");
     assert_eq!(fault.get(offer), Some(&42u32));
     assert_eq!(fault.get(accept), None);
     assert!(!fault.is_active(accept));
 
-    // Cyclic graph returns the exact same CycleError from compile() as from resolve().
+    // 3. `Clone` cache isolation: mutating a clone must not corrupt the original.
+    let mut cloned = g.clone();
+    let _extra = cloned.add_promise(Promise::fixed("c", Polarity::Plus, ["a"], 99u32));
+    assert_eq!(g.stratify().expect("original strata").len(), 2);
+    assert_eq!(cloned.stratify().expect("cloned strata").len(), 3);
+
+    // 4. Mutators: `contain` + `set_opaque` invalidate cache (opaque wall severs dependency!).
+    g.contain("vault", "a").expect("contain a in vault");
+    g.set_opaque("vault", true);
+    let walled = g.resolve_optimistic().expect("resolve after opaque wall");
+    assert_eq!(walled.get(accept), None);
+    assert_eq!(g.dependencies_of(accept), Vec::<baugr::PromiseId>::new());
+    assert_eq!(walled.strata.get(&accept.id()), Some(&0));
+
+    // Removing the opaque wall restores dependency & stratum 1.
+    g.set_opaque("vault", false);
+    let unwalled = g.resolve_optimistic().expect("resolve after unwall");
+    assert_eq!(unwalled.get(accept), Some(&43u32));
+    assert_eq!(unwalled.strata.get(&accept.id()), Some(&1));
+}
+
+#[test]
+fn transparent_plan_cache_handles_add_agent_out_of_order_merge_and_cycles() {
+    // 1. Mutator: `add_agent` invalidates cache (unregistered target becomes registered).
+    let mut g_unreg: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let p_a = g_unreg.add_promise(Promise::fixed("x", Polarity::Plus, ["y"], 10u32));
+    let _ = g_unreg.resolve_optimistic().expect("warm before add_agent");
+    g_unreg.add_agent("y");
+    assert!(g_unreg.agents().contains("y"));
+    assert_eq!(
+        g_unreg
+            .resolve_optimistic()
+            .expect("after add_agent")
+            .get(p_a),
+        Some(&10u32)
+    );
+
+    // 6. Mutator: out-of-order `merge` (merging older PromiseIds into newer graph) invalidates cache.
+    let mut older: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let old_offer = older.add_promise(Promise::fixed("src", Polarity::Plus, ["dst"], 7u32));
+    let mut newer: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let new_accept = newer.add_promise(Promise::new(
+        "dst",
+        Polarity::Minus,
+        ["src"],
+        move |o| o.is(old_offer),
+        |obs| {
+            obs.iter()
+                .filter(|o| o.assessment)
+                .find_map(|o| o.body::<u32>().copied())
+                .map(|v| v.saturating_mul(2))
+        },
+    ));
+    assert_eq!(
+        newer
+            .resolve_optimistic()
+            .expect("before merge")
+            .get(new_accept),
+        None
+    );
+    newer.merge(older).expect("out-of-order merge");
+    let merged_res = newer
+        .resolve_optimistic()
+        .expect("after out-of-order merge");
+    assert_eq!(merged_res.get(old_offer), Some(&7u32));
+    assert_eq!(merged_res.get(new_accept), Some(&14u32));
+    assert_eq!(newer.dependencies_of(new_accept), vec![old_offer.id()]);
+
+    // 7. Cyclic graph caches `CycleError`, `project_sst` still escapes cleanly, and walling recovers.
     let mut cyc: PromiseGraph<&'static str, bool> = PromiseGraph::new();
     let p1 = cyc.add_promise(Promise::new(
         "x",
@@ -552,11 +644,25 @@ fn compiled_graph_matches_resolve_is_immutable_and_rejects_cycles() {
         move |o| o.is(p1),
         |_| Some(2u32),
     ));
-    let err_compile = cyc.compile().expect_err("cycle rejected by compile");
-    let err_resolve = cyc
-        .resolve_optimistic()
-        .expect_err("cycle rejected by resolve");
-    assert_eq!(err_compile, err_resolve);
-    assert!(err_compile.cycle.contains(&p1.id()));
-    assert!(err_compile.cycle.contains(&p2.id()));
+    let err_cold = cyc.resolve_optimistic().expect_err("cold cycle error");
+    let err_warm = cyc.stratify().expect_err("warm cached cycle error");
+    assert_eq!(err_cold, err_warm);
+    assert!(err_cold.cycle.contains(&p1.id()));
+    assert!(err_cold.cycle.contains(&p2.id()));
+    // `project_sst` escapes cleanly on cached cyclic graphs.
+    let cyc_sst = project_sst(&cyc);
+    assert!(
+        cyc_sst
+            .forward_causal_cone(&SstNode::Promise(p1.id()))
+            .contains(&SstNode::Promise(p2.id()))
+    );
+    // Walling breaks the cycle and invalidates the cached error.
+    cyc.contain("wall", "x").expect("contain x");
+    cyc.set_opaque("wall", true);
+    assert_eq!(
+        cyc.resolve_optimistic()
+            .expect("cycle broken by wall")
+            .get(p1),
+        Some(&1u32)
+    );
 }

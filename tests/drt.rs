@@ -504,28 +504,44 @@ fn randomized_theorem_properties_and_optional_lean_drt() {
 
     for _ in 0..num_cases {
         let case = generate_acyclic_case(&mut rng);
+        // Verify genuinely cold path (`project_sst` & `dependencies_of` on cold clone vs warm cache).
+        let mut cold_clone = case.graph.clone();
+        // Trigger a no-op mutation (`add_agent(0)` on an already-present agent) to force cold state.
+        cold_clone.add_agent(0);
+        let cold_sst = project_sst(&cold_clone);
+        let cold_deps: Vec<Vec<PromiseId>> = case
+            .metas
+            .iter()
+            .map(|m| cold_clone.dependencies_of(m.handle))
+            .collect();
+        let cold_resolved = cold_clone
+            .resolve(|obs, pr| {
+                let idx = case.id_to_idx.get(&pr.id()).copied().unwrap_or(usize::MAX);
+                case.assess.get(&(*obs, idx)).copied().unwrap_or(2)
+            })
+            .expect("acyclic cold case must resolve");
+
+        // Warm path (cache populated by `stratify()` in `generate_acyclic_case` and reused here).
         let resolved = case
             .graph
             .resolve(|obs, pr| {
                 let idx = case.id_to_idx.get(&pr.id()).copied().unwrap_or(usize::MAX);
                 case.assess.get(&(*obs, idx)).copied().unwrap_or(2)
             })
-            .expect("acyclic case must resolve");
-        let compiled = case.graph.compile().expect("acyclic case must compile");
-        assert_eq!(compiled.strata(), &resolved.strata);
-        let compiled_resolved = compiled.resolve(|obs, pr| {
-            let idx = case.id_to_idx.get(&pr.id()).copied().unwrap_or(usize::MAX);
-            case.assess.get(&(*obs, idx)).copied().unwrap_or(2)
-        });
-        assert_eq!(compiled_resolved.strata, resolved.strata);
-        for m in &case.metas {
-            assert_eq!(compiled_resolved.get(m.handle), resolved.get(m.handle));
+            .expect("acyclic warm case must resolve");
+        let warm_strata = case.graph.stratify().expect("warm stratify");
+        assert_eq!(warm_strata, resolved.strata);
+        assert_eq!(cold_resolved.strata, resolved.strata);
+        for (m, expected_deps) in case.metas.iter().zip(&cold_deps) {
+            assert_eq!(cold_resolved.get(m.handle), resolved.get(m.handle));
             assert_eq!(
-                compiled_resolved.is_active(m.handle),
+                cold_resolved.is_active(m.handle),
                 resolved.is_active(m.handle)
             );
+            assert_eq!(expected_deps, &case.graph.dependencies_of(m.handle));
         }
         let sst = project_sst(&case.graph);
+        assert_eq!(cold_sst, sst);
         check_theorem_invariants(&mut rng, &case, &resolved, &sst).expect("theorem invariants");
         oracle_input.push_str(&serialize_case(&case, &resolved.strata));
         cases.push(CheckedCase {

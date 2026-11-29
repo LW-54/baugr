@@ -47,6 +47,12 @@
           inherit cargoArtifacts;
           cargoClippyExtraArgs = "--all-targets -- --deny warnings";
         });
+      no-std = craneLib.cargoClippy (commonArgs
+        // {
+          inherit cargoArtifacts;
+          pnameSuffix = "-no-std";
+          cargoClippyExtraArgs = "--no-default-features --lib -- --deny warnings";
+        });
       test = craneLib.cargoTest (commonArgs // {inherit cargoArtifacts;});
       drt = oracle:
         craneLib.cargoTest (commonArgs
@@ -158,6 +164,7 @@
     in {
       fmt = rust.fmt;
       clippy = rust.clippy;
+      no-std = rust.no-std;
       doc = rust.doc;
       test = rust.test;
       lean-audit = oracle;

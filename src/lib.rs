@@ -69,7 +69,7 @@
 //! - [`projection`]: Canonical well-formed functor `Φ : PromiseGraph -> γ(3,4)` and
 //!   superagent coarse-graining directories.
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -80,7 +80,7 @@ pub mod spacetime;
 
 pub use projection::{CoarseGrainingDirectory, SstNode, directory_of, project_sst};
 pub use promise::{
-    CompiledGraph, ContainmentError, CycleError, Diagnostic, Observed, Polarity, Promise,
-    PromiseGraph, PromiseHandle, PromiseId, PromiseRef, Resolved,
+    ContainmentError, CycleError, Diagnostic, Observed, Polarity, Promise, PromiseGraph,
+    PromiseHandle, PromiseId, PromiseRef, Resolved,
 };
 pub use spacetime::{CoarseGrainError, LinkKind, NodeKind, SstEdge, SstError, SstGraph};

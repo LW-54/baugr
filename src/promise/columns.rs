@@ -8,13 +8,49 @@ use core::any::{Any, TypeId};
 
 use super::index::{to_u32, to_usize};
 
-/// Dense location of a promise's resolved body inside [`super::Resolved`].
+const FIXED_COL: u32 = u32::MAX;
+
+/// Compact 8-byte dense location of a promise's resolved body inside [`super::Resolved`].
+///
+/// `col == u32::MAX` denotes an immutable unconditional promise stored once in `fixed[slot]`;
+/// any other `col` denotes a computed promise stored in `columns[col]` at index `slot`.
 #[derive(Clone, Copy)]
-pub(super) enum BodyLoc {
-    /// Immutable unconditional promise stored once in `fixed[idx]`.
-    Fixed(u32),
-    /// Computed promise stored in typed column `columns[col]` at index `slot`.
-    Column { col: u32, slot: u32 },
+pub(super) struct BodyLoc {
+    col: u32,
+    slot: u32,
+}
+
+impl BodyLoc {
+    #[inline]
+    pub(super) const fn fixed(idx: u32) -> Self {
+        Self {
+            col: FIXED_COL,
+            slot: idx,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn column(col: u32, slot: u32) -> Self {
+        Self { col, slot }
+    }
+
+    #[inline]
+    pub(super) const fn as_fixed(self) -> Option<u32> {
+        if self.col == FIXED_COL {
+            Some(self.slot)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) const fn as_column(self) -> Option<(u32, u32)> {
+        if self.col == FIXED_COL {
+            None
+        } else {
+            Some((self.col, self.slot))
+        }
+    }
 }
 
 /// Type-erased dense column holding `Vec<Option<B>>` for all computed promises of payload type `B`.
@@ -95,7 +131,7 @@ impl ColumnPlanner {
     pub(super) fn add_fixed(&mut self, body: Arc<dyn Any + Send + Sync>) -> BodyLoc {
         let idx = to_u32(self.fixed.len());
         self.fixed.push(body);
-        BodyLoc::Fixed(idx)
+        BodyLoc::fixed(idx)
     }
 
     #[inline]
@@ -108,10 +144,7 @@ impl ColumnPlanner {
         {
             let slot = to_u32(spec.len);
             spec.len = spec.len.saturating_add(1);
-            return BodyLoc::Column {
-                col: to_u32(col_i),
-                slot,
-            };
+            return BodyLoc::column(to_u32(col_i), slot);
         }
         let col_i = to_u32(self.specs.len());
         self.specs.push(ColumnSpec {
@@ -119,10 +152,7 @@ impl ColumnPlanner {
             len: 1,
             make_pair,
         });
-        BodyLoc::Column {
-            col: col_i,
-            slot: 0,
-        }
+        BodyLoc::column(col_i, 0)
     }
 }
 
@@ -133,21 +163,20 @@ pub(super) fn lookup_body<'a>(
     fixed: &'a [Arc<dyn Any + Send + Sync>],
     columns: &'a [Box<dyn BodyColumn>],
 ) -> Option<&'a (dyn Any + Send + Sync)> {
-    match loc {
-        BodyLoc::Fixed(f_i) => fixed.get(to_usize(f_i)).map(|a| &**a),
-        BodyLoc::Column { col, slot } => columns
-            .get(to_usize(col))
-            .and_then(|c| c.get_any(to_usize(slot))),
+    if loc.col == FIXED_COL {
+        fixed.get(to_usize(loc.slot)).map(|a| &**a)
+    } else {
+        columns
+            .get(to_usize(loc.col))
+            .and_then(|c| c.get_any(to_usize(loc.slot)))
     }
 }
 
 /// Checks whether `loc` currently holds an active body.
 #[inline]
 pub(super) fn is_loc_active(loc: BodyLoc, columns: &[Box<dyn BodyColumn>]) -> bool {
-    match loc {
-        BodyLoc::Fixed(_) => true,
-        BodyLoc::Column { col, slot } => columns
-            .get(to_usize(col))
-            .is_some_and(|c| c.is_some(to_usize(slot))),
-    }
+    loc.col == FIXED_COL
+        || columns
+            .get(to_usize(loc.col))
+            .is_some_and(|c| c.is_some(to_usize(loc.slot)))
 }

@@ -8,7 +8,12 @@ repository = "https://github.com/LW-54/baugr"
 keywords = ["promise-theory", "semantic-spacetime", "formal-methods", "no-std", "graph"]
 categories = ["algorithms", "data-structures", "no-std"]
 
-# Zero runtime dependencies — pure #![no_std] + alloc Rust library.
+# Zero runtime dependencies — `#![no_std]` + `alloc` core with optional default `std`
+# feature enabling wait-free transparent plan caching (`std::sync::OnceLock`).
+[features]
+default = ["std"]
+std = []
+
 [dependencies]
 
 [lints.rust]
