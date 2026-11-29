@@ -909,16 +909,16 @@ To locate Baugr accurately, we surveyed five neighboring ecosystems: Promise The
 
 Turning an informal decentralized design into a formally checked Baugr model follows the same four-step workflow in any domain:
 
-+ *Construct independent promises (`Promise::fixed` / `Promise::new`):* Give every promise its own concrete payload struct (`DcPower`, `AcPower`, `PowerRequest`, `MainsSense`—zero central `GridBody` enum). Pass any iterable of target agents (`["mains"]`, `recipients.iter().copied()`), optionally override `.with_scope(...)`, provide a voluntary `observes` filter (`other.body_is::<T>()` or `other.is(handle)`), and write pure Rust `eval(&[Observed<A, V>]) -> Option<B>`.
++ *Construct independent promises (`Promise::fixed` / `Promise::new`):* Give every promise its own concrete payload struct (`DcPower`, `AcPower`, `PowerRequest`, `MainsSense`—zero central `GridBody` enum). Pass any iterable of target agents (`["mains"]`, `recipients.iter().copied()`), widen visibility safely via `.also_visible_to(...)` (or replace it with `.with_scope(...)`), provide a voluntary `observes` filter (`other.body_is::<T>()` or `other.is(handle)`), and write pure Rust `eval(Observations<A, V>) -> Option<B>` using typed `obs.get(handle)` and `obs.of::<T>()`.
 + *Compose modular subgraphs via `PromiseGraph::merge`:* Encapsulate subsystems (`set_opaque`, `contain`, `add_promise`) independently and merge them freely while preserving every `Copy` typed handle `PromiseHandle<B>`.
 + *Run static diagnostics (`lint()`):* Catch `TargetOutsideScope`, `TargetBehindOpaqueWall`, `UnknownAgent`, and `IncompleteInformation` before running any scenario.
-+ *Resolve subjective scenarios & inspect geometry:* Evaluate `graph.resolve(|obs, p| ...)` for arbitrary $V$, read typed bodies via `resolved.get(handle) -> Option<&B>`, project `project_sst(&graph)` for $J^+$ / $J^-$ light cones, and inspect superagent boundaries via `directory_of(&graph, &s)`.
++ *Resolve subjective scenarios & inspect geometry:* Evaluate `graph.resolve(|obs, p| ...)` for arbitrary $V$, read typed bodies via `resolved.get(handle) -> Option<&B>` and strata via `resolved.stratum(handle)`, project `project_sst(&graph)` for $J^+$ / $J^-$ light cones, and inspect superagent boundaries via `directory_of(&graph, &s)`.
 
 #step-section("10", "Worked Rust Realization and Free Sandbox")[
-  Below is an excerpt of the verified Rust realization in `examples/microgrid.rs`, showcasing the Conditional Promise Law (`-sense_mains` and `-recv_reqs` feeding `+priority_grant`), passive `scope \ target` auditing, and zero boilerplate set wrappers:
+  Below is an excerpt of the verified Rust realization in `examples/microgrid.rs`, showcasing the Conditional Promise Law (`-sense_mains` and `-recv_reqs` feeding `+priority_grant`), additive passive `scope \ target` auditing (`.also_visible_to`), and typed handle/payload queries (`obs.get` / `obs.of`):
 
   ```rust
-  use baugr::{Polarity, Promise, PromiseGraph, PromiseHandle};
+  use baugr::{Observations, Polarity, Promise, PromiseGraph, PromiseHandle};
 
   #[derive(Clone, Debug, PartialEq, Eq)] struct DcPower { voltage: u16, watts: u32 }
   #[derive(Clone, Debug, PartialEq, Eq)] struct AcPower { voltage: u16, watts: u32 }
@@ -934,10 +934,10 @@ Turning an informal decentralized design into a formally checked Baugr model fol
       Promise::new(
           bank, Polarity::Minus, [mains],
           move |other| *other.promiser() == mains && other.body_is::<AcPower>(),
-          |obs| obs.iter().any(|o| {
-              o.assessment && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
-          }).then_some(MainsSense),
-      ).with_scope(recipients.iter().copied().chain([mains]))
+          |obs: Observations<'_, _, bool>| obs.of::<AcPower>()
+              .any(|(p, o)| o.assessment && p.voltage == 230 && p.watts > 0)
+              .then_some(MainsSense),
+      ).also_visible_to(recipients.iter().copied())
   }
 
   // 2. Bank's `+` priority grant conditioned strictly on OWN `-sense`, OWN `-recv`, & `48V` cells
@@ -948,16 +948,14 @@ Turning an informal decentralized design into a formally checked Baugr model fol
       Promise::new(
           bank, Polarity::Plus, [recipient],
           move |other| other.is(sense) || other.is(recv) || other.body_is::<DcPower>(),
-          move |obs| {
-              if obs.iter().any(|o| o.assessment && o.body::<MainsSense>().is_some()) { return None; }
-              let (cells, cap) = obs.iter().fold((0usize, 0u32), |(c, w), o| {
-                  match (o.assessment, o.body::<DcPower>()) {
-                      (true, Some(dc)) if dc.voltage == 48 => (c + 1, w.saturating_add(dc.watts)),
-                      _ => (c, w),
-                  }
-              });
+          move |obs: Observations<'_, _, bool>| {
+              if obs.get(sense).is_some_and(|(_, o)| o.assessment) { return None; }
+              let (cells, cap) = obs.of::<DcPower>()
+                  .filter(|(dc, o)| o.assessment && dc.voltage == 48)
+                  .fold((0usize, 0u32), |(c, w), (dc, _)| (c + 1, w.saturating_add(dc.watts)));
               if cells < min_cells { return None; }
-              let reqs = obs.iter().find_map(|o| o.assessment.then(|| o.body::<AcceptedRequests>())?)?;
+              let (reqs, o) = obs.get(recv)?;
+              if !o.assessment { return None; }
               let mut rem = cap;
               for &(_, agent, want) in &reqs.0 {
                   let g = want.min(rem);
@@ -968,7 +966,7 @@ Turning an informal decentralized design into a formally checked Baugr model fol
               }
               None
           },
-      ).with_scope([recipient, auditor]) // silent witness in `scope`, blocked from binding!
+      ).also_visible_to([auditor]) // silent witness in `scope`, blocked from binding!
   }
 
   // Compose opaque banks via `merge` and inspect strongly typed resolved bodies:
@@ -999,8 +997,8 @@ Turning an informal decentralized design into a formally checked Baugr model fol
 Following AWS Cedar's *Verification-Guided Development* (VGD) methodology @cutler2024cedar, Baugr keeps its formal Lean 4 specification and its executable Rust library clean, idiomatic, and mechanically locked together:
 
 - *Formal Kernel (Lean 4):* Three specification modules (`Spacetime`, `Promise`, `Projection`) and five proof modules verifying all 27 theorems of @tab-theorems (`0 sorryAx`, zero `Mathlib`), compiled into an executable reference oracle whose tabulated evaluator `evalGraphTbl` carries its own machine-checked extensional equivalence proof (`lookupTbl_evalGraphTbl_eq`) against `evalGraph`.
-- *Executable Library (Rust):* A zero-dependency `#![no_std]` (`alloc`), `#![forbid(unsafe_code)]` crate implementing the proved $O(1)$ chamber cache (`chamber_map`), mutation-time containment guards, lossless `PromiseGraph::merge`, and static `lint()`.
-- *500-Case Non-Boolean Differential Randomized Testing (DRT):* Generates 500 randomized graphs mixing `+`/`-` polarities, random `target`/`scope` sets, nested opaque/transparent containment forests, non-monotonic XOR/OR `eval` rules, and *non-boolean assessments* $V = "usize" in \{0, 1, 2, 3\}$. On every acyclic case, Lean executes its proved-sound `checkValidStratification` validator before checking bit-for-bit equality across all resolved bodies, projected $gamma(3,4)$ edges, $O(1)$ chamber equivalence, and zero `+LeadsTo` wall crossings (`0` divergences across 500/500 cases in `< 1 s`).
+- *Executable Library (Rust):* A zero-dependency `#![no_std]` (`alloc`), `#![forbid(unsafe_code)]` crate combining the proved $O(1)$ chamber equivalence (`chamber_map`), dense integer CSR edge discovery, mutation-time containment guards, lossless `PromiseGraph::merge`, and static `lint()` with transparent wait-free `OnceLock` plan and causal-CSR caching (auto-invalidated on `&mut self`, escaping seamlessly to a zero-size pass-through under `--no-default-features`), typed columnar body storage, and zero-copy `Arc<[usize]>` strata so repeated subjective sweeps run in $O(1)$ heap allocations behind a single `PromiseGraph<A, V>` type.
+- *500-Case Non-Boolean Differential Randomized Testing (DRT):* Generates 500 randomized graphs mixing `+`/`-` polarities, random `target`/`scope` sets, nested opaque/transparent containment forests, non-monotonic XOR/OR `eval` rules, and *non-boolean assessments* $V = "usize" in \{0, 1, 2, 3\}$. On every acyclic case, Lean executes its proved-sound `checkValidStratification` validator before checking bit-for-bit equality across both cold and warm Rust passes for all resolved bodies, strata, projected $gamma(3,4)$ edges, $O(1)$ chamber equivalence, and zero `+LeadsTo` wall crossings (`0` divergences across 500/500 cases in `< 1 s`).
 - *Cross-Domain Validation & L0 Purity Guard:* Three standalone examples (`examples/microgrid.rs`, `examples/raft.rs`, `examples/tenancy.rs`) plus an interactive GPUI WebAssembly studio (`demo/`, where the UI itself runs as `Agent::UiConsole`) and an automated purity test guarding `src/` against domain strings or OS I/O.
 
 @tab-lineage traces every formal primitive directly back to the seven primary Bergstra and Burgess papers.
@@ -1037,7 +1035,7 @@ Keeping a mathematical kernel deep means knowing exactly where it stops. Baugr v
 
 + *Multi-step temporal dynamics:* Baugr evaluates voluntary activation and causal geometry at any observer-local snapshot $alpha : A times P -> V$. Time-evolving protocols, asynchronous message queues, and temporal liveness under fairness belong in a temporal specification layer (such as TLA+ or Quint) whose state invariants may invoke Baugr.
 + *Cyclic promise-level fixed points:* Baugr enforces pure acyclic causal stratification (F1) so practitioners write ordinary host functions in `eval` with zero closed timelike curves in $gamma(3,4)$. Genuine cyclic recursion (Tarski least fixed points @tarski1955fixedpoint) or unstratified negative equilibria belong in Datalog (`Soufflé`) or ASP (`Clingo`).
-+ *Representation-level optimization (Phase 2):* Pre-compiled dense arena plans (`CompiledGraph`), `TypeId`-bucketed edge discovery, and compile-time monomorphized `no_alloc` code generation for static topologies remain cleanly separable local optimizations behind the exact same semantics.
++ *Static-topology `no_alloc` code generation:* While Baugr already executes transparent dense-CSR discovery, typed body columns, lazy causal cones, and $O(1)$-allocation warm sweeps behind `PromiseGraph<A, V>`, compile-time monomorphized zero-heap (`no_alloc`) lowering for fixed hard-real-time topologies remains a cleanly separable backend optimization behind the exact same semantics.
 + *Domain syntax and authorization policy:* Declarative configuration schemas and capability/policy engines compose naturally *above* Baugr without leaking domain ontology into the mathematical core.
 
 By uniting concrete independent `Promise<A, B, V>` values, uniform visibility, arbitrary subjective assessments $V$, and strict acyclic Semantic Spacetime, Baugr offers a minimal, auditable algebraic bedrock where autonomy, encapsulation, order independence, and causal locality are not aspirations—they are proved theorems.

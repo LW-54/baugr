@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 
 use baugr::{
-    ContainmentError, Diagnostic, LinkKind, NodeKind, Observed, Polarity, Promise, PromiseGraph,
-    PromiseHandle, PromiseId, SstGraph, SstNode, directory_of, project_sst,
+    ContainmentError, Diagnostic, LinkKind, NodeKind, Observations, Polarity, Promise,
+    PromiseGraph, PromiseHandle, PromiseId, SstGraph, SstNode, directory_of, project_sst,
 };
 
 fn when_all<B: Clone + Send + Sync + 'static>(
@@ -32,7 +32,7 @@ fn when_all<B: Clone + Send + Sync + 'static>(
         polarity,
         target.iter().copied(),
         move |other| dep_set.contains(&other.id()),
-        move |obs: &[Observed<'_, _, bool>]| {
+        move |obs: Observations<'_, _, bool>| {
             (obs.len() == expected && obs.iter().all(|o| o.assessment && o.is_active()))
                 .then(|| body.clone())
         },
@@ -52,7 +52,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
     let b_offer_a = g.add_promise(Promise::fixed("B", Polarity::Plus, ["A"], Offer));
     // 2. External `+` offer from B targeting C ONLY, with A as silent listener in `scope`:
     let b_gift_c =
-        g.add_promise(Promise::fixed("B", Polarity::Plus, ["C"], Offer).with_scope(["C", "A"]));
+        g.add_promise(Promise::fixed("B", Polarity::Plus, ["C"], Offer).also_visible_to(["A"]));
 
     // Law I-c (Polarity / Conditional Promise Law):
     // A's `+` promise trying to observe EVERY promise from B CANNOT depend directly on B's `+` offer!
@@ -61,7 +61,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
         Polarity::Plus,
         ["B"],
         |other| *other.promiser() == "B",
-        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+        |obs| (!obs.is_empty()).then_some(Triggered),
     ));
 
     // Law I-d (Target Enforcement — unsolicited imposition):
@@ -72,7 +72,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
         Polarity::Minus,
         ["C"],
         |other| *other.promiser() == "B",
-        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+        |obs| (!obs.is_empty()).then_some(Triggered),
     ));
 
     // Law I-d (Target Enforcement — scope \ target hijack blocked):
@@ -83,7 +83,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
         Polarity::Minus,
         ["B"],
         move |other| other.is(b_gift_c),
-        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+        |obs| (!obs.is_empty()).then_some(Triggered),
     ));
 
     // Valid bilateral `+` / `-` mutual-target binding succeeds cleanly:
@@ -92,7 +92,7 @@ fn bilateral_promise_law_enforces_polarity_and_target_even_inside_scope() {
         Polarity::Minus,
         ["B"],
         move |other| other.is(b_offer_a),
-        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(Triggered),
+        |obs| (!obs.is_empty()).then_some(Triggered),
     ));
 
     assert!(g.can_observe(&"A", b_gift_c));
@@ -184,14 +184,14 @@ fn bidirectional_agent_protocol_is_acyclic_while_promise_cycles_are_rejected() {
         Polarity::Plus,
         ["B"],
         |other| other.body_is::<CyclePayload>(),
-        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(CyclePayload),
+        |obs| (!obs.is_empty()).then_some(CyclePayload),
     ));
     let y = cyc.add_promise(Promise::new(
         "B",
         Polarity::Minus,
         ["A"],
         |other| other.body_is::<CyclePayload>(),
-        |obs: &[Observed<'_, _, bool>]| (!obs.is_empty()).then_some(CyclePayload),
+        |obs| (!obs.is_empty()).then_some(CyclePayload),
     ));
     let err = cyc.stratify().expect_err("promise cycle must be rejected");
     assert!(err.cycle.contains(&x.id()) && err.cycle.contains(&y.id()));
@@ -291,16 +291,16 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
     g.add_agent("auditor");
     let offer = g.add_promise(
         Promise::fixed("svc", Polarity::Plus, ["app"], ServiceOffer("service-v2"))
-            .with_scope(["app", "auditor"]),
+            .also_visible_to(["auditor"]),
     );
     let consumer: PromiseHandle<ClientBinding> = g.add_promise(Promise::new(
         "app",
         Polarity::Minus,
         ["svc"],
         |other| other.body_is::<ServiceOffer>(),
-        |obs: &[Observed<'_, _, Health>]| {
-            obs.iter()
-                .any(|o| o.body::<ServiceOffer>().is_some() && o.assessment == Health::Healthy)
+        |obs| {
+            obs.of::<ServiceOffer>()
+                .any(|(_, o)| o.assessment == Health::Healthy)
                 .then_some(ClientBinding)
         },
     ));
@@ -310,7 +310,7 @@ fn non_boolean_assessment_open_payloads_and_silent_listener_scope_vs_target() {
         Polarity::Minus,
         ["svc"],
         |other| other.body_is::<ServiceOffer>(),
-        |obs: &[Observed<'_, _, Health>]| (!obs.is_empty()).then_some(ClientBinding),
+        |obs| (!obs.is_empty()).then_some(ClientBinding),
     ));
     assert_eq!(g.lint().len(), 0);
     assert!(g.can_observe(&"auditor", offer));
@@ -353,9 +353,7 @@ fn static_lint_catches_scope_wall_unknown_agent_and_incomplete_info() {
         Polarity::Plus,
         ["a"],
         move |other| other.is(b_dep),
-        |obs: &[Observed<'_, _, bool>]| {
-            (!obs.iter().any(|o| o.assessment && o.is_active())).then_some("b:surf")
-        },
+        |obs| (!obs.iter().any(|o| o.assessment && o.is_active())).then_some("b:surf"),
     ));
 
     let diags = g.lint();
@@ -408,10 +406,11 @@ fn graph_merge_preserves_typed_handles_and_by_agent_queries() {
         Polarity::Plus,
         ["load"],
         |other| other.body_is::<CellCharge>(),
-        |obs: &[Observed<'_, _, bool>]| {
+        |obs| {
             let sum: u32 = obs
-                .iter()
-                .filter_map(|o| o.assessment.then(|| o.body::<CellCharge>().map(|c| c.0))?)
+                .of::<CellCharge>()
+                .filter(|(_, o)| o.assessment)
+                .map(|(c, _)| c.0)
                 .sum();
             (sum > 0).then_some(BankOutput(sum))
         },
@@ -730,4 +729,81 @@ fn sst_causal_cache_invalidates_and_memoized_chamber_map_matches_chamber_of() {
             assert_eq!(cmap.get(&i).and_then(|o| o.as_ref()), g.chamber_of(&i));
         }
     }
+}
+
+#[test]
+fn observations_typed_accessors_and_also_visible_to_preserve_handles_and_targets() {
+    let mut g: PromiseGraph<&'static str, u8> = PromiseGraph::new();
+    g.add_agent("auditor");
+    g.add_agent("witness");
+
+    // 1. `also_visible_to` preserves `target`, keeps subset no-op minimal, chains, and extends `with_scope`.
+    let p_noop = Promise::<_, u32, u8>::fixed("a", Polarity::Plus, ["b"], 10u32)
+        .also_visible_to(["b"])
+        .also_visible_to(core::iter::empty());
+    assert_eq!(p_noop.scope(), p_noop.target());
+
+    let p_ext = Promise::<_, u32, u8>::fixed("a", Polarity::Plus, ["b"], 20u32)
+        .also_visible_to(["auditor"])
+        .also_visible_to(["witness"]);
+    assert!(p_ext.scope().contains("b"));
+    assert!(p_ext.scope().contains("auditor"));
+    assert!(p_ext.scope().contains("witness"));
+    assert!(!p_ext.target().contains("auditor"));
+
+    let p_after_with = Promise::<_, u32, u8>::fixed("a", Polarity::Plus, ["b"], 30u32)
+        .with_scope(["auditor"])
+        .also_visible_to(["witness"]);
+    assert_eq!(
+        p_after_with.scope().iter().copied().collect::<Vec<_>>(),
+        vec!["auditor", "witness"]
+    );
+
+    // 2. Two distinct handles of the SAME payload type `u32` resolved independently via `obs.get(h)`!
+    let primary = g.add_promise(p_noop);
+    let secondary = g.add_promise(p_ext);
+    let inactive = g.add_promise(Promise::new(
+        "a",
+        Polarity::Plus,
+        ["b"],
+        |_| false,
+        |_| None::<u32>,
+    ));
+
+    let combined = g.add_promise(Promise::new(
+        "b",
+        Polarity::Minus,
+        ["a"],
+        move |other| other.is(primary) || other.is(secondary) || other.is(inactive),
+        move |obs| {
+            // `find` sees inactive entries; `get` returns `None` for inactive entries.
+            assert!(obs.find(inactive).is_some_and(|o| !o.is_active()));
+            assert!(obs.get(inactive).is_none());
+
+            let (p_val, p_o) = obs.get(primary)?;
+            let (s_val, s_o) = obs.get(secondary)?;
+            assert!(p_o.is(primary) && p_o.id() == primary.id() && *p_o.promiser() == "a");
+            assert_eq!(s_o.body_of(secondary), Some(s_val));
+            assert_eq!(s_o.body_of(primary), None);
+
+            let total_of: u32 = obs.of::<u32>().map(|(v, _)| *v).sum();
+            assert_eq!(total_of, p_val.saturating_add(*s_val));
+            assert_eq!(obs.as_slice().len(), 3);
+
+            // Asymmetric weighted combination proves distinct handle identity even for identical `B = u32`.
+            Some(
+                p_val
+                    .saturating_mul(u32::from(p_o.assessment))
+                    .saturating_add(s_val.saturating_mul(u32::from(s_o.assessment))),
+            )
+        },
+    ));
+
+    assert!(g.can_observe(&"auditor", secondary));
+    assert!(g.can_observe(&"witness", secondary));
+
+    let res = g
+        .resolve(|_, p| if p.is(primary) { 3 } else { 2 })
+        .expect("resolve");
+    assert_eq!(res.get(combined), Some(&70u32)); // 10*3 + 20*2 = 70
 }

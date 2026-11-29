@@ -2995,6 +2995,14 @@ impl MicrogridStudio {
                     .child(kv_row("Promiser", card.promiser.label()))
                     .child(kv_row("Target", &join_agents(&card.target)))
                     .child(kv_row("Scope", &join_agents(&card.scope)))
+                    .child(kv_row(
+                        "Stratum",
+                        &if card.stratum == 0 {
+                            String::from("rank 0 (root)")
+                        } else {
+                            format!("rank {} (Law IV)", card.stratum)
+                        },
+                    ))
                     .child(kv_row("Visibility", &vis_text))
                     .child(kv_row("Deps", &join_keys(&card.direct_deps)))
                     .child(kv_row("Dependents", &join_keys(&card.direct_dependents)))

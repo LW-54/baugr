@@ -25,16 +25,16 @@
 //!     AcPower { voltage: 230, watts: 5000 },
 //! ));
 //! // 2. Conditional Promise Law: battery explicitly declares `-MainsSense` targeting `grid`
-//! //    (bilateral `+` / `-` binding enforced by the kernel; `load` is in `scope` for Complete Information).
+//! //    (bilateral `+` / `-` binding enforced by the kernel; `load` is added to `scope` for Complete Information).
 //! let sense = g.add_promise(
 //!     Promise::new(
 //!         "battery",
 //!         Polarity::Minus,
 //!         ["grid"],
 //!         |other| *other.promiser() == "grid" && other.body_is::<AcPower>(),
-//!         |obs| obs.iter().any(|o| o.assessment && o.body::<AcPower>().is_some()).then_some(MainsSense),
+//!         |obs| obs.of::<AcPower>().any(|(_, o)| o.assessment).then_some(MainsSense),
 //!     )
-//!     .with_scope(["grid", "load"]),
+//!     .also_visible_to(["load"]),
 //! );
 //! // 3. Battery offers `+AcPower` backup to `load`, conditioned on its OWN `-MainsSense`.
 //! let backup = g.add_promise(Promise::new(
@@ -42,8 +42,8 @@
 //!     Polarity::Plus,
 //!     ["load"],
 //!     move |other| other.is(sense),
-//!     |obs| {
-//!         let mains_live = obs.iter().any(|o| o.assessment && o.is_active());
+//!     move |obs| {
+//!         let mains_live = obs.get(sense).is_some_and(|(_, o)| o.assessment);
 //!         (!mains_live).then_some(AcPower { voltage: 230, watts: 1500 })
 //!     },
 //! ));
@@ -81,7 +81,7 @@ pub mod spacetime;
 
 pub use projection::{CoarseGrainingDirectory, SstNode, directory_of, project_sst};
 pub use promise::{
-    ContainmentError, CycleError, Diagnostic, Observed, Polarity, Promise, PromiseGraph,
-    PromiseHandle, PromiseId, PromiseRef, Resolved,
+    ContainmentError, CycleError, Diagnostic, Observations, Observed, Polarity, Promise,
+    PromiseGraph, PromiseHandle, PromiseId, PromiseRef, Resolved,
 };
 pub use spacetime::{CoarseGrainError, LinkKind, NodeKind, SstEdge, SstError, SstGraph};

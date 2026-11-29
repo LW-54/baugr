@@ -5,10 +5,10 @@
 //! to any other peer agent: grid agents never depend on the UI unless they voluntarily
 //! declare a `-` acceptance promise targeting `Agent::UiConsole`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use baugr::{
-    ContainmentError, Observed, Polarity, Promise, PromiseGraph, PromiseHandle, PromiseId,
+    ContainmentError, Observations, Polarity, Promise, PromiseGraph, PromiseHandle, PromiseId,
     PromiseRef, Resolved,
 };
 
@@ -638,36 +638,27 @@ impl PromiseRegistry {
 // Independent Promise Constructors
 // ============================================================================
 
-fn with_optional_ui(mut set: BTreeSet<Agent>, include_ui: bool) -> BTreeSet<Agent> {
-    if include_ui {
-        set.insert(Agent::UiConsole);
-    }
-    set
-}
-
 fn cell_power_promise(
     cell: Agent,
     bank: Agent,
     extra_target: Option<Agent>,
     watts: u32,
 ) -> Promise<Agent, DcPower, bool> {
-    let mut target = BTreeSet::from([bank]);
-    if let Some(extra) = extra_target {
-        target.insert(extra);
-    }
-    let mut scope = target.clone();
-    scope.insert(Agent::UiConsole);
-    Promise::fixed(cell, Polarity::Plus, target, DcPower { voltage: 48, watts }).with_scope(scope)
+    Promise::fixed(
+        cell,
+        Polarity::Plus,
+        core::iter::once(bank).chain(extra_target),
+        DcPower { voltage: 48, watts },
+    )
+    .also_visible_to([Agent::UiConsole])
 }
 
 fn ac_supply_promise(
     supplier: Agent,
-    targets: BTreeSet<Agent>,
+    targets: impl IntoIterator<Item = Agent>,
+    extra_observers: impl IntoIterator<Item = Agent>,
     watts: u32,
 ) -> Promise<Agent, AcPower, bool> {
-    let mut scope = targets.clone();
-    scope.insert(Agent::SiteAuditor);
-    scope.insert(Agent::UiConsole);
     Promise::fixed(
         supplier,
         Polarity::Plus,
@@ -677,101 +668,65 @@ fn ac_supply_promise(
             watts,
         },
     )
-    .with_scope(scope)
+    .also_visible_to(extra_observers)
 }
 
 fn sense_mains_promise(
     bank: Agent,
-    recipients: &[Agent],
-    hide_hospital_bug: bool,
-    include_ui: bool,
+    extra_observers: impl IntoIterator<Item = Agent>,
 ) -> Promise<Agent, MainsSense, bool> {
-    let mut scope: BTreeSet<Agent> = recipients.iter().copied().collect();
-    scope.insert(Agent::Mains);
-    scope.insert(Agent::SiteAuditor);
-    if hide_hospital_bug {
-        scope.remove(&Agent::Hospital);
-    }
-    let scope = with_optional_ui(scope, include_ui);
-
     Promise::new(
         bank,
         Polarity::Minus,
-        BTreeSet::from([Agent::Mains]),
+        [Agent::Mains],
         |other| *other.promiser() == Agent::Mains && other.body_is::<AcPower>(),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            observed
-                .iter()
-                .any(|o| {
-                    o.assessment
-                        && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
-                })
+        |obs: Observations<'_, Agent, bool>| {
+            obs.of::<AcPower>()
+                .any(|(p, o)| o.assessment && p.voltage == 230 && p.watts > 0)
                 .then_some(MainsSense)
         },
     )
-    .with_scope(scope)
+    .also_visible_to(extra_observers)
 }
 
 fn recv_requests_promise(
     bank: Agent,
     recipients: &[Agent],
-    include_ui: bool,
+    extra_observers: impl IntoIterator<Item = Agent>,
 ) -> Promise<Agent, AcceptedRequests, bool> {
-    let target: BTreeSet<Agent> = recipients.iter().copied().collect();
-    let mut scope = target.clone();
-    scope.insert(Agent::SiteAuditor);
-    let scope = with_optional_ui(scope, include_ui);
-
     Promise::new(
         bank,
         Polarity::Minus,
-        target,
+        recipients.iter().copied(),
         |other| other.body_is::<PowerRequest>(),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            let mut reqs: Vec<(u8, Agent, u32)> = observed
-                .iter()
-                .filter_map(|o| {
-                    if o.assessment
-                        && let Some(req) = o.body::<PowerRequest>()
-                        && req.voltage == 230
-                    {
-                        Some((req.priority, *o.promise.promiser(), req.watts))
-                    } else {
-                        None
-                    }
-                })
+        |obs: Observations<'_, Agent, bool>| {
+            let mut reqs: Vec<(u8, Agent, u32)> = obs
+                .of::<PowerRequest>()
+                .filter(|(req, o)| o.assessment && req.voltage == 230)
+                .map(|(req, o)| (req.priority, *o.promiser(), req.watts))
                 .collect();
             reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
             Some(AcceptedRequests(reqs))
         },
     )
-    .with_scope(scope)
+    .also_visible_to(extra_observers)
 }
 
 fn bank_accept_ui_promise(
     bank: Agent,
     recipients: &[Agent],
 ) -> Promise<Agent, AcceptedBankReserve, bool> {
-    let mut scope: BTreeSet<Agent> = recipients.iter().copied().collect();
-    scope.insert(Agent::UiConsole);
-    scope.insert(Agent::SiteAuditor);
     Promise::new(
         bank,
         Polarity::Minus,
-        BTreeSet::from([Agent::UiConsole]),
+        [Agent::UiConsole],
         |other| other.body_is::<UiBankReserve>(),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            observed.iter().find_map(|o| {
-                if o.assessment {
-                    o.body::<UiBankReserve>()
-                        .map(|p| AcceptedBankReserve(p.min_cells))
-                } else {
-                    None
-                }
-            })
+        |obs: Observations<'_, Agent, bool>| {
+            obs.of::<UiBankReserve>()
+                .find_map(|(p, o)| o.assessment.then_some(AcceptedBankReserve(p.min_cells)))
         },
     )
-    .with_scope(scope)
+    .also_visible_to(recipients.iter().copied().chain([Agent::SiteAuditor]))
 }
 
 fn priority_grant_promise(
@@ -781,7 +736,7 @@ fn priority_grant_promise(
     recv_reqs: PromiseHandle<AcceptedRequests>,
     accept_ui: Option<PromiseHandle<AcceptedBankReserve>>,
     recipient: Agent,
-    scope: impl IntoIterator<Item = Agent>,
+    extra_observers: impl IntoIterator<Item = Agent>,
 ) -> Promise<Agent, AcPower, bool> {
     Promise::new(
         bank,
@@ -793,43 +748,30 @@ fn priority_grant_promise(
                 || accept_ui.is_some_and(|h| other.is(h))
                 || other.body_is::<DcPower>()
         },
-        move |observed: &[Observed<'_, Agent, bool>]| {
-            let mains_live = observed
-                .iter()
-                .any(|o| o.assessment && o.body::<MainsSense>().is_some());
-            if mains_live {
+        move |obs: Observations<'_, Agent, bool>| {
+            if sense_mains.is_some_and(|h| obs.get(h).is_some_and(|(_, o)| o.assessment)) {
                 return None;
             }
-
-            let mut min_cells = default_min_cells;
-            let mut healthy_cells = 0usize;
-            let mut total_watts = 0u32;
-            let mut accepted: Option<&[(u8, Agent, u32)]> = None;
-
-            for o in observed {
-                if !o.assessment {
-                    continue;
-                }
-                if let Some(res) = o.body::<AcceptedBankReserve>() {
-                    min_cells = res.0;
-                }
-                if let Some(dc) = o.body::<DcPower>()
-                    && dc.voltage == 48
-                {
-                    healthy_cells = healthy_cells.saturating_add(1);
-                    total_watts = total_watts.saturating_add(dc.watts);
-                }
-                if let Some(reqs) = o.body::<AcceptedRequests>() {
-                    accepted = Some(&reqs.0);
-                }
-            }
-
+            let min_cells = accept_ui
+                .and_then(|h| obs.get(h))
+                .filter(|(_, o)| o.assessment)
+                .map_or(default_min_cells, |(res, _)| res.0);
+            let (healthy_cells, total_watts) = obs
+                .of::<DcPower>()
+                .filter(|(dc, o)| o.assessment && dc.voltage == 48)
+                .fold((0usize, 0u32), |(cells, watts), (dc, _)| {
+                    (cells.saturating_add(1), watts.saturating_add(dc.watts))
+                });
             if healthy_cells < min_cells {
+                return None;
+            }
+            let (accepted, o) = obs.get(recv_reqs)?;
+            if !o.assessment {
                 return None;
             }
 
             let mut remaining = total_watts;
-            for &(_, agent, wanted) in accepted? {
+            for &(_, agent, wanted) in &accepted.0 {
                 let granted = wanted.min(remaining);
                 remaining = remaining.saturating_sub(granted);
                 if agent == recipient {
@@ -842,56 +784,43 @@ fn priority_grant_promise(
             None
         },
     )
-    .with_scope(scope)
+    .also_visible_to(extra_observers)
 }
 
-fn hospital_accept_ui_promise() -> Promise<Agent, AcceptedHospitalShed, bool> {
+fn hospital_accept_ui_promise(
+    extra_observers: impl IntoIterator<Item = Agent>,
+) -> Promise<Agent, AcceptedHospitalShed, bool> {
     Promise::new(
         Agent::Hospital,
         Polarity::Minus,
-        BTreeSet::from([Agent::UiConsole]),
+        [Agent::UiConsole],
         |other| other.body_is::<UiShedHospital>(),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            observed.iter().find_map(|o| {
-                if o.assessment {
-                    o.body::<UiShedHospital>()
-                        .map(|p| AcceptedHospitalShed(p.target_watts))
-                } else {
-                    None
-                }
-            })
+        |obs: Observations<'_, Agent, bool>| {
+            obs.of::<UiShedHospital>()
+                .find_map(|(p, o)| o.assessment.then_some(AcceptedHospitalShed(p.target_watts)))
         },
     )
-    .with_scope(BTreeSet::from([
-        Agent::UiConsole,
-        Agent::BankEast,
-        Agent::SiteAuditor,
-    ]))
+    .also_visible_to(extra_observers)
 }
 
 fn hospital_request_promise(
     accept_ui: Option<PromiseHandle<AcceptedHospitalShed>>,
+    extra_observers: impl IntoIterator<Item = Agent>,
 ) -> Promise<Agent, PowerRequest, bool> {
     Promise::new(
         Agent::Hospital,
         Polarity::Plus,
-        BTreeSet::from([Agent::BankEast]),
+        [Agent::BankEast],
         move |other| {
             // Intentionally also matches raw `UiShedHospital` to prove Baugr's kernel
             // blocks `+`/`+` cross-agent binding (Law I-c) unless mediated by own `-` promise!
             accept_ui.is_some_and(|h| other.is(h)) || other.body_is::<UiShedHospital>()
         },
-        |observed: &[Observed<'_, Agent, bool>]| {
-            let watts = observed
-                .iter()
-                .find_map(|o| {
-                    if o.assessment {
-                        o.body::<AcceptedHospitalShed>().map(|a| a.0)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(1000);
+        move |obs: Observations<'_, Agent, bool>| {
+            let watts = accept_ui
+                .and_then(|h| obs.get(h))
+                .filter(|(_, o)| o.assessment)
+                .map_or(1000, |(a, _)| a.0);
             Some(PowerRequest {
                 voltage: 230,
                 watts,
@@ -899,33 +828,27 @@ fn hospital_request_promise(
             })
         },
     )
-    .with_scope(BTreeSet::from([
-        Agent::BankEast,
-        Agent::SiteAuditor,
-        Agent::UiConsole,
-    ]))
+    .also_visible_to(extra_observers)
 }
 
 fn clinic_accept_ui_promise() -> Promise<Agent, AcceptedClinicStrict, bool> {
     Promise::new(
         Agent::Clinic,
         Polarity::Minus,
-        BTreeSet::from([Agent::UiConsole]),
+        [Agent::UiConsole],
         |other| other.body_is::<UiClinicStrict>(),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            observed
-                .iter()
-                .any(|o| o.assessment && o.body::<UiClinicStrict>().is_some())
+        |obs: Observations<'_, Agent, bool>| {
+            obs.of::<UiClinicStrict>()
+                .any(|(_, o)| o.assessment)
                 .then_some(AcceptedClinicStrict)
         },
     )
-    .with_scope(BTreeSet::from([
-        Agent::UiConsole,
+    .also_visible_to([
         Agent::Mains,
         Agent::BankEast,
         Agent::Aux,
         Agent::SiteAuditor,
-    ]))
+    ])
 }
 
 fn fixed_request_promise(
@@ -934,35 +857,30 @@ fn fixed_request_promise(
     voltage: u16,
     watts: u32,
     priority: u8,
+    extra_observers: impl IntoIterator<Item = Agent>,
 ) -> Promise<Agent, PowerRequest, bool> {
     Promise::fixed(
         load,
         Polarity::Plus,
-        BTreeSet::from([bank]),
+        [bank],
         PowerRequest {
             voltage,
             watts,
             priority,
         },
     )
-    .with_scope(BTreeSet::from([bank, Agent::SiteAuditor, Agent::UiConsole]))
+    .also_visible_to(extra_observers)
 }
 
 fn draw_power_promise(
     load: Agent,
-    suppliers: BTreeSet<Agent>,
-    extra_scope: &[Agent],
+    suppliers: impl IntoIterator<Item = Agent>,
+    extra_observers: impl IntoIterator<Item = Agent>,
     voltage: u16,
     min_watts: u32,
     max_watts: u32,
     strict_handle: Option<PromiseHandle<AcceptedClinicStrict>>,
 ) -> Promise<Agent, DrawnPower, bool> {
-    let mut scope = suppliers.clone();
-    scope.insert(Agent::SiteAuditor);
-    scope.insert(Agent::UiConsole);
-    for &a in extra_scope {
-        scope.insert(a);
-    }
     Promise::new(
         load,
         Polarity::Minus,
@@ -972,22 +890,17 @@ fn draw_power_promise(
                 || other.body_is::<DcPower>()
                 || strict_handle.is_some_and(|h| other.is(h))
         },
-        move |observed: &[Observed<'_, Agent, bool>]| {
-            let strict_active = observed
-                .iter()
-                .any(|o| o.assessment && o.body::<AcceptedClinicStrict>().is_some());
+        move |obs: Observations<'_, Agent, bool>| {
+            let strict_active =
+                strict_handle.is_some_and(|h| obs.get(h).is_some_and(|(_, o)| o.assessment));
             let effective_min = if strict_active { max_watts } else { min_watts };
-            let best = observed
-                .iter()
-                .filter_map(|o| {
-                    if !o.assessment {
-                        return None;
-                    }
-                    let (ov, ow) = o
-                        .body::<AcPower>()
-                        .map(|p| (p.voltage, p.watts))
-                        .or_else(|| o.body::<DcPower>().map(|p| (p.voltage, p.watts)))?;
-                    (ov == voltage && ow >= effective_min).then_some(ow.min(max_watts))
+            let best = obs
+                .of::<AcPower>()
+                .map(|(p, o)| (p.voltage, p.watts, o))
+                .chain(obs.of::<DcPower>().map(|(p, o)| (p.voltage, p.watts, o)))
+                .filter_map(|(ov, ow, o)| {
+                    (o.assessment && ov == voltage && ow >= effective_min)
+                        .then_some(ow.min(max_watts))
                 })
                 .max()?;
             Some(DrawnPower {
@@ -996,50 +909,36 @@ fn draw_power_promise(
             })
         },
     )
-    .with_scope(scope)
+    .also_visible_to(extra_observers)
 }
 
 fn residual_draw_promise(
     primary_draw: PromiseHandle<DrawnPower>,
+    extra_observers: impl IntoIterator<Item = Agent>,
 ) -> Promise<Agent, ResidualPower, bool> {
     Promise::new(
         Agent::Clinic,
         Polarity::Minus,
-        BTreeSet::from([Agent::Aux]),
+        [Agent::Aux],
         move |other| other.is(primary_draw) || other.body_is::<AcPower>(),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            let mut received = 0u32;
-            let mut aux_avail = 0u32;
-            for o in observed {
-                if !o.assessment {
-                    continue;
-                }
-                if let Some(drawn) = o.body::<DrawnPower>()
-                    && drawn.voltage == 230
-                {
-                    received = received.saturating_add(drawn.watts);
-                }
-                if let Some(ac) = o.body::<AcPower>()
-                    && ac.voltage == 230
-                {
-                    aux_avail = aux_avail.max(ac.watts);
-                }
-            }
-            if received == 0 || received >= 800 || aux_avail == 0 {
+        move |obs: Observations<'_, Agent, bool>| {
+            let (drawn, o) = obs.get(primary_draw)?;
+            if !o.assessment || drawn.voltage != 230 || drawn.watts == 0 || drawn.watts >= 800 {
                 return None;
             }
-            let deficit = 800u32.saturating_sub(received).min(aux_avail);
-            Some(ResidualPower {
+            let aux_avail = obs
+                .of::<AcPower>()
+                .filter(|(ac, o)| o.assessment && ac.voltage == 230)
+                .map(|(ac, _)| ac.watts)
+                .max()?;
+            let deficit = 800u32.saturating_sub(drawn.watts).min(aux_avail);
+            (deficit > 0).then_some(ResidualPower {
                 voltage: 230,
                 watts: deficit,
             })
         },
     )
-    .with_scope(BTreeSet::from([
-        Agent::Aux,
-        Agent::SiteAuditor,
-        Agent::UiConsole,
-    ]))
+    .also_visible_to(extra_observers)
 }
 
 fn failover_diesel_promise(
@@ -1048,21 +947,17 @@ fn failover_diesel_promise(
     Promise::new(
         Agent::Clinic,
         Polarity::Plus,
-        BTreeSet::from([Agent::Clinic]),
+        [Agent::Clinic],
         move |other| other.is(primary_draw),
-        |observed: &[Observed<'_, Agent, bool>]| {
-            let primary_active = observed.iter().any(|o| o.assessment && o.is_active());
+        move |obs: Observations<'_, Agent, bool>| {
+            let primary_active = obs.get(primary_draw).is_some_and(|(_, o)| o.assessment);
             (!primary_active).then_some(LocalDiesel {
                 voltage: 230,
                 watts: 800,
             })
         },
     )
-    .with_scope(BTreeSet::from([
-        Agent::Clinic,
-        Agent::SiteAuditor,
-        Agent::UiConsole,
-    ]))
+    .also_visible_to([Agent::SiteAuditor, Agent::UiConsole])
 }
 
 // ============================================================================
@@ -1095,42 +990,6 @@ pub fn build_grid_subgraph(cfg: &WorldConfig) -> Result<GridBuild, ContainmentEr
     }
 }
 
-fn draw_with_scope(
-    load: Agent,
-    suppliers: impl IntoIterator<Item = Agent>,
-    scope: impl IntoIterator<Item = Agent>,
-    voltage: u16,
-    min_watts: u32,
-    max_watts: u32,
-) -> Promise<Agent, DrawnPower, bool> {
-    Promise::new(
-        load,
-        Polarity::Minus,
-        suppliers,
-        |other| other.body_is::<AcPower>() || other.body_is::<DcPower>(),
-        move |observed: &[Observed<'_, Agent, bool>]| {
-            let best = observed
-                .iter()
-                .filter_map(|o| {
-                    if !o.assessment {
-                        return None;
-                    }
-                    let (ov, ow) = o
-                        .body::<AcPower>()
-                        .map(|p| (p.voltage, p.watts))
-                        .or_else(|| o.body::<DcPower>().map(|p| (p.voltage, p.watts)))?;
-                    (ov == voltage && ow >= min_watts).then_some(ow.min(max_watts))
-                })
-                .max()?;
-            Some(DrawnPower {
-                voltage,
-                watts: best,
-            })
-        },
-    )
-    .with_scope(scope)
-}
-
 fn build_step01_atom(cfg: &WorldConfig) -> GridBuild {
     let mut g = PromiseGraph::new();
     let mut reg = PromiseRegistry::default();
@@ -1139,18 +998,12 @@ fn build_step01_atom(cfg: &WorldConfig) -> GridBuild {
     g.add_agent(Agent::UiConsole);
 
     if cfg.alice_offers_power {
-        let h = g.add_promise(
-            Promise::fixed(
-                Agent::Alice,
-                Polarity::Plus,
-                [Agent::Bob],
-                AcPower {
-                    voltage: 230,
-                    watts: 500,
-                },
-            )
-            .with_scope([Agent::Bob, Agent::UiConsole]),
-        );
+        let h = g.add_promise(ac_supply_promise(
+            Agent::Alice,
+            [Agent::Bob],
+            [Agent::UiConsole],
+            500,
+        ));
         reg.register_id(PromiseKey::AliceOffer, h.id());
         reg.ac.insert(PromiseKey::AliceOffer, h);
     }
@@ -1164,13 +1017,14 @@ fn build_step01_atom(cfg: &WorldConfig) -> GridBuild {
 fn build_step02_bilateral(cfg: &WorldConfig) -> GridBuild {
     let mut build = build_step01_atom(cfg);
     if cfg.bob_accepts_alice {
-        let h = build.graph.add_promise(draw_with_scope(
+        let h = build.graph.add_promise(draw_power_promise(
             Agent::Bob,
             [Agent::Alice],
-            [Agent::Alice, Agent::UiConsole],
+            [Agent::UiConsole],
             230,
             1,
             500,
+            None,
         ));
         build.registry.register_id(PromiseKey::BobAccept, h.id());
         build.registry.drawn.insert(PromiseKey::BobAccept, h);
@@ -1194,32 +1048,11 @@ fn build_step03_ui_agent(cfg: &WorldConfig) -> Result<GridBuild, ContainmentErro
         reg.register_id(key, h.id());
         reg.dc.insert(key, h);
     }
-    let east_recv = g.add_promise(
-        Promise::new(
-            Agent::BankEast,
-            Polarity::Minus,
-            [Agent::Hospital, Agent::Clinic],
-            |other| other.body_is::<PowerRequest>(),
-            |observed: &[Observed<'_, Agent, bool>]| {
-                let mut reqs: Vec<(u8, Agent, u32)> = observed
-                    .iter()
-                    .filter_map(|o| {
-                        if o.assessment
-                            && let Some(req) = o.body::<PowerRequest>()
-                            && req.voltage == 230
-                        {
-                            Some((req.priority, *o.promise.promiser(), req.watts))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
-                Some(AcceptedRequests(reqs))
-            },
-        )
-        .with_scope([Agent::Hospital, Agent::Clinic, Agent::UiConsole]),
-    );
+    let east_recv = g.add_promise(recv_requests_promise(
+        Agent::BankEast,
+        &[Agent::Hospital, Agent::Clinic],
+        [Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::EastRecvReqs, east_recv.id());
     reg.accepted_reqs
         .insert(PromiseKey::EastRecvReqs, east_recv);
@@ -1235,49 +1068,25 @@ fn build_step03_ui_agent(cfg: &WorldConfig) -> Result<GridBuild, ContainmentErro
             east_recv,
             None,
             recipient,
-            [recipient, Agent::UiConsole],
+            [Agent::UiConsole],
         ));
         reg.register_id(key, h.id());
         reg.ac.insert(key, h);
     }
 
     // Aux 500W for Clinic shortfall
-    let h_aux = g.add_promise(
-        Promise::fixed(
-            Agent::Aux,
-            Polarity::Plus,
-            [Agent::Clinic],
-            AcPower {
-                voltage: 230,
-                watts: 500,
-            },
-        )
-        .with_scope([Agent::Clinic, Agent::UiConsole]),
-    );
+    let h_aux = g.add_promise(ac_supply_promise(
+        Agent::Aux,
+        [Agent::Clinic],
+        [Agent::UiConsole],
+        500,
+    ));
     reg.register_id(PromiseKey::AuxSupply, h_aux.id());
     reg.ac.insert(PromiseKey::AuxSupply, h_aux);
 
     // Hospital (with voluntary `-` acceptance of UiConsole)
     let hosp_acc_ui = if cfg.hospital_accepts_ui {
-        let h = g.add_promise(
-            Promise::new(
-                Agent::Hospital,
-                Polarity::Minus,
-                [Agent::UiConsole],
-                |other| other.body_is::<UiShedHospital>(),
-                |observed: &[Observed<'_, Agent, bool>]| {
-                    observed.iter().find_map(|o| {
-                        if o.assessment {
-                            o.body::<UiShedHospital>()
-                                .map(|p| AcceptedHospitalShed(p.target_watts))
-                        } else {
-                            None
-                        }
-                    })
-                },
-            )
-            .with_scope([Agent::UiConsole, Agent::BankEast]),
-        );
+        let h = g.add_promise(hospital_accept_ui_promise([Agent::BankEast]));
         reg.register_id(PromiseKey::HospitalAcceptUi, h.id());
         reg.acc_shed = Some(h);
         Some(h)
@@ -1285,79 +1094,47 @@ fn build_step03_ui_agent(cfg: &WorldConfig) -> Result<GridBuild, ContainmentErro
         None
     };
 
-    let h_hosp_req = g.add_promise(
-        Promise::new(
-            Agent::Hospital,
-            Polarity::Plus,
-            [Agent::BankEast],
-            move |other| {
-                hosp_acc_ui.is_some_and(|h| other.is(h)) || other.body_is::<UiShedHospital>()
-            },
-            |observed: &[Observed<'_, Agent, bool>]| {
-                let watts = observed
-                    .iter()
-                    .find_map(|o| {
-                        if o.assessment {
-                            o.body::<AcceptedHospitalShed>().map(|a| a.0)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(1000);
-                Some(PowerRequest {
-                    voltage: 230,
-                    watts,
-                    priority: 1,
-                })
-            },
-        )
-        .with_scope([Agent::BankEast, Agent::UiConsole]),
-    );
+    let h_hosp_req = g.add_promise(hospital_request_promise(hosp_acc_ui, [Agent::UiConsole]));
     reg.register_id(PromiseKey::HospitalReq, h_hosp_req.id());
     reg.req.insert(PromiseKey::HospitalReq, h_hosp_req);
 
-    let h_hosp_draw = g.add_promise(draw_with_scope(
+    let h_hosp_draw = g.add_promise(draw_power_promise(
         Agent::Hospital,
         [Agent::BankEast],
-        [Agent::BankEast, Agent::UiConsole],
+        [Agent::UiConsole],
         230,
         1,
         1000,
+        None,
     ));
     reg.register_id(PromiseKey::HospitalDraw, h_hosp_draw.id());
     reg.drawn.insert(PromiseKey::HospitalDraw, h_hosp_draw);
 
     // Clinic (shows downstream ripple when Hospital voluntarily sheds!)
-    let h_clinic_req = g.add_promise(
-        Promise::fixed(
-            Agent::Clinic,
-            Polarity::Plus,
-            [Agent::BankEast],
-            PowerRequest {
-                voltage: 230,
-                watts: 800,
-                priority: 2,
-            },
-        )
-        .with_scope([Agent::BankEast, Agent::UiConsole]),
-    );
+    let h_clinic_req = g.add_promise(fixed_request_promise(
+        Agent::Clinic,
+        Agent::BankEast,
+        230,
+        800,
+        2,
+        [Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::ClinicReq, h_clinic_req.id());
     reg.req.insert(PromiseKey::ClinicReq, h_clinic_req);
 
-    let h_clinic_draw = g.add_promise(draw_with_scope(
+    let h_clinic_draw = g.add_promise(draw_power_promise(
         Agent::Clinic,
         [Agent::BankEast],
-        [Agent::BankEast, Agent::Aux, Agent::UiConsole],
+        [Agent::Aux, Agent::UiConsole],
         230,
         1,
         800,
+        None,
     ));
     reg.register_id(PromiseKey::ClinicDraw, h_clinic_draw.id());
     reg.drawn.insert(PromiseKey::ClinicDraw, h_clinic_draw);
 
-    let h_clinic_aux = g.add_promise(
-        residual_draw_promise(h_clinic_draw).with_scope([Agent::Aux, Agent::UiConsole]),
-    );
+    let h_clinic_aux = g.add_promise(residual_draw_promise(h_clinic_draw, [Agent::UiConsole]));
     reg.register_id(PromiseKey::ClinicAux, h_clinic_aux.id());
     reg.residual.insert(PromiseKey::ClinicAux, h_clinic_aux);
 
@@ -1372,65 +1149,42 @@ fn build_step04_subjective() -> GridBuild {
     let mut reg = PromiseRegistry::default();
     g.add_agent(Agent::UiConsole);
 
-    let h_mains = g.add_promise(
-        Promise::fixed(
-            Agent::Mains,
-            Polarity::Plus,
-            [Agent::BankEast, Agent::Hospital, Agent::Factory],
-            AcPower {
-                voltage: 230,
-                watts: 5000,
-            },
-        )
-        .with_scope([
-            Agent::BankEast,
-            Agent::Hospital,
-            Agent::Factory,
-            Agent::UiConsole,
-        ]),
-    );
+    let h_mains = g.add_promise(ac_supply_promise(
+        Agent::Mains,
+        [Agent::BankEast, Agent::Hospital, Agent::Factory],
+        [Agent::UiConsole],
+        5000,
+    ));
     reg.register_id(PromiseKey::MainsSupply, h_mains.id());
     reg.ac.insert(PromiseKey::MainsSupply, h_mains);
 
-    let east_sense = g.add_promise(
-        Promise::new(
-            Agent::BankEast,
-            Polarity::Minus,
-            [Agent::Mains],
-            |other| *other.promiser() == Agent::Mains && other.body_is::<AcPower>(),
-            |observed: &[Observed<'_, Agent, bool>]| {
-                observed
-                    .iter()
-                    .any(|o| {
-                        o.assessment
-                            && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
-                    })
-                    .then_some(MainsSense)
-            },
-        )
-        .with_scope([Agent::Mains, Agent::Hospital, Agent::UiConsole]),
-    );
+    let east_sense = g.add_promise(sense_mains_promise(
+        Agent::BankEast,
+        [Agent::Hospital, Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::EastSenseMains, east_sense.id());
     reg.sense.insert(PromiseKey::EastSenseMains, east_sense);
 
-    let h_hosp_draw = g.add_promise(draw_with_scope(
+    let h_hosp_draw = g.add_promise(draw_power_promise(
         Agent::Hospital,
         [Agent::Mains],
-        [Agent::Mains, Agent::UiConsole],
+        [Agent::UiConsole],
         230,
         1,
         1000,
+        None,
     ));
     reg.register_id(PromiseKey::HospitalDraw, h_hosp_draw.id());
     reg.drawn.insert(PromiseKey::HospitalDraw, h_hosp_draw);
 
-    let h_factory_draw = g.add_promise(draw_with_scope(
+    let h_factory_draw = g.add_promise(draw_power_promise(
         Agent::Factory,
         [Agent::Mains],
-        [Agent::Mains, Agent::UiConsole],
+        [Agent::UiConsole],
         230,
         1,
         1500,
+        None,
     ));
     reg.register_id(PromiseKey::FactoryDraw, h_factory_draw.id());
     reg.drawn.insert(PromiseKey::FactoryDraw, h_factory_draw);
@@ -1446,18 +1200,12 @@ fn build_step05_conditional(cfg: &WorldConfig) -> Result<GridBuild, ContainmentE
     let mut reg = PromiseRegistry::default();
     g.add_agent(Agent::UiConsole);
 
-    let h_mains = g.add_promise(
-        Promise::fixed(
-            Agent::Mains,
-            Polarity::Plus,
-            [Agent::BankEast, Agent::Hospital],
-            AcPower {
-                voltage: 230,
-                watts: 5000,
-            },
-        )
-        .with_scope([Agent::BankEast, Agent::Hospital, Agent::UiConsole]),
-    );
+    let h_mains = g.add_promise(ac_supply_promise(
+        Agent::Mains,
+        [Agent::BankEast, Agent::Hospital],
+        [Agent::UiConsole],
+        5000,
+    ));
     reg.register_id(PromiseKey::MainsSupply, h_mains.id());
     reg.ac.insert(PromiseKey::MainsSupply, h_mains);
 
@@ -1472,56 +1220,19 @@ fn build_step05_conditional(cfg: &WorldConfig) -> Result<GridBuild, ContainmentE
         reg.dc.insert(key, h);
     }
 
-    let mut sense_scope = BTreeSet::from([Agent::Mains, Agent::UiConsole]);
-    if !cfg.inject_complete_info_bug {
-        sense_scope.insert(Agent::Hospital);
-    }
-    let east_sense = g.add_promise(
-        Promise::new(
-            Agent::BankEast,
-            Polarity::Minus,
-            [Agent::Mains],
-            |other| *other.promiser() == Agent::Mains && other.body_is::<AcPower>(),
-            |observed: &[Observed<'_, Agent, bool>]| {
-                observed
-                    .iter()
-                    .any(|o| {
-                        o.assessment
-                            && matches!(o.body::<AcPower>(), Some(p) if p.voltage == 230 && p.watts > 0)
-                    })
-                    .then_some(MainsSense)
-            },
-        )
-        .with_scope(sense_scope),
-    );
+    let east_sense = g.add_promise(sense_mains_promise(
+        Agent::BankEast,
+        core::iter::once(Agent::UiConsole)
+            .chain((!cfg.inject_complete_info_bug).then_some(Agent::Hospital)),
+    ));
     reg.register_id(PromiseKey::EastSenseMains, east_sense.id());
     reg.sense.insert(PromiseKey::EastSenseMains, east_sense);
 
-    let east_recv = g.add_promise(
-        Promise::new(
-            Agent::BankEast,
-            Polarity::Minus,
-            [Agent::Hospital],
-            |other| other.body_is::<PowerRequest>(),
-            |observed: &[Observed<'_, Agent, bool>]| {
-                let reqs: Vec<(u8, Agent, u32)> = observed
-                    .iter()
-                    .filter_map(|o| {
-                        if o.assessment
-                            && let Some(req) = o.body::<PowerRequest>()
-                            && req.voltage == 230
-                        {
-                            Some((req.priority, *o.promise.promiser(), req.watts))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                Some(AcceptedRequests(reqs))
-            },
-        )
-        .with_scope([Agent::Hospital, Agent::UiConsole]),
-    );
+    let east_recv = g.add_promise(recv_requests_promise(
+        Agent::BankEast,
+        &[Agent::Hospital],
+        [Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::EastRecvReqs, east_recv.id());
     reg.accepted_reqs
         .insert(PromiseKey::EastRecvReqs, east_recv);
@@ -1533,34 +1244,30 @@ fn build_step05_conditional(cfg: &WorldConfig) -> Result<GridBuild, ContainmentE
         east_recv,
         None,
         Agent::Hospital,
-        [Agent::Hospital, Agent::UiConsole],
+        [Agent::UiConsole],
     ));
     reg.register_id(PromiseKey::EastGrantHospital, h_grant.id());
     reg.ac.insert(PromiseKey::EastGrantHospital, h_grant);
 
-    let h_req = g.add_promise(
-        Promise::fixed(
-            Agent::Hospital,
-            Polarity::Plus,
-            [Agent::BankEast],
-            PowerRequest {
-                voltage: 230,
-                watts: 1000,
-                priority: 1,
-            },
-        )
-        .with_scope([Agent::BankEast, Agent::UiConsole]),
-    );
+    let h_req = g.add_promise(fixed_request_promise(
+        Agent::Hospital,
+        Agent::BankEast,
+        230,
+        1000,
+        1,
+        [Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::HospitalReq, h_req.id());
     reg.req.insert(PromiseKey::HospitalReq, h_req);
 
-    let h_draw = g.add_promise(draw_with_scope(
+    let h_draw = g.add_promise(draw_power_promise(
         Agent::Hospital,
         [Agent::Mains, Agent::BankEast],
-        [Agent::Mains, Agent::BankEast, Agent::UiConsole],
+        [Agent::UiConsole],
         230,
         1,
         1000,
+        None,
     ));
     reg.register_id(PromiseKey::HospitalDraw, h_draw.id());
     reg.drawn.insert(PromiseKey::HospitalDraw, h_draw);
@@ -1589,31 +1296,11 @@ fn build_step06_opaque(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError<
         reg.dc.insert(key, h);
     }
 
-    let east_recv = g.add_promise(
-        Promise::new(
-            Agent::BankEast,
-            Polarity::Minus,
-            [Agent::Hospital],
-            |other| other.body_is::<PowerRequest>(),
-            |observed: &[Observed<'_, Agent, bool>]| {
-                let reqs: Vec<(u8, Agent, u32)> = observed
-                    .iter()
-                    .filter_map(|o| {
-                        if o.assessment
-                            && let Some(req) = o.body::<PowerRequest>()
-                            && req.voltage == 230
-                        {
-                            Some((req.priority, *o.promise.promiser(), req.watts))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                Some(AcceptedRequests(reqs))
-            },
-        )
-        .with_scope([Agent::Hospital, Agent::UiConsole]),
-    );
+    let east_recv = g.add_promise(recv_requests_promise(
+        Agent::BankEast,
+        &[Agent::Hospital],
+        [Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::EastRecvReqs, east_recv.id());
     reg.accepted_reqs
         .insert(PromiseKey::EastRecvReqs, east_recv);
@@ -1625,46 +1312,43 @@ fn build_step06_opaque(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError<
         east_recv,
         None,
         Agent::Hospital,
-        [Agent::Hospital, Agent::UiConsole],
+        [Agent::UiConsole],
     ));
     reg.register_id(PromiseKey::EastGrantHospital, h_grant.id());
     reg.ac.insert(PromiseKey::EastGrantHospital, h_grant);
 
-    let h_req = g.add_promise(
-        Promise::fixed(
-            Agent::Hospital,
-            Polarity::Plus,
-            [Agent::BankEast],
-            PowerRequest {
-                voltage: 230,
-                watts: 1000,
-                priority: 1,
-            },
-        )
-        .with_scope([Agent::BankEast, Agent::UiConsole]),
-    );
+    let h_req = g.add_promise(fixed_request_promise(
+        Agent::Hospital,
+        Agent::BankEast,
+        230,
+        1000,
+        1,
+        [Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::HospitalReq, h_req.id());
     reg.req.insert(PromiseKey::HospitalReq, h_req);
 
-    let h_draw = g.add_promise(draw_with_scope(
+    let h_draw = g.add_promise(draw_power_promise(
         Agent::Hospital,
         [Agent::BankEast],
-        [Agent::BankEast, Agent::UiConsole],
+        [Agent::UiConsole],
         230,
         1,
         1000,
+        None,
     ));
     reg.register_id(PromiseKey::HospitalDraw, h_draw.id());
     reg.drawn.insert(PromiseKey::HospitalDraw, h_draw);
 
     if cfg.enable_pierce_cell1 {
-        let h_pierce = g.add_promise(draw_with_scope(
+        let h_pierce = g.add_promise(draw_power_promise(
             Agent::Hospital,
             [Agent::EastCell1],
-            [Agent::EastCell1, Agent::UiConsole],
+            [Agent::UiConsole],
             48,
             1,
             500,
+            None,
         ));
         reg.register_id(PromiseKey::HospitalPierceCell1, h_pierce.id());
         reg.drawn.insert(PromiseKey::HospitalPierceCell1, h_pierce);
@@ -1693,43 +1377,16 @@ fn build_step07_scope(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError<A
         reg.dc.insert(key, h);
     }
 
-    let recv_scope = with_optional_ui(
-        BTreeSet::from([Agent::Hospital, Agent::SiteAuditor]),
-        cfg.ui_in_bank_east_scope,
-    );
-    let east_recv = g.add_promise(
-        Promise::new(
-            Agent::BankEast,
-            Polarity::Minus,
-            [Agent::Hospital],
-            |other| other.body_is::<PowerRequest>(),
-            |observed: &[Observed<'_, Agent, bool>]| {
-                let reqs: Vec<(u8, Agent, u32)> = observed
-                    .iter()
-                    .filter_map(|o| {
-                        if o.assessment
-                            && let Some(req) = o.body::<PowerRequest>()
-                            && req.voltage == 230
-                        {
-                            Some((req.priority, *o.promise.promiser(), req.watts))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                Some(AcceptedRequests(reqs))
-            },
-        )
-        .with_scope(recv_scope),
-    );
+    let ui_opt = cfg.ui_in_bank_east_scope.then_some(Agent::UiConsole);
+    let east_recv = g.add_promise(recv_requests_promise(
+        Agent::BankEast,
+        &[Agent::Hospital],
+        core::iter::once(Agent::SiteAuditor).chain(ui_opt),
+    ));
     reg.register_id(PromiseKey::EastRecvReqs, east_recv.id());
     reg.accepted_reqs
         .insert(PromiseKey::EastRecvReqs, east_recv);
 
-    let grant_scope = with_optional_ui(
-        BTreeSet::from([Agent::Hospital, Agent::SiteAuditor]),
-        cfg.ui_in_bank_east_scope,
-    );
     let h_grant = g.add_promise(priority_grant_promise(
         Agent::BankEast,
         2,
@@ -1737,46 +1394,43 @@ fn build_step07_scope(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError<A
         east_recv,
         None,
         Agent::Hospital,
-        grant_scope,
+        core::iter::once(Agent::SiteAuditor).chain(ui_opt),
     ));
     reg.register_id(PromiseKey::EastGrantHospital, h_grant.id());
     reg.ac.insert(PromiseKey::EastGrantHospital, h_grant);
 
-    let h_req = g.add_promise(
-        Promise::fixed(
-            Agent::Hospital,
-            Polarity::Plus,
-            [Agent::BankEast],
-            PowerRequest {
-                voltage: 230,
-                watts: 1000,
-                priority: 1,
-            },
-        )
-        .with_scope([Agent::BankEast, Agent::SiteAuditor, Agent::UiConsole]),
-    );
+    let h_req = g.add_promise(fixed_request_promise(
+        Agent::Hospital,
+        Agent::BankEast,
+        230,
+        1000,
+        1,
+        [Agent::SiteAuditor, Agent::UiConsole],
+    ));
     reg.register_id(PromiseKey::HospitalReq, h_req.id());
     reg.req.insert(PromiseKey::HospitalReq, h_req);
 
-    let h_draw = g.add_promise(draw_with_scope(
+    let h_draw = g.add_promise(draw_power_promise(
         Agent::Hospital,
         [Agent::BankEast],
-        [Agent::BankEast, Agent::SiteAuditor, Agent::UiConsole],
+        [Agent::SiteAuditor, Agent::UiConsole],
         230,
         1,
         1000,
+        None,
     ));
     reg.register_id(PromiseKey::HospitalDraw, h_draw.id());
     reg.drawn.insert(PromiseKey::HospitalDraw, h_draw);
 
     if cfg.enable_auditor_hijack {
-        let h_hijack = g.add_promise(draw_with_scope(
+        let h_hijack = g.add_promise(draw_power_promise(
             Agent::SiteAuditor,
             [Agent::BankEast],
-            [Agent::BankEast, Agent::UiConsole],
+            [Agent::UiConsole],
             230,
             1,
             1000,
+            None,
         ));
         reg.register_id(PromiseKey::AuditorHijack, h_hijack.id());
         reg.drawn.insert(PromiseKey::AuditorHijack, h_hijack);
@@ -1791,26 +1445,32 @@ fn build_step07_scope(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError<A
 fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError<Agent>> {
     let mut g = PromiseGraph::new();
     let mut reg = PromiseRegistry::default();
+    let site_obs = [Agent::SiteAuditor, Agent::UiConsole];
 
     g.add_agent(Agent::SiteAuditor);
     g.add_agent(Agent::UiConsole);
 
     // Upstream supplies
-    let mains_targets = BTreeSet::from([
-        Agent::BankEast,
-        Agent::BankWest,
-        Agent::Hospital,
-        Agent::Clinic,
-        Agent::Lab,
-        Agent::Factory,
-    ]);
-    let h_mains = g.add_promise(ac_supply_promise(Agent::Mains, mains_targets, 5000));
+    let h_mains = g.add_promise(ac_supply_promise(
+        Agent::Mains,
+        [
+            Agent::BankEast,
+            Agent::BankWest,
+            Agent::Hospital,
+            Agent::Clinic,
+            Agent::Lab,
+            Agent::Factory,
+        ],
+        site_obs,
+        5000,
+    ));
     reg.register_id(PromiseKey::MainsSupply, h_mains.id());
     reg.ac.insert(PromiseKey::MainsSupply, h_mains);
 
     let h_aux = g.add_promise(ac_supply_promise(
         Agent::Aux,
-        BTreeSet::from([Agent::Clinic]),
+        [Agent::Clinic],
+        site_obs,
         500,
     ));
     reg.register_id(PromiseKey::AuxSupply, h_aux.id());
@@ -1819,6 +1479,7 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
     // Bank East superagent
     g.set_opaque(Agent::BankEast, cfg.bank_east_opaque);
     let east_loads = [Agent::Hospital, Agent::Clinic, Agent::Lab, Agent::DcSensor];
+    let east_ui = cfg.ui_in_bank_east_scope.then_some(Agent::UiConsole);
 
     let cell1_extra = cfg.enable_pierce_cell1.then_some(Agent::Hospital);
     for (cell, key, extra) in [
@@ -1839,9 +1500,12 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
 
     let east_sense = g.add_promise(sense_mains_promise(
         Agent::BankEast,
-        &east_loads,
-        cfg.inject_complete_info_bug,
-        cfg.ui_in_bank_east_scope,
+        east_loads
+            .iter()
+            .copied()
+            .filter(|&a| !(cfg.inject_complete_info_bug && a == Agent::Hospital))
+            .chain(core::iter::once(Agent::SiteAuditor))
+            .chain(east_ui),
     ));
     reg.register_id(PromiseKey::EastSenseMains, east_sense.id());
     reg.sense.insert(PromiseKey::EastSenseMains, east_sense);
@@ -1849,7 +1513,7 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
     let east_recv = g.add_promise(recv_requests_promise(
         Agent::BankEast,
         &east_loads,
-        cfg.ui_in_bank_east_scope,
+        core::iter::once(Agent::SiteAuditor).chain(east_ui),
     ));
     reg.register_id(PromiseKey::EastRecvReqs, east_recv.id());
     reg.accepted_reqs
@@ -1870,10 +1534,6 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         (Agent::Lab, PromiseKey::EastGrantLab),
         (Agent::DcSensor, PromiseKey::EastGrantDc),
     ] {
-        let grant_scope = with_optional_ui(
-            BTreeSet::from([recipient, Agent::SiteAuditor]),
-            cfg.ui_in_bank_east_scope,
-        );
         let h = g.add_promise(priority_grant_promise(
             Agent::BankEast,
             2,
@@ -1881,7 +1541,7 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
             east_recv,
             east_accept_ui,
             recipient,
-            grant_scope,
+            core::iter::once(Agent::SiteAuditor).chain(east_ui),
         ));
         reg.register_id(key, h.id());
         reg.ac.insert(key, h);
@@ -1901,14 +1561,16 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
 
     let west_sense = g.add_promise(sense_mains_promise(
         Agent::BankWest,
-        &[Agent::Lab],
-        false,
-        true,
+        [Agent::Lab, Agent::SiteAuditor, Agent::UiConsole],
     ));
     reg.register_id(PromiseKey::WestSenseMains, west_sense.id());
     reg.sense.insert(PromiseKey::WestSenseMains, west_sense);
 
-    let west_recv = g.add_promise(recv_requests_promise(Agent::BankWest, &[Agent::Lab], true));
+    let west_recv = g.add_promise(recv_requests_promise(
+        Agent::BankWest,
+        &[Agent::Lab],
+        site_obs,
+    ));
     reg.register_id(PromiseKey::WestRecvReqs, west_recv.id());
     reg.accepted_reqs
         .insert(PromiseKey::WestRecvReqs, west_recv);
@@ -1920,14 +1582,17 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         west_recv,
         None,
         Agent::Lab,
-        [Agent::Lab, Agent::SiteAuditor, Agent::UiConsole],
+        site_obs,
     ));
     reg.register_id(PromiseKey::WestGrantLab, h_wgrant.id());
     reg.ac.insert(PromiseKey::WestGrantLab, h_wgrant);
 
     // Hospital
     let hosp_acc_ui = if cfg.hospital_accepts_ui {
-        let h = g.add_promise(hospital_accept_ui_promise());
+        let h = g.add_promise(hospital_accept_ui_promise([
+            Agent::BankEast,
+            Agent::SiteAuditor,
+        ]));
         reg.register_id(PromiseKey::HospitalAcceptUi, h.id());
         reg.acc_shed = Some(h);
         Some(h)
@@ -1935,14 +1600,14 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         None
     };
 
-    let h_hosp_req = g.add_promise(hospital_request_promise(hosp_acc_ui));
+    let h_hosp_req = g.add_promise(hospital_request_promise(hosp_acc_ui, site_obs));
     reg.register_id(PromiseKey::HospitalReq, h_hosp_req.id());
     reg.req.insert(PromiseKey::HospitalReq, h_hosp_req);
 
     let h_hosp_draw = g.add_promise(draw_power_promise(
         Agent::Hospital,
-        BTreeSet::from([Agent::Mains, Agent::BankEast]),
-        &[],
+        [Agent::Mains, Agent::BankEast],
+        site_obs,
         230,
         1,
         1000,
@@ -1954,8 +1619,8 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
     if cfg.enable_pierce_cell1 {
         let h_pierce = g.add_promise(draw_power_promise(
             Agent::Hospital,
-            BTreeSet::from([Agent::EastCell1]),
-            &[],
+            [Agent::EastCell1],
+            site_obs,
             48,
             1,
             500,
@@ -1981,14 +1646,15 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         230,
         800,
         2,
+        site_obs,
     ));
     reg.register_id(PromiseKey::ClinicReq, h_clinic_req.id());
     reg.req.insert(PromiseKey::ClinicReq, h_clinic_req);
 
     let h_clinic_draw = g.add_promise(draw_power_promise(
         Agent::Clinic,
-        BTreeSet::from([Agent::Mains, Agent::BankEast]),
-        &[Agent::Aux],
+        [Agent::Mains, Agent::BankEast],
+        [Agent::Aux, Agent::SiteAuditor, Agent::UiConsole],
         230,
         1,
         800,
@@ -1997,7 +1663,7 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
     reg.register_id(PromiseKey::ClinicDraw, h_clinic_draw.id());
     reg.drawn.insert(PromiseKey::ClinicDraw, h_clinic_draw);
 
-    let h_clinic_aux = g.add_promise(residual_draw_promise(h_clinic_draw));
+    let h_clinic_aux = g.add_promise(residual_draw_promise(h_clinic_draw, site_obs));
     reg.register_id(PromiseKey::ClinicAux, h_clinic_aux.id());
     reg.residual.insert(PromiseKey::ClinicAux, h_clinic_aux);
 
@@ -2012,6 +1678,7 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         230,
         500,
         3,
+        site_obs,
     ));
     reg.register_id(PromiseKey::LabReqEast, h_lab_req_e.id());
     reg.req.insert(PromiseKey::LabReqEast, h_lab_req_e);
@@ -2022,14 +1689,15 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         230,
         500,
         1,
+        site_obs,
     ));
     reg.register_id(PromiseKey::LabReqWest, h_lab_req_w.id());
     reg.req.insert(PromiseKey::LabReqWest, h_lab_req_w);
 
     let h_lab_draw = g.add_promise(draw_power_promise(
         Agent::Lab,
-        BTreeSet::from([Agent::Mains, Agent::BankEast, Agent::BankWest]),
-        &[],
+        [Agent::Mains, Agent::BankEast, Agent::BankWest],
+        site_obs,
         230,
         1,
         500,
@@ -2044,6 +1712,7 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
         12,
         50,
         0,
+        site_obs,
     ));
     reg.register_id(PromiseKey::DcSensorReq, h_dc_req.id());
     reg.req.insert(PromiseKey::DcSensorReq, h_dc_req);
@@ -2051,8 +1720,8 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
     // Factory neighbor (separate Mains feeder — proves subjective observer-local α!)
     let h_factory_draw = g.add_promise(draw_power_promise(
         Agent::Factory,
-        BTreeSet::from([Agent::Mains]),
-        &[],
+        [Agent::Mains],
+        site_obs,
         230,
         1,
         1500,
@@ -2065,8 +1734,8 @@ fn build_full_microgrid(cfg: &WorldConfig) -> Result<GridBuild, ContainmentError
     if cfg.enable_auditor_hijack {
         let h_hijack = g.add_promise(draw_power_promise(
             Agent::SiteAuditor,
-            BTreeSet::from([Agent::BankEast]),
-            &[],
+            [Agent::BankEast],
+            site_obs,
             230,
             1,
             1000,

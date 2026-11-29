@@ -19,8 +19,8 @@
 //! Run with: `cargo run --example microgrid`
 
 use baugr::{
-    ContainmentError, Observed, Polarity, Promise, PromiseGraph, PromiseHandle, SstNode,
-    directory_of, project_sst,
+    ContainmentError, Diagnostic, Observations, Polarity, Promise, PromiseGraph, PromiseHandle,
+    SstNode, directory_of, project_sst,
 };
 
 // ============================================================================
@@ -117,7 +117,7 @@ fn power_request_promise(
 }
 
 /// Bank's explicit `-` acceptance sensing upstream AC mains (Conditional Promise Law).
-/// Includes downstream `recipients` in `scope` for Burgess Complete Information!
+/// Extends visibility `scope` to downstream `recipients` for Burgess Complete Information!
 fn sense_mains_promise(
     bank: &'static str,
     mains: &'static str,
@@ -129,17 +129,13 @@ fn sense_mains_promise(
         Polarity::Minus,
         [mains],
         move |other| *other.promiser() == mains && other.body_is::<AcPower>(),
-        move |observed: &[Observed<'_, _, bool>]| {
-            observed
-                .iter()
-                .any(|o| {
-                    o.assessment
-                        && matches!(o.body::<AcPower>(), Some(p) if p.voltage == output_voltage && p.watts > 0)
-                })
+        move |obs: Observations<'_, _, bool>| {
+            obs.of::<AcPower>()
+                .any(|(p, o)| o.assessment && p.voltage == output_voltage && p.watts > 0)
                 .then_some(MainsSense)
         },
     )
-    .with_scope(recipients.iter().copied().chain([mains]))
+    .also_visible_to(recipients.iter().copied())
 }
 
 /// Bank's explicit `-` acceptance collecting & priority-sorting voltage-matching requests ONCE.
@@ -153,19 +149,11 @@ fn recv_requests_promise(
         Polarity::Minus,
         recipients.iter().copied(),
         |other| other.body_is::<PowerRequest>(),
-        move |observed: &[Observed<'_, _, bool>]| {
-            let mut reqs: Vec<(u8, &'static str, u32)> = observed
-                .iter()
-                .filter_map(|o| {
-                    if o.assessment
-                        && let Some(req) = o.body::<PowerRequest>()
-                        && req.voltage == output_voltage
-                    {
-                        Some((req.priority, *o.promise.promiser(), req.watts))
-                    } else {
-                        None
-                    }
-                })
+        move |obs: Observations<'_, _, bool>| {
+            let mut reqs: Vec<(u8, &'static str, u32)> = obs
+                .of::<PowerRequest>()
+                .filter(|(req, o)| o.assessment && req.voltage == output_voltage)
+                .map(|(req, o)| (req.priority, *o.promiser(), req.watts))
                 .collect();
             reqs.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
             Some(AcceptedRequests(reqs))
@@ -189,37 +177,26 @@ fn priority_grant_promise(
         Polarity::Plus,
         [recipient],
         move |other| other.is(sense_mains) || other.is(recv_reqs) || other.body_is::<DcPower>(),
-        move |observed: &[Observed<'_, _, bool>]| {
-            let mains_live = observed
-                .iter()
-                .any(|o| o.assessment && o.body::<MainsSense>().is_some());
-            if mains_live {
+        move |obs: Observations<'_, _, bool>| {
+            if obs.get(sense_mains).is_some_and(|(_, o)| o.assessment) {
                 return None;
             }
-
-            let mut healthy_cells = 0usize;
-            let mut total_watts = 0u32;
-            let mut accepted: Option<&[(u8, &'static str, u32)]> = None;
-            for o in observed {
-                if !o.assessment {
-                    continue;
-                }
-                if let Some(dc) = o.body::<DcPower>()
-                    && dc.voltage == bus_voltage
-                {
-                    healthy_cells = healthy_cells.saturating_add(1);
-                    total_watts = total_watts.saturating_add(dc.watts);
-                }
-                if let Some(reqs) = o.body::<AcceptedRequests>() {
-                    accepted = Some(&reqs.0);
-                }
-            }
+            let (healthy_cells, total_watts) = obs
+                .of::<DcPower>()
+                .filter(|(dc, o)| o.assessment && dc.voltage == bus_voltage)
+                .fold((0usize, 0u32), |(cells, watts), (dc, _)| {
+                    (cells.saturating_add(1), watts.saturating_add(dc.watts))
+                });
             if healthy_cells < min_cells {
+                return None;
+            }
+            let (accepted, o) = obs.get(recv_reqs)?;
+            if !o.assessment {
                 return None;
             }
 
             let mut remaining = total_watts;
-            for &(_, agent, wanted) in accepted? {
+            for &(_, agent, wanted) in &accepted.0 {
                 let granted = wanted.min(remaining);
                 remaining = remaining.saturating_sub(granted);
                 if agent == recipient {
@@ -233,7 +210,7 @@ fn priority_grant_promise(
         },
     )
     // Silent listener `auditor` is in `scope` (can observe) but NOT in `target` (cannot bind)!
-    .with_scope([recipient, auditor])
+    .also_visible_to([auditor])
 }
 
 /// Consumer `-` acceptance of compatible `+AcPower` / `+DcPower` offers (bilateral enforced by kernel).
@@ -249,18 +226,13 @@ fn draw_power_promise(
         Polarity::Minus,
         suppliers,
         |other| other.body_is::<AcPower>() || other.body_is::<DcPower>(),
-        move |observed: &[Observed<'_, _, bool>]| {
-            let best = observed
-                .iter()
-                .filter_map(|o| {
-                    if !o.assessment {
-                        return None;
-                    }
-                    let (ov, ow) = o
-                        .body::<AcPower>()
-                        .map(|p| (p.voltage, p.watts))
-                        .or_else(|| o.body::<DcPower>().map(|p| (p.voltage, p.watts)))?;
-                    (ov == voltage && ow >= min_watts).then_some(ow.min(max_watts))
+        move |obs: Observations<'_, _, bool>| {
+            let best = obs
+                .of::<AcPower>()
+                .map(|(p, o)| (p.voltage, p.watts, o))
+                .chain(obs.of::<DcPower>().map(|(p, o)| (p.voltage, p.watts, o)))
+                .filter_map(|(ov, ow, o)| {
+                    (o.assessment && ov == voltage && ow >= min_watts).then_some(ow.min(max_watts))
                 })
                 .max()?;
             Some(DrawnPower {
@@ -284,29 +256,22 @@ fn residual_draw_promise(
         Polarity::Minus,
         [aux],
         move |other| other.is(primary_draw) || other.body_is::<AcPower>(),
-        move |observed: &[Observed<'_, _, bool>]| {
-            let mut received = 0u32;
-            let mut aux_avail = 0u32;
-            for o in observed {
-                if !o.assessment {
-                    continue;
-                }
-                if let Some(drawn) = o.body::<DrawnPower>()
-                    && drawn.voltage == voltage
-                {
-                    received = received.saturating_add(drawn.watts);
-                }
-                if let Some(ac) = o.body::<AcPower>()
-                    && ac.voltage == voltage
-                {
-                    aux_avail = aux_avail.max(ac.watts);
-                }
-            }
-            if received == 0 || received >= total_wanted || aux_avail == 0 {
+        move |obs: Observations<'_, _, bool>| {
+            let (drawn, o) = obs.get(primary_draw)?;
+            if !o.assessment
+                || drawn.voltage != voltage
+                || drawn.watts == 0
+                || drawn.watts >= total_wanted
+            {
                 return None;
             }
-            let deficit = total_wanted.saturating_sub(received).min(aux_avail);
-            Some(ResidualPower {
+            let aux_avail = obs
+                .of::<AcPower>()
+                .filter(|(ac, o)| o.assessment && ac.voltage == voltage)
+                .map(|(ac, _)| ac.watts)
+                .max()?;
+            let deficit = total_wanted.saturating_sub(drawn.watts).min(aux_avail);
+            (deficit > 0).then_some(ResidualPower {
                 voltage,
                 watts: deficit,
             })
@@ -326,8 +291,8 @@ fn failover_diesel_promise(
         Polarity::Plus,
         [load],
         move |other| other.is(primary_draw),
-        move |observed: &[Observed<'_, _, bool>]| {
-            let primary_active = observed.iter().any(|o| o.assessment && o.is_active());
+        move |obs: Observations<'_, _, bool>| {
+            let primary_active = obs.get(primary_draw).is_some_and(|(_, o)| o.assessment);
             (!primary_active).then_some(LocalDiesel { voltage, watts })
         },
     )
@@ -462,10 +427,10 @@ fn build_site(
         1000,
     ));
 
-    // Clinic primary draw (`aux` included in `scope` for Complete Information) + residual + diesel
+    // Clinic primary draw (`aux` added to `scope` for Complete Information) + residual + diesel
     let clinic_draw = graph.add_promise(
         draw_power_promise("clinic", ["bank_east"], 230, clinic_min_watts, 800)
-            .with_scope(["bank_east", "aux"]),
+            .also_visible_to(["aux"]),
     );
     let clinic_aux = graph.add_promise(residual_draw_promise(
         "clinic",
@@ -499,6 +464,22 @@ fn build_site(
     })
 }
 
+fn verify_site_lint(site: &SiteHandles) -> Result<(), Box<dyn std::error::Error>> {
+    let diags = site.graph.lint();
+    if diags.len() != 1
+        || !matches!(
+            diags.first(),
+            Some(Diagnostic::TargetBehindOpaqueWall {
+                promise,
+                target: "east_cell1",
+            }) if *promise == site.pierce_cell1.id()
+        )
+    {
+        return Err(format!("unexpected lint diagnostics: {diags:?}").into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Scenario 1: 2/3 cells alive (1600 W), 3 competing 230 V loads + 12 V sensor + second bank `west`.
     let site = build_site(
@@ -509,6 +490,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         1,
     )?;
+    // Static lint flags ONLY the intentional `pierce_cell1` opaque-wall violation!
+    verify_site_lint(&site)?;
+
     let blackout = |obs: &&str, p: baugr::PromiseRef<'_, &str>| {
         !(*p.promiser() == "mains" || (*obs == "bank_east" && *p.promiser() == "east_cell1"))
     };
@@ -598,8 +582,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rd.get(degraded.clinic_diesel),
     );
     println!(
-        "Spacetime & Superagent: J^-(clinic_aux)={} nodes, bank_east dir={} interior/{} surface",
+        "Spacetime & Superagent: J^-(clinic_aux)={} nodes (stratum {:?}), bank_east dir={} interior/{} surface",
         cone.len(),
+        r.stratum(site.clinic_aux),
         dir.interior_promises.len(),
         dir.surface_promises.len(),
     );

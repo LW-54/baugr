@@ -5,7 +5,7 @@
 //!
 //! Run with: `cargo run --example raft`
 
-use baugr::{Observed, Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
+use baugr::{Observations, Polarity, Promise, PromiseGraph, SstNode, directory_of, project_sst};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReplicaVote;
@@ -36,10 +36,10 @@ fn cluster_durable_promise(
         Polarity::Plus,
         [client],
         |other| other.body_is::<ReplicaVote>(),
-        move |observed: &[Observed<'_, _, bool>]| {
-            let healthy = observed
-                .iter()
-                .filter(|o| o.assessment && o.body::<ReplicaVote>().is_some())
+        move |obs: Observations<'_, _, bool>| {
+            let healthy = obs
+                .of::<ReplicaVote>()
+                .filter(|(_, o)| o.assessment)
                 .count();
             (healthy >= quorum).then_some(DurableWrites {
                 healthy_replicas: healthy,
@@ -58,9 +58,8 @@ fn app_ready_promise(
         Polarity::Minus,
         [target],
         |other| other.body_is::<DurableWrites>() || other.body_is::<ReplicaVote>(),
-        |observed: &[Observed<'_, _, bool>]| {
-            observed
-                .iter()
+        |obs: Observations<'_, _, bool>| {
+            obs.iter()
                 .any(|o| o.assessment && o.is_active())
                 .then_some(AppReady)
         },
@@ -110,6 +109,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dir.interior_promises.len(),
         dir.surface_promises.len(),
     );
-    println!("Reverse causal cone J⁻(app_ready): {} nodes", cone.len());
+    println!(
+        "Reverse causal cone J⁻(app_ready): {} nodes (stratum {:?})",
+        cone.len(),
+        one_down.stratum(app_ready),
+    );
     Ok(())
 }

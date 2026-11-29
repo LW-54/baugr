@@ -4,7 +4,7 @@
 //!
 //! Run with: `cargo run --example tenancy`
 
-use baugr::{Observed, Polarity, Promise, PromiseGraph, PromiseHandle};
+use baugr::{Observations, Polarity, Promise, PromiseGraph, PromiseHandle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PortRequest {
@@ -65,20 +65,13 @@ fn accept_requests_promise(
         Polarity::Minus,
         tenants.iter().copied(),
         |other| other.body_is::<PortRequest>(),
-        move |observed: &[Observed<'_, _, f32>]| {
-            let mut candidates: Vec<(u8, &'static str, u8)> = observed
-                .iter()
-                .filter_map(|o| {
-                    if o.assessment >= min_trust
-                        && let Some(req) = o.body::<PortRequest>()
-                        && req.port == port
-                        && req.proto_ver >= min_proto
-                    {
-                        Some((req.priority, *o.promise.promiser(), req.proto_ver))
-                    } else {
-                        None
-                    }
+        move |obs: Observations<'_, _, f32>| {
+            let mut candidates: Vec<(u8, &'static str, u8)> = obs
+                .of::<PortRequest>()
+                .filter(|(req, o)| {
+                    o.assessment >= min_trust && req.port == port && req.proto_ver >= min_proto
                 })
+                .map(|(req, o)| (req.priority, *o.promiser(), req.proto_ver))
                 .collect();
             candidates.sort_by(|(p1, a1, _), (p2, a2, _)| p1.cmp(p2).then_with(|| a1.cmp(a2)));
             let &(_, winner, proto_ver) = candidates.first()?;
@@ -103,11 +96,9 @@ fn exclusive_grant_promise(
         Polarity::Plus,
         [recipient],
         move |other| other.is(selection),
-        move |observed: &[Observed<'_, _, f32>]| {
-            let sel = observed
-                .iter()
-                .find_map(|o| (o.assessment >= 0.5).then(|| o.body::<SelectedWinner>())?)?;
-            (sel.winner == recipient).then_some(PortLease {
+        move |obs: Observations<'_, _, f32>| {
+            let (sel, o) = obs.get(selection)?;
+            (o.assessment >= 0.5 && sel.winner == recipient).then_some(PortLease {
                 leased_to: recipient,
                 port: sel.port,
                 proto_ver: sel.proto_ver,
@@ -115,7 +106,7 @@ fn exclusive_grant_promise(
         },
     )
     // Silent listener `auditor` is in `scope` (can observe) but NOT in `target` (cannot bind)!
-    .with_scope([recipient, auditor])
+    .also_visible_to([auditor])
 }
 
 /// Tenant's `-` voluntary acceptance of a `+PortLease` addressed to it.
@@ -130,9 +121,8 @@ fn accept_lease_promise(
         Polarity::Minus,
         [host],
         |other| other.body_is::<PortLease>(),
-        move |observed: &[Observed<'_, _, f32>]| {
-            observed.iter().find_map(|o| {
-                let lease = o.body::<PortLease>()?;
+        move |obs: Observations<'_, _, f32>| {
+            obs.of::<PortLease>().find_map(|(lease, o)| {
                 (o.assessment >= 0.5 && lease.port == port && lease.proto_ver >= min_proto)
                     .then_some(AcceptedLease {
                         port: lease.port,

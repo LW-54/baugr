@@ -28,6 +28,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
+use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::cache::PlanCache;
@@ -254,6 +255,27 @@ impl<A: fmt::Debug, V: fmt::Debug> fmt::Debug for Observed<'_, A, V> {
 }
 
 impl<'a, A, V> Observed<'a, A, V> {
+    /// Returns the observed promise's unique [`PromiseId`].
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> PromiseId {
+        self.promise.id
+    }
+
+    /// Returns `true` if this entry observes the exact promise identified by `handle`.
+    #[inline]
+    #[must_use]
+    pub const fn is<B>(&self, handle: PromiseHandle<B>) -> bool {
+        self.promise.is(handle)
+    }
+
+    /// Returns the autonomous agent making the observed promise.
+    #[inline]
+    #[must_use]
+    pub const fn promiser(&self) -> &'a A {
+        self.promise.promiser
+    }
+
     /// Returns the observed promise's resolved body if active and of type `B`.
     #[inline]
     #[must_use]
@@ -264,11 +286,116 @@ impl<'a, A, V> Observed<'a, A, V> {
         self.body.and_then(|b| b.downcast_ref::<B>())
     }
 
+    /// Returns the strongly typed resolved body if this entry matches `handle` and is active.
+    #[inline]
+    #[must_use]
+    pub fn body_of<B: 'static>(&self, handle: PromiseHandle<B>) -> Option<&'a B> {
+        self.is(handle).then(|| self.body::<B>()).flatten()
+    }
+
     /// Returns `true` if the observed promise resolved to an active body (`Some(_)`).
     #[inline]
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.body.is_some()
+    }
+}
+
+/// Read-only typed view of the resolved dependencies observed by a [`Promise`]'s
+/// evaluation function.
+///
+/// Wraps `&[Observed<A, V>]` at zero cost (implementing [`Deref`] to `[Observed<A, V>]`
+/// and [`IntoIterator`]), while preserving the compile-time payload type `B` of
+/// [`PromiseHandle<B>`] via [`Self::get`] and filtering active payloads by type via
+/// [`Self::of`].
+pub struct Observations<'a, A, V> {
+    slice: &'a [Observed<'a, A, V>],
+}
+
+impl<A, V> Clone for Observations<'_, A, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A, V> Copy for Observations<'_, A, V> {}
+
+impl<A: fmt::Debug, V: fmt::Debug> fmt::Debug for Observations<'_, A, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.slice).finish()
+    }
+}
+
+impl<'a, A, V> Observations<'a, A, V> {
+    #[inline]
+    const fn new(slice: &'a [Observed<'a, A, V>]) -> Self {
+        Self { slice }
+    }
+
+    /// Returns the underlying slice of [`Observed`] entries.
+    #[inline]
+    #[must_use]
+    pub const fn as_slice(&self) -> &'a [Observed<'a, A, V>] {
+        self.slice
+    }
+
+    /// Looks up the raw [`Observed`] entry for `promise` (even if it resolved inactive).
+    #[inline]
+    #[must_use]
+    pub fn find(&self, promise: impl Into<PromiseId>) -> Option<&'a Observed<'a, A, V>> {
+        let id = promise.into();
+        self.slice.iter().find(|o| o.promise.id == id)
+    }
+
+    /// Looks up `handle` and returns its strongly typed active body paired with its
+    /// [`Observed`] metadata and subjective `assessment` (`None` if unobserved or inactive).
+    #[inline]
+    #[must_use]
+    pub fn get<B: 'static>(
+        &self,
+        handle: PromiseHandle<B>,
+    ) -> Option<(&'a B, &'a Observed<'a, A, V>)> {
+        let entry = self.find(handle)?;
+        Some((entry.body::<B>()?, entry))
+    }
+
+    /// Iterates over all observed promises that resolved active with payload type `B`,
+    /// yielding `(body, observed)` so subjective `observed.assessment` remains explicit.
+    #[inline]
+    pub fn of<B: 'static>(&self) -> impl Iterator<Item = (&'a B, &'a Observed<'a, A, V>)> + 'a {
+        self.slice
+            .iter()
+            .filter_map(|o| o.body::<B>().map(|b| (b, o)))
+    }
+}
+
+impl<'a, A, V> Deref for Observations<'a, A, V> {
+    type Target = [Observed<'a, A, V>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.slice
+    }
+}
+
+impl<'a, A, V> IntoIterator for Observations<'a, A, V> {
+    type Item = &'a Observed<'a, A, V>;
+    type IntoIter = core::slice::Iter<'a, Observed<'a, A, V>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.slice.iter()
+    }
+}
+
+impl<'a, A, V> IntoIterator for &Observations<'a, A, V> {
+    type Item = &'a Observed<'a, A, V>;
+    type IntoIter = core::slice::Iter<'a, Observed<'a, A, V>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.slice.iter()
     }
 }
 
@@ -291,7 +418,7 @@ impl<A, B, V, O, E> ComputedKernel<A, V> for KernelImpl<B, O, E>
 where
     B: Send + Sync + 'static,
     O: Fn(PromiseRef<'_, A>) -> bool + Send + Sync + 'static,
-    E: Fn(&[Observed<'_, A, V>]) -> Option<B> + Send + Sync + 'static,
+    E: Fn(Observations<'_, A, V>) -> Option<B> + Send + Sync + 'static,
 {
     #[inline]
     fn observes(&self, other: PromiseRef<'_, A>) -> bool {
@@ -301,7 +428,7 @@ where
     #[inline]
     fn eval_into(&self, obs: &[Observed<'_, A, V>], staging: &mut dyn Any) -> bool {
         staging.downcast_mut::<Option<B>>().is_some_and(|slot| {
-            let val = (self.eval)(obs);
+            let val = (self.eval)(Observations::new(obs));
             let active = val.is_some();
             *slot = val;
             active
@@ -485,16 +612,16 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
     /// Creates a promise with a voluntary observation filter `observes` and pure evaluation
     /// function `eval`.
     ///
-    /// Initializes visibility `scope = target.clone()` (override with [`Self::with_scope`]).
-    /// `observes` is invoked only for promises admissible under the Bilateral Promise Law
-    /// ([`PromiseGraph::can_depend`]).
+    /// Initializes visibility `scope = target.clone()` (extend via [`Self::also_visible_to`]
+    /// or replace via [`Self::with_scope`]). `observes` is invoked only for promises admissible
+    /// under the Bilateral Promise Law ([`PromiseGraph::can_depend`]).
     #[must_use]
     pub fn new<I, O, E>(promiser: A, polarity: Polarity, target: I, observes: O, eval: E) -> Self
     where
         A: Ord + Clone,
         I: IntoIterator<Item = A>,
         O: Fn(PromiseRef<'_, A>) -> bool + Send + Sync + 'static,
-        E: Fn(&[Observed<'_, A, V>]) -> Option<B> + Send + Sync + 'static,
+        E: Fn(Observations<'_, A, V>) -> Option<B> + Send + Sync + 'static,
     {
         let target: BTreeSet<A> = target.into_iter().collect();
         Self {
@@ -523,6 +650,28 @@ impl<A, B: Send + Sync + 'static, V> Promise<A, B, V> {
         A: Ord,
     {
         self.inner.scope = Some(scope.into_iter().collect());
+        self
+    }
+
+    /// Extends the visibility `scope` (`σ`) with additional observing agents while keeping
+    /// all currently visible agents (preserving `target` by default).
+    ///
+    /// Useful for adding silent listeners (`scope \ target`, e.g. auditors) or Complete
+    /// Information observers without accidentally dropping addressed targets.
+    #[must_use]
+    pub fn also_visible_to(mut self, observers: impl IntoIterator<Item = A>) -> Self
+    where
+        A: Ord + Clone,
+    {
+        for observer in observers {
+            if let Some(scope) = &mut self.inner.scope {
+                scope.insert(observer);
+            } else if !self.inner.target.contains(&observer) {
+                let mut scope = self.inner.target.clone();
+                scope.insert(observer);
+                self.inner.scope = Some(scope);
+            }
+        }
         self
     }
 

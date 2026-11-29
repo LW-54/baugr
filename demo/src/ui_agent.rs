@@ -64,10 +64,6 @@ pub fn build_ui_subgraph(
     let has_full_site = scope == ScenarioScope::FullMicrogrid;
 
     if has_hospital_ui && proposals.shed_hospital_600w {
-        let mut p_scope = BTreeSet::from([Agent::Hospital, Agent::UiConsole]);
-        if has_auditor {
-            p_scope.insert(Agent::SiteAuditor);
-        }
         let h = g.add_promise(
             Promise::fixed(
                 Agent::UiConsole,
@@ -75,7 +71,7 @@ pub fn build_ui_subgraph(
                 [Agent::Hospital],
                 UiShedHospital { target_watts: 600 },
             )
-            .with_scope(p_scope),
+            .also_visible_to(has_auditor.then_some(Agent::SiteAuditor)),
         );
         registry.register_id(PromiseKey::UiShedHospital, h.id());
         registry.ui_shed = Some(h);
@@ -89,7 +85,7 @@ pub fn build_ui_subgraph(
                 [Agent::Clinic],
                 UiClinicStrict,
             )
-            .with_scope([Agent::Clinic, Agent::SiteAuditor, Agent::UiConsole]),
+            .also_visible_to([Agent::SiteAuditor]),
         );
         registry.register_id(PromiseKey::UiClinicStrict, h.id());
         registry.ui_strict = Some(h);
@@ -103,7 +99,7 @@ pub fn build_ui_subgraph(
                 [Agent::BankEast],
                 UiBankReserve { min_cells: 3 },
             )
-            .with_scope([Agent::BankEast, Agent::SiteAuditor, Agent::UiConsole]),
+            .also_visible_to([Agent::SiteAuditor]),
         );
         registry.register_id(PromiseKey::UiBankReserve, h.id());
         registry.ui_reserve = Some(h);
@@ -147,6 +143,7 @@ pub struct PromiseCardView {
     pub polarity: Polarity,
     pub target: Vec<Agent>,
     pub scope: Vec<Agent>,
+    pub stratum: usize,
     pub visibility: EpistemicView,
     pub cone: ConeRelation,
     pub direct_deps: Vec<PromiseKey>,
@@ -366,6 +363,7 @@ pub fn evaluate_world(
                 polarity: pref.polarity(),
                 target: pref.target().iter().copied().collect(),
                 scope: pref.scope().iter().copied().collect(),
+                stratum: resolved.stratum(id).unwrap_or(0),
                 visibility,
                 cone,
                 direct_deps: deps_map.remove(&id).unwrap_or_default(),
@@ -854,6 +852,16 @@ mod tests {
             perturbed.metrics.factory_drawn_watts == 0 && perturbed.metrics.lab_west_watts == 0,
             "outside-cone agents actually changed",
         )?;
+        // Law IV: every dependency sits strictly in a lower topological stratum (`rank(d) < rank(p)`).
+        for card in base.cards.values() {
+            for dep in &card.direct_deps {
+                let dep_stratum = base.cards.get(dep).map_or(usize::MAX, |c| c.stratum);
+                check(
+                    dep_stratum < card.stratum,
+                    "stratum strictly increases along dependencies",
+                )?;
+            }
+        }
         Ok(())
     }
 }
