@@ -264,3 +264,90 @@ mod key_types {
         bencher.bench(|| black_box(project_sst(&w.graph)));
     }
 }
+
+// ── Group 5: Pre-Compiled Graph Sweeps (`CompiledGraph::compile` + `resolve`) ──
+
+#[divan::bench_group(name = "05_compiled_sweeps")]
+mod compiled_sweeps {
+    use super::*;
+
+    #[divan::bench(args = [("microgrid_24p", 0usize), ("fleet_154p", 15), ("fleet_404p", 40), ("stress_1004p", 100)], sample_count = 30)]
+    fn compile_only(bencher: Bencher, (_label, hosts): (&str, usize)) {
+        let w = if hosts == 0 {
+            workloads::build_microgrid()
+        } else {
+            workloads::build_fleet_str(hosts)
+        };
+        bencher.bench(|| black_box(w.graph.compile().expect("acyclic")));
+    }
+
+    #[divan::bench(args = [("microgrid_24p", 0usize), ("fleet_154p", 15), ("fleet_404p", 40), ("stress_1004p", 100)], sample_count = 40)]
+    fn compiled_resolve_sweep(bencher: Bencher, (_label, hosts): (&str, usize)) {
+        let w = if hosts == 0 {
+            workloads::build_microgrid()
+        } else {
+            workloads::build_fleet_str(hosts)
+        };
+        let compiled = w.graph.compile().expect("acyclic");
+        let mut fault = false;
+        bencher.bench_local(|| {
+            fault = !fault;
+            black_box(w.resolve_compiled_sweep(&compiled, fault))
+        });
+    }
+
+    #[divan::bench(args = [15usize, 40, 100, 200], sample_count = 30)]
+    fn compiled_fleet_ladder(bencher: Bencher, hosts: usize) {
+        let w = workloads::build_fleet_str(hosts);
+        let compiled = w.graph.compile().expect("acyclic");
+        let mut fault = false;
+        bencher.bench_local(|| {
+            fault = !fault;
+            black_box(w.resolve_compiled_sweep(&compiled, fault))
+        });
+    }
+
+    #[divan::bench(args = [64usize, 256, 1024], sample_count = 25)]
+    fn compiled_wide_hub(bencher: Bencher, n: usize) {
+        let w = workloads::build_wide_hub(n);
+        let compiled = w.graph.compile().expect("acyclic");
+        let mut fault = false;
+        bencher.bench_local(|| {
+            fault = !fault;
+            black_box(w.resolve_compiled_sweep(&compiled, fault))
+        });
+    }
+
+    #[divan::bench(sample_count = 40)]
+    fn compiled_resolve_u32(bencher: Bencher) {
+        let w = workloads::build_fleet_u32(25);
+        let compiled = w.graph.compile().expect("acyclic");
+        let mut fault = false;
+        bencher.bench_local(|| {
+            fault = !fault;
+            black_box(w.resolve_compiled_sweep(&compiled, fault))
+        });
+    }
+
+    #[divan::bench(sample_count = 40)]
+    fn compiled_resolve_static_str(bencher: Bencher) {
+        let w = workloads::build_fleet_str(25);
+        let compiled = w.graph.compile().expect("acyclic");
+        let mut fault = false;
+        bencher.bench_local(|| {
+            fault = !fault;
+            black_box(w.resolve_compiled_sweep(&compiled, fault))
+        });
+    }
+
+    #[divan::bench(sample_count = 40)]
+    fn compiled_resolve_owned_string(bencher: Bencher) {
+        let w = workloads::build_fleet_string(25);
+        let compiled = w.graph.compile().expect("acyclic");
+        let mut fault = false;
+        bencher.bench_local(|| {
+            fault = !fault;
+            black_box(w.resolve_compiled_sweep(&compiled, fault))
+        });
+    }
+}

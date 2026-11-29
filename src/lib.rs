@@ -80,7 +80,7 @@ pub mod spacetime;
 
 pub use projection::{CoarseGrainingDirectory, SstNode, directory_of, project_sst};
 pub use promise::{
-    ContainmentError, CycleError, Diagnostic, Observed, Polarity, Promise, PromiseGraph,
-    PromiseHandle, PromiseId, PromiseRef, Resolved,
+    CompiledGraph, ContainmentError, CycleError, Diagnostic, Observed, Polarity, Promise,
+    PromiseGraph, PromiseHandle, PromiseId, PromiseRef, Resolved,
 };
 pub use spacetime::{CoarseGrainError, LinkKind, NodeKind, SstEdge, SstError, SstGraph};

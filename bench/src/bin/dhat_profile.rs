@@ -46,6 +46,34 @@ fn main() -> ExitCode {
             let res = black_box(w.resolve_sweep(false));
             drop(res);
         }
+        ("fleet150", "compiled_resolve") => {
+            let w = workloads::build_fleet_str(15);
+            let compiled = w.graph.compile().expect("acyclic");
+            let _prof = make_profiler();
+            let res = black_box(w.resolve_compiled_sweep(&compiled, false));
+            drop(res);
+        }
+        ("fleet250_u32", "compiled_resolve") => {
+            let w = workloads::build_fleet_u32(25);
+            let compiled = w.graph.compile().expect("acyclic");
+            let _prof = make_profiler();
+            let res = black_box(w.resolve_compiled_sweep(&compiled, false));
+            drop(res);
+        }
+        ("fleet250_string", "compiled_resolve") => {
+            let w = workloads::build_fleet_string(25);
+            let compiled = w.graph.compile().expect("acyclic");
+            let _prof = make_profiler();
+            let res = black_box(w.resolve_compiled_sweep(&compiled, false));
+            drop(res);
+        }
+        ("microgrid", "compiled_resolve") => {
+            let w = workloads::build_microgrid();
+            let compiled = w.graph.compile().expect("acyclic");
+            let _prof = make_profiler();
+            let res = black_box(w.resolve_compiled_sweep(&compiled, false));
+            drop(res);
+        }
         ("fleet150", "stratify") => {
             let w = workloads::build_fleet_str(15);
             let _prof = make_profiler();

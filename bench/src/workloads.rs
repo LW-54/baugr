@@ -93,6 +93,17 @@ impl<A: Ord + Clone> BuiltWorkload<A> {
             .resolve(|obs, p| !(fault && obs == obs_target && p.id() == probe))
             .expect("workload graph must be acyclic")
     }
+
+    /// Runs the identical subjective assessment toggle against a pre-compiled plan.
+    pub fn resolve_compiled_sweep(
+        &self,
+        compiled: &baugr::CompiledGraph<A, bool>,
+        fault: bool,
+    ) -> baugr::Resolved<A> {
+        let obs_target = &self.toggle_observer;
+        let probe = self.root_probe;
+        compiled.resolve(|obs, p| !(fault && obs == obs_target && p.id() == probe))
+    }
 }
 
 // ── Static String Pool (avoids heap allocations during `&'static str` benchmarks) ──

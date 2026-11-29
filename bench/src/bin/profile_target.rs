@@ -82,6 +82,39 @@ fn run_cones_str(w: &BuiltWorkload<&'static str>, iters: usize) -> usize {
     total
 }
 
+#[inline(never)]
+fn run_compiled_resolve_str(w: &BuiltWorkload<&'static str>, iters: usize) -> usize {
+    let compiled = w.graph.compile().expect("acyclic");
+    let mut active = 0usize;
+    for i in 0..iters {
+        let res = black_box(w.resolve_compiled_sweep(&compiled, i % 2 == 1));
+        active += usize::from(res.is_active(w.sink_probe));
+    }
+    active
+}
+
+#[inline(never)]
+fn run_compiled_resolve_u32(w: &BuiltWorkload<u32>, iters: usize) -> usize {
+    let compiled = w.graph.compile().expect("acyclic");
+    let mut active = 0usize;
+    for i in 0..iters {
+        let res = black_box(w.resolve_compiled_sweep(&compiled, i % 2 == 1));
+        active += usize::from(res.is_active(w.sink_probe));
+    }
+    active
+}
+
+#[inline(never)]
+fn run_compiled_resolve_string(w: &BuiltWorkload<String>, iters: usize) -> usize {
+    let compiled = w.graph.compile().expect("acyclic");
+    let mut active = 0usize;
+    for i in 0..iters {
+        let res = black_box(w.resolve_compiled_sweep(&compiled, i % 2 == 1));
+        active += usize::from(res.is_active(w.sink_probe));
+    }
+    active
+}
+
 fn dispatch_str(w: &BuiltWorkload<&'static str>, phase: &str, iters: usize) -> usize {
     match phase {
         "chamber_map" => {
@@ -93,6 +126,7 @@ fn dispatch_str(w: &BuiltWorkload<&'static str>, phase: &str, iters: usize) -> u
         }
         "stratify" => run_stratify_str(w, iters),
         "resolve" => run_resolve_str(w, iters),
+        "compiled_resolve" => run_compiled_resolve_str(w, iters),
         "lint" => run_lint_str(w, iters),
         "project_sst" => run_project_sst_str(w, iters),
         "cones" => run_cones_str(w, iters),
@@ -157,6 +191,7 @@ fn main() -> ExitCode {
             let w = workloads::build_fleet_u32(25);
             match phase {
                 "resolve" => run_resolve_u32(&w, iters),
+                "compiled_resolve" => run_compiled_resolve_u32(&w, iters),
                 "project_sst" => (0..iters)
                     .map(|_| black_box(project_sst(&w.graph)).edges().len())
                     .sum(),
@@ -171,6 +206,7 @@ fn main() -> ExitCode {
             let w = workloads::build_fleet_string(25);
             match phase {
                 "resolve" => run_resolve_string(&w, iters),
+                "compiled_resolve" => run_compiled_resolve_string(&w, iters),
                 "project_sst" => (0..iters)
                     .map(|_| black_box(project_sst(&w.graph)).edges().len())
                     .sum(),

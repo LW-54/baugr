@@ -27,6 +27,7 @@ pub(super) fn to_u32(x: usize) -> u32 {
 }
 
 /// Compact Compressed Sparse Row (CSR) adjacency list over dense `u32` IDs.
+#[derive(Clone)]
 pub(super) struct Csr {
     offsets: Vec<usize>,
     data: Vec<u32>,

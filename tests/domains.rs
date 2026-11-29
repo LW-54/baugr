@@ -494,3 +494,69 @@ fn l0_purity_boundary_contains_zero_domain_or_io_leakage() {
     }
     assert!(checked >= 5, "expected at least 5 source files in src/");
 }
+
+#[test]
+fn compiled_graph_matches_resolve_is_immutable_and_rejects_cycles() {
+    fn assert_send_sync<T: Send + Sync + Clone + core::fmt::Debug>() {}
+    assert_send_sync::<baugr::CompiledGraph<&'static str, bool>>();
+
+    let mut g: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let offer = g.add_promise(Promise::fixed("a", Polarity::Plus, ["b"], 42u32));
+    let accept = g.add_promise(Promise::new(
+        "b",
+        Polarity::Minus,
+        ["a"],
+        move |o| o.is(offer),
+        |obs| {
+            obs.iter()
+                .filter(|o| o.assessment)
+                .find_map(|o| o.body::<u32>().copied())
+                .map(|v| v.saturating_add(1))
+        },
+    ));
+
+    let compiled = g.compile().expect("acyclic graph compiles");
+    assert_eq!(compiled.len(), 2);
+    assert!(!compiled.is_empty());
+    assert_eq!(compiled.strata(), &g.stratify().expect("stratify"));
+
+    // Mutate source graph after compilation: compiled plan must stay completely unaffected.
+    let _extra = g.add_promise(Promise::fixed("c", Polarity::Plus, ["a"], 99u32));
+    assert_eq!(compiled.len(), 2);
+
+    // Optimistic sweep matches.
+    let opt = compiled.resolve_optimistic();
+    assert_eq!(opt.get(offer), Some(&42u32));
+    assert_eq!(opt.get(accept), Some(&43u32));
+    assert_eq!(opt.by_agent(&"b").collect::<Vec<_>>(), vec![accept.id()]);
+
+    // Fault sweep matches.
+    let fault = compiled.resolve(|obs, p| !(*obs == "b" && p.is(offer)));
+    assert_eq!(fault.get(offer), Some(&42u32));
+    assert_eq!(fault.get(accept), None);
+    assert!(!fault.is_active(accept));
+
+    // Cyclic graph returns the exact same CycleError from compile() as from resolve().
+    let mut cyc: PromiseGraph<&'static str, bool> = PromiseGraph::new();
+    let p1 = cyc.add_promise(Promise::new(
+        "x",
+        Polarity::Plus,
+        ["y"],
+        |o| *o.promiser() == "y",
+        |_| Some(1u32),
+    ));
+    let p2 = cyc.add_promise(Promise::new(
+        "y",
+        Polarity::Minus,
+        ["x"],
+        move |o| o.is(p1),
+        |_| Some(2u32),
+    ));
+    let err_compile = cyc.compile().expect_err("cycle rejected by compile");
+    let err_resolve = cyc
+        .resolve_optimistic()
+        .expect_err("cycle rejected by resolve");
+    assert_eq!(err_compile, err_resolve);
+    assert!(err_compile.cycle.contains(&p1.id()));
+    assert!(err_compile.cycle.contains(&p2.id()));
+}

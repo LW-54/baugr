@@ -561,9 +561,9 @@ pub enum Diagnostic<A, P> {
 
 /// Resolved state of a [`PromiseGraph`] under a subjective observer-local assessment `α`.
 pub struct Resolved<A> {
-    ids: Vec<PromiseId>,
+    ids: Arc<[PromiseId]>,
     bodies: Vec<Option<Box<dyn Any + Send + Sync>>>,
-    owners: Vec<A>,
+    owners: Arc<[A]>,
     /// Assigned topological stratum rank per promise (`0` for root promises).
     pub strata: BTreeMap<PromiseId, usize>,
 }
@@ -618,9 +618,265 @@ impl<A: Eq> Resolved<A> {
     pub fn by_agent<'a>(&'a self, agent: &'a A) -> impl Iterator<Item = PromiseId> + 'a {
         self.ids
             .iter()
-            .zip(&self.owners)
+            .zip(self.owners.iter())
             .filter(move |(_, owner)| *owner == agent)
             .map(|(id, _)| *id)
+    }
+}
+
+enum CompiledBehavior<A, V> {
+    Fixed(Arc<dyn Fn() -> Box<dyn Any + Send + Sync> + Send + Sync>),
+    Computed(EvalFn<A, V>),
+}
+
+impl<A, V> Clone for CompiledBehavior<A, V> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Fixed(f) => Self::Fixed(Arc::clone(f)),
+            Self::Computed(eval) => Self::Computed(Arc::clone(eval)),
+        }
+    }
+}
+
+struct CompiledPromise<A, V> {
+    id: PromiseId,
+    polarity: Polarity,
+    target: BTreeSet<A>,
+    scope: Option<BTreeSet<A>>,
+    body_type_id: TypeId,
+    behavior: CompiledBehavior<A, V>,
+}
+
+impl<A: Clone, V> Clone for CompiledPromise<A, V> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            polarity: self.polarity,
+            target: self.target.clone(),
+            scope: self.scope.clone(),
+            body_type_id: self.body_type_id,
+            behavior: self.behavior.clone(),
+        }
+    }
+}
+
+impl<A, V> CompiledPromise<A, V> {
+    #[inline]
+    const fn effective_scope(&self) -> &BTreeSet<A> {
+        match &self.scope {
+            Some(s) => s,
+            None => &self.target,
+        }
+    }
+
+    #[inline]
+    const fn as_ref<'a>(&'a self, promiser: &'a A) -> PromiseRef<'a, A> {
+        PromiseRef {
+            id: self.id,
+            promiser,
+            polarity: self.polarity,
+            target: &self.target,
+            scope: self.effective_scope(),
+            body_type_id: self.body_type_id,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, observed: &[Observed<'_, A, V>]) -> Option<Box<dyn Any + Send + Sync>> {
+        match &self.behavior {
+            CompiledBehavior::Fixed(make_body) => Some(make_body()),
+            CompiledBehavior::Computed(eval) => eval(observed),
+        }
+    }
+}
+
+/// Pre-compiled, acyclic, immutable execution plan for repeated subjective resolution
+/// sweeps over a [`PromiseGraph`].
+///
+/// Built once via [`PromiseGraph::compile`], which validates acyclicity and freezes
+/// dependency discovery, opaque-chamber boundaries, and topological strata so every
+/// subsequent [`CompiledGraph::resolve`] runs infallibly without rebuilding indices
+/// or re-invoking observation filters.
+pub struct CompiledGraph<A, V> {
+    ids: Arc<[PromiseId]>,
+    owners: Arc<[A]>,
+    promises: Vec<CompiledPromise<A, V>>,
+    eval_order: Vec<u32>,
+    deps: Csr,
+    strata: BTreeMap<PromiseId, usize>,
+}
+
+impl<A: Clone, V> Clone for CompiledGraph<A, V> {
+    fn clone(&self) -> Self {
+        Self {
+            ids: Arc::clone(&self.ids),
+            owners: Arc::clone(&self.owners),
+            promises: self.promises.clone(),
+            eval_order: self.eval_order.clone(),
+            deps: self.deps.clone(),
+            strata: self.strata.clone(),
+        }
+    }
+}
+
+impl<A: fmt::Debug, V> fmt::Debug for CompiledGraph<A, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledGraph")
+            .field("len", &self.promises.len())
+            .field("strata", &self.strata)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A, V> CompiledGraph<A, V> {
+    /// Returns the number of compiled promises in this execution plan.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.promises.len()
+    }
+
+    /// Returns `true` if this execution plan contains no promises.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.promises.is_empty()
+    }
+
+    /// Returns the precomputed topological stratum ranks (`0` for root promises).
+    #[inline]
+    #[must_use]
+    pub const fn strata(&self) -> &BTreeMap<PromiseId, usize> {
+        &self.strata
+    }
+
+    #[inline]
+    fn build_observed<'a, F>(
+        &'a self,
+        bodies_dense: &'a [Option<Box<dyn Any + Send + Sync>>],
+        promiser: &A,
+        d_idx: u32,
+        assess: &mut F,
+    ) -> Option<Observed<'a, A, V>>
+    where
+        F: FnMut(&A, PromiseRef<'_, A>) -> V,
+    {
+        let d_i = to_usize(d_idx);
+        let dep = self.promises.get(d_i)?;
+        let dep_owner = self.owners.get(d_i)?;
+        let body = bodies_dense.get(d_i).and_then(Option::as_deref);
+        let dep_ref = dep.as_ref(dep_owner);
+        let assessment = assess(promiser, dep_ref);
+        Some(Observed {
+            promise: dep_ref,
+            body,
+            assessment,
+        })
+    }
+
+    fn eval_promise<F>(
+        &self,
+        bodies_dense: &[Option<Box<dyn Any + Send + Sync>>],
+        p: &CompiledPromise<A, V>,
+        promiser: &A,
+        dep_slice: &[u32],
+        assess: &mut F,
+    ) -> Option<Box<dyn Any + Send + Sync>>
+    where
+        F: FnMut(&A, PromiseRef<'_, A>) -> V,
+    {
+        match dep_slice {
+            [] => p.eval(&[]),
+            &[d0] => self
+                .build_observed(bodies_dense, promiser, d0, assess)
+                .map_or_else(|| p.eval(&[]), |o0| p.eval(&[o0])),
+            &[d0, d1] => {
+                if let (Some(o0), Some(o1)) = (
+                    self.build_observed(bodies_dense, promiser, d0, assess),
+                    self.build_observed(bodies_dense, promiser, d1, assess),
+                ) {
+                    p.eval(&[o0, o1])
+                } else {
+                    p.eval(&[])
+                }
+            }
+            &[d0, d1, d2] => {
+                if let (Some(o0), Some(o1), Some(o2)) = (
+                    self.build_observed(bodies_dense, promiser, d0, assess),
+                    self.build_observed(bodies_dense, promiser, d1, assess),
+                    self.build_observed(bodies_dense, promiser, d2, assess),
+                ) {
+                    p.eval(&[o0, o1, o2])
+                } else {
+                    p.eval(&[])
+                }
+            }
+            &[d0, d1, d2, d3] => {
+                if let (Some(o0), Some(o1), Some(o2), Some(o3)) = (
+                    self.build_observed(bodies_dense, promiser, d0, assess),
+                    self.build_observed(bodies_dense, promiser, d1, assess),
+                    self.build_observed(bodies_dense, promiser, d2, assess),
+                    self.build_observed(bodies_dense, promiser, d3, assess),
+                ) {
+                    p.eval(&[o0, o1, o2, o3])
+                } else {
+                    p.eval(&[])
+                }
+            }
+            many => {
+                let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
+                for &d_idx in many {
+                    if let Some(obs) = self.build_observed(bodies_dense, promiser, d_idx, assess) {
+                        obs_slice.push(obs);
+                    }
+                }
+                p.eval(&obs_slice)
+            }
+        }
+    }
+
+    /// Evaluates the pre-compiled acyclic graph infallibly under subjective observer-local
+    /// assessment `assess(observer, promise) -> V`.
+    #[must_use]
+    pub fn resolve<F>(&self, mut assess: F) -> Resolved<A>
+    where
+        F: FnMut(&A, PromiseRef<'_, A>) -> V,
+    {
+        let n = self.promises.len();
+        let mut bodies_dense: Vec<Option<Box<dyn Any + Send + Sync>>> = Vec::with_capacity(n);
+        bodies_dense.resize_with(n, || None);
+
+        for &p_u32 in &self.eval_order {
+            let p_i = to_usize(p_u32);
+            let (Some(p), Some(promiser)) = (self.promises.get(p_i), self.owners.get(p_i)) else {
+                continue;
+            };
+            let result = self.eval_promise(
+                &bodies_dense,
+                p,
+                promiser,
+                self.deps.slice(p_u32),
+                &mut assess,
+            );
+            if let Some(slot) = bodies_dense.get_mut(p_i) {
+                *slot = result;
+            }
+        }
+
+        Resolved {
+            ids: Arc::clone(&self.ids),
+            bodies: bodies_dense,
+            owners: Arc::clone(&self.owners),
+            strata: self.strata.clone(),
+        }
+    }
+}
+
+impl<A> CompiledGraph<A, bool> {
+    /// Resolves the pre-compiled graph infallibly under the optimistic assessment `α(_, _) = true`.
+    #[must_use]
+    pub fn resolve_optimistic(&self) -> Resolved<A> {
+        self.resolve(|_, _| true)
     }
 }
 
@@ -1279,12 +1535,10 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             }
         }
 
-        let mut ids = Vec::with_capacity(n);
-        let mut owners = Vec::with_capacity(n);
+        let ids: Arc<[PromiseId]> = index.promises.iter().map(|p| p.id).collect();
+        let owners: Arc<[A]> = index.promises.iter().map(|p| p.promiser.clone()).collect();
         let mut strata = BTreeMap::new();
         for (&p, &rank) in index.promises.iter().zip(&ranks) {
-            ids.push(p.id);
-            owners.push(p.promiser.clone());
             strata.insert(p.id, rank);
         }
 
@@ -1292,6 +1546,49 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
             ids,
             bodies: bodies_dense,
             owners,
+            strata,
+        })
+    }
+
+    /// Compiles this promise graph into an immutable, acyclic [`CompiledGraph<A, V>`]
+    /// execution plan for fast repeated [`CompiledGraph::resolve`] sweeps.
+    ///
+    /// Performs dependency discovery, opaque-chamber validation, and topological
+    /// stratification once so subsequent sweeps execute infallibly with zero graph
+    /// re-indexing or observation-filter re-evaluation.
+    ///
+    /// # Errors
+    /// Returns [`CycleError`] if the graph contains a causal dependency cycle.
+    pub fn compile(&self) -> Result<CompiledGraph<A, V>, CycleError<PromiseId>> {
+        let DenseStratification { index, ranks, deps } = self.stratify_dense(true)?;
+        let eval_order = stratum_order(&ranks);
+        let ids: Arc<[PromiseId]> = index.promises.iter().map(|p| p.id).collect();
+        let owners: Arc<[A]> = index.promises.iter().map(|p| p.promiser.clone()).collect();
+
+        let mut promises = Vec::with_capacity(index.promises.len());
+        let mut strata = BTreeMap::new();
+        for (&p, &rank) in index.promises.iter().zip(&ranks) {
+            strata.insert(p.id, rank);
+            let behavior = match &p.behavior {
+                Behavior::Fixed(make_body) => CompiledBehavior::Fixed(Arc::clone(make_body)),
+                Behavior::Computed { eval, .. } => CompiledBehavior::Computed(Arc::clone(eval)),
+            };
+            promises.push(CompiledPromise {
+                id: p.id,
+                polarity: p.polarity,
+                target: p.target.clone(),
+                scope: p.scope.clone(),
+                body_type_id: p.body_type_id,
+                behavior,
+            });
+        }
+
+        Ok(CompiledGraph {
+            ids,
+            owners,
+            promises,
+            eval_order,
+            deps,
             strata,
         })
     }

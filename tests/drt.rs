@@ -511,6 +511,20 @@ fn randomized_theorem_properties_and_optional_lean_drt() {
                 case.assess.get(&(*obs, idx)).copied().unwrap_or(2)
             })
             .expect("acyclic case must resolve");
+        let compiled = case.graph.compile().expect("acyclic case must compile");
+        assert_eq!(compiled.strata(), &resolved.strata);
+        let compiled_resolved = compiled.resolve(|obs, pr| {
+            let idx = case.id_to_idx.get(&pr.id()).copied().unwrap_or(usize::MAX);
+            case.assess.get(&(*obs, idx)).copied().unwrap_or(2)
+        });
+        assert_eq!(compiled_resolved.strata, resolved.strata);
+        for m in &case.metas {
+            assert_eq!(compiled_resolved.get(m.handle), resolved.get(m.handle));
+            assert_eq!(
+                compiled_resolved.is_active(m.handle),
+                resolved.is_active(m.handle)
+            );
+        }
         let sst = project_sst(&case.graph);
         check_theorem_invariants(&mut rng, &case, &resolved, &sst).expect("theorem invariants");
         oracle_input.push_str(&serialize_case(&case, &resolved.strata));
