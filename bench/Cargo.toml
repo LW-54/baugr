@@ -1,0 +1,33 @@
+[package]
+name = "baugr-bench"
+version = "0.8.0"
+edition = "2024"
+publish = false
+description = "Rigorous benchmarking, allocation attribution, Callgrind simulation, and compiler-observability suite for baugr"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+baugr = { path = ".." }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dhat = "0.3"
+divan = "0.1"
+
+[[bench]]
+name = "baugr_bench"
+harness = false
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.bench]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

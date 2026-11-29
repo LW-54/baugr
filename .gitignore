@@ -1,6 +1,8 @@
 /target/
 /demo/target/
 /demo/dist/
+/bench/target/
+/bench/profiles/
 /lean/.lake/
 /paper/*.pdf
 /paper/*.html

@@ -221,6 +221,23 @@
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath uiLibs}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           '';
         };
+      bench = pkgs.mkShell {
+        packages = [
+          pkgs.rustc
+          pkgs.cargo
+          pkgs.rustfmt
+          pkgs.clippy
+          pkgs.just
+          pkgs.valgrind
+          pkgs.cargo-show-asm
+          pkgs.cargo-llvm-lines
+          pkgs.cargo-bloat
+          pkgs.inferno
+          pkgs.hyperfine
+          pkgs.binaryen
+          pkgs.lld
+        ];
+      };
     });
 
     formatter = forAllSystems ({pkgs, ...}: pkgs.alejandra);
