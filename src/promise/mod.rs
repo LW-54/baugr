@@ -14,10 +14,12 @@
 //! `1505.01716v1`, `2606.08552v1`) and mirrored 1:1 by `lean/Baugr/Promise.lean`.
 
 mod containment;
+mod index;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 use core::borrow::Borrow;
@@ -29,6 +31,7 @@ use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use containment::Containment;
 pub use containment::ContainmentError;
+use index::{Csr, DenseIndex, to_u32, to_usize};
 
 /// Algebraic promise polarity (`arXiv:1401.3381v1`):
 /// - [`Polarity::Plus`] (`+`): offer / provide / emit a behavior or proposal.
@@ -342,16 +345,17 @@ impl<A, V> ErasedPromise<A, V> {
     }
 }
 
-/// Borrowed precomputed containment context shared across a single graph pass.
+/// Borrowed precomputed containment context shared across single-promise queries.
 struct DepContext<'a, A> {
     chambers: BTreeMap<&'a A, Option<&'a A>>,
     superagents: BTreeSet<&'a A>,
 }
 
-/// Output of a single-pass Kahn stratification optionally retaining resolved dependency slices.
-struct Stratification<'a, A, V> {
-    strata: BTreeMap<PromiseId, usize>,
-    deps: BTreeMap<PromiseId, Vec<&'a ErasedPromise<A, V>>>,
+/// Output of a single-pass dense Kahn stratification optionally retaining CSR dependencies.
+struct DenseStratification<'a, A, V> {
+    index: DenseIndex<'a, A, V>,
+    ranks: Vec<usize>,
+    deps: Csr,
 }
 
 /// Concrete autonomous Promise (`arXiv:0810.3294v5`, `1401.3381v1`, `2606.08552v1`).
@@ -897,15 +901,27 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         }
     }
 
-    /// Visits every directed dependency edge `(dep, promise)` using a single shared
-    /// containment context and zero intermediate dependency vectors.
+    /// Visits every directed dependency edge `(dep, promise)` using the dense CSR index
+    /// and zero per-promise heap allocations.
     pub(crate) fn visit_all_dependencies<F>(&self, mut f: F)
     where
         F: FnMut(PromiseId, PromiseId),
     {
-        let ctx = self.dep_context();
-        for p in self.promises.values() {
-            self.visit_deps_for(p, &ctx, |dep| f(dep.id, p.id));
+        if self.promises.is_empty() {
+            return;
+        }
+        let idx = DenseIndex::build(&self.containment, &self.promises, true);
+        let n = idx.promises.len();
+        let mut seen_epoch = vec![0u32; n];
+        let mut deps_buf: Vec<u32> = Vec::new();
+        for (p_i, &p) in idx.promises.iter().enumerate() {
+            let epoch = to_u32(p_i.saturating_add(1));
+            idx.deps_into(to_u32(p_i), &mut seen_epoch, epoch, &mut deps_buf);
+            for &d_idx in &deps_buf {
+                if let Some(&dep) = idx.promises.get(to_usize(d_idx)) {
+                    f(dep.id, p.id);
+                }
+            }
         }
     }
 
@@ -929,18 +945,20 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// Burgess Complete Information (`arXiv:1505.01716v1` Def. L475).
     #[must_use]
     pub fn lint(&self) -> Vec<Diagnostic<A, PromiseId>> {
-        let chambers = self.containment.chamber_map_ref();
+        if self.promises.is_empty() {
+            return Vec::new();
+        }
+        let idx = DenseIndex::build(&self.containment, &self.promises, false);
         let mut out = Vec::new();
+        let mut owned_buf: Vec<u32> = Vec::new();
 
-        for p in self.promises.values() {
+        for (p_i, &p) in idx.promises.iter().enumerate() {
             let promiser = &p.promiser;
-            let ca = if chambers.is_empty() {
-                None
-            } else {
-                chambers.get(promiser).copied().flatten()
-            };
+            let a_id = idx.promiser.get(p_i).copied().unwrap_or(u32::MAX);
+
             for t in &p.target {
-                if !self.containment.agents.contains(t) {
+                let t_id = idx.agent_id(t);
+                if t_id.is_none() {
                     out.push(Diagnostic::UnknownAgent {
                         promise: p.id,
                         agent: t.clone(),
@@ -952,7 +970,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         target: t.clone(),
                     });
                 }
-                if !Containment::no_opaque_wall_with_cached(&chambers, promiser, ca, t) {
+                if !idx.no_opaque_wall_opt(a_id, t_id) {
                     out.push(Diagnostic::TargetBehindOpaqueWall {
                         promise: p.id,
                         target: t.clone(),
@@ -960,7 +978,7 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                 }
             }
             for s in &p.scope {
-                if !p.target.contains(s) && !self.containment.agents.contains(s) {
+                if !p.target.contains(s) && idx.agent_id(s).is_none() {
                     out.push(Diagnostic::UnknownAgent {
                         promise: p.id,
                         agent: s.clone(),
@@ -970,20 +988,26 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
 
             // Complete Information: if `p` depends on another promise `d` by the SAME promiser,
             // every reachable target of `p` should be able to observe `d`.
-            // Since `d.promiser == p.promiser` unconditionally satisfies `can_depend(p, d)` for
-            // `d.id != p.id`, we only need to check same-promiser promises directly.
             if p.target.is_empty() {
                 continue;
             }
             let Behavior::Computed { observes, .. } = &p.behavior else {
                 continue;
             };
-            for dep in self.promises.values() {
-                if dep.id == p.id || &dep.promiser != promiser || !observes(dep.as_ref()) {
+            idx.owned_into(a_id, &mut owned_buf);
+            for &d_idx in &owned_buf {
+                if to_usize(d_idx) == p_i {
+                    continue;
+                }
+                let Some(&dep) = idx.promises.get(to_usize(d_idx)) else {
+                    continue;
+                };
+                if !observes(dep.as_ref()) {
                     continue;
                 }
                 for t in &p.target {
-                    if !Containment::no_opaque_wall_with_cached(&chambers, promiser, ca, t) {
+                    let t_id = idx.agent_id(t);
+                    if !idx.no_opaque_wall_opt(a_id, t_id) {
                         continue;
                     }
                     let target_sees_dep = t == &dep.promiser || dep.scope.contains(t);
@@ -1001,79 +1025,107 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
         out
     }
 
-    fn stratify_core(
+    fn stratify_dense(
         &self,
-        collect_deps: bool,
-    ) -> Result<Stratification<'_, A, V>, CycleError<PromiseId>> {
-        let ctx = self.dep_context();
-        let mut in_deg: BTreeMap<PromiseId, usize> =
-            self.promises.keys().map(|id| (*id, 0usize)).collect();
-        let mut dependents: BTreeMap<PromiseId, Vec<PromiseId>> = BTreeMap::new();
-        let mut deps_by_promise: BTreeMap<PromiseId, Vec<&ErasedPromise<A, V>>> = BTreeMap::new();
+        keep_deps: bool,
+    ) -> Result<DenseStratification<'_, A, V>, CycleError<PromiseId>> {
+        let idx = DenseIndex::build(&self.containment, &self.promises, true);
+        let n = idx.promises.len();
+        if n == 0 {
+            return Ok(DenseStratification {
+                index: idx,
+                ranks: Vec::new(),
+                deps: Csr::empty(),
+            });
+        }
 
-        for p in self.promises.values() {
-            let mut deg = 0usize;
-            if collect_deps {
-                let mut ds = Vec::new();
-                self.visit_deps_for(p, &ctx, |dep| {
-                    deg = deg.saturating_add(1);
-                    dependents.entry(dep.id).or_default().push(p.id);
-                    ds.push(dep);
-                });
-                if !ds.is_empty() {
-                    deps_by_promise.insert(p.id, ds);
-                }
-            } else {
-                self.visit_deps_for(p, &ctx, |dep| {
-                    deg = deg.saturating_add(1);
-                    dependents.entry(dep.id).or_default().push(p.id);
-                });
+        let mut in_deg = vec![0u32; n];
+        let mut rev_edges: Vec<(u32, u32)> = Vec::with_capacity(n.saturating_mul(2));
+        let mut dep_offsets = if keep_deps {
+            let mut v = Vec::with_capacity(n.saturating_add(1));
+            v.push(0usize);
+            v
+        } else {
+            Vec::new()
+        };
+        let mut dep_data: Vec<u32> = if keep_deps {
+            Vec::with_capacity(n.saturating_mul(2))
+        } else {
+            Vec::new()
+        };
+
+        let mut seen_epoch = vec![0u32; n];
+        let mut deps_buf: Vec<u32> = Vec::new();
+        for p_i in 0..n {
+            let p_u32 = to_u32(p_i);
+            let epoch = to_u32(p_i.saturating_add(1));
+            idx.deps_into(p_u32, &mut seen_epoch, epoch, &mut deps_buf);
+            if let Some(slot) = in_deg.get_mut(p_i) {
+                *slot = to_u32(deps_buf.len());
             }
-            if deg > 0
-                && let Some(slot) = in_deg.get_mut(&p.id)
-            {
-                *slot = deg;
+            for &d_idx in &deps_buf {
+                rev_edges.push((d_idx, p_u32));
+            }
+            if keep_deps {
+                dep_data.extend_from_slice(&deps_buf);
+                dep_offsets.push(dep_data.len());
             }
         }
 
-        let mut queue: VecDeque<PromiseId> = in_deg
-            .iter()
-            .filter_map(|(id, deg)| (*deg == 0).then_some(*id))
-            .collect();
-        let mut strata: BTreeMap<PromiseId, usize> = queue.iter().map(|id| (*id, 0usize)).collect();
-        let mut processed = 0usize;
+        let dependents = Csr::from_pairs(n, &rev_edges);
 
-        while let Some(u) = queue.pop_front() {
-            processed = processed.saturating_add(1);
-            let u_rank = strata.get(&u).copied().unwrap_or(0);
-            if let Some(nexts) = dependents.get(&u) {
-                for &v in nexts {
-                    let candidate = u_rank.saturating_add(1);
-                    let entry = strata.entry(v).or_insert(0);
-                    if candidate > *entry {
-                        *entry = candidate;
-                    }
-                    if let Some(deg) = in_deg.get_mut(&v) {
-                        *deg = deg.saturating_sub(1);
-                        if *deg == 0 {
-                            queue.push_back(v);
-                        }
+        let mut queue: Vec<u32> = Vec::with_capacity(n);
+        for (p_i, &deg) in in_deg.iter().enumerate() {
+            if deg == 0 {
+                queue.push(to_u32(p_i));
+            }
+        }
+        let mut ranks = vec![0usize; n];
+        let mut head = 0usize;
+
+        while let Some(&u) = queue.get(head) {
+            head = head.saturating_add(1);
+            let u_rank = ranks.get(to_usize(u)).copied().unwrap_or(0);
+            let candidate = u_rank.saturating_add(1);
+            for &v in dependents.slice(u) {
+                let v_i = to_usize(v);
+                if let Some(slot) = ranks.get_mut(v_i)
+                    && candidate > *slot
+                {
+                    *slot = candidate;
+                }
+                if let Some(deg) = in_deg.get_mut(v_i) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push(v);
                     }
                 }
             }
         }
 
-        if processed < self.promises.len() {
+        if head < n {
             let cycle = in_deg
-                .into_iter()
-                .filter_map(|(id, deg)| (deg > 0).then_some(id))
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &deg)| {
+                    (deg > 0)
+                        .then(|| idx.promises.get(i).map(|p| p.id))
+                        .flatten()
+                })
                 .collect();
             return Err(CycleError { cycle });
         }
 
-        Ok(Stratification {
-            strata,
-            deps: deps_by_promise,
+        let deps = if keep_deps {
+            Csr::from_raw(dep_offsets, dep_data)
+        } else {
+            Csr::empty()
+        };
+
+        Ok(DenseStratification {
+            index: idx,
+            ranks,
+            deps,
         })
     }
 
@@ -1084,7 +1136,12 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     /// # Errors
     /// Returns [`CycleError`] if the observation dependency graph contains any causal cycle.
     pub fn stratify(&self) -> Result<BTreeMap<PromiseId, usize>, CycleError<PromiseId>> {
-        Ok(self.stratify_core(false)?.strata)
+        let DenseStratification { index, ranks, .. } = self.stratify_dense(false)?;
+        let mut strata = BTreeMap::new();
+        for (p, &rank) in index.promises.iter().zip(&ranks) {
+            strata.insert(p.id, rank);
+        }
+        Ok(strata)
     }
 
     /// Evaluates the entire promise graph in a single topological pass under the
@@ -1096,44 +1153,54 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
     where
         F: FnMut(&A, PromiseRef<'_, A>) -> V,
     {
-        let Stratification {
-            strata,
-            deps: deps_by_promise,
-        } = self.stratify_core(true)?;
+        let DenseStratification { index, ranks, deps } = self.stratify_dense(true)?;
+        let n = index.promises.len();
 
-        let max_rank = strata.values().copied().max().unwrap_or(0);
-        let mut by_stratum: Vec<Vec<&ErasedPromise<A, V>>> = Vec::new();
-        if !strata.is_empty() {
+        let max_rank = ranks.iter().copied().max().unwrap_or(0);
+        let mut by_stratum: Vec<Vec<u32>> = Vec::new();
+        if n > 0 {
             by_stratum.resize_with(max_rank.saturating_add(1), Vec::new);
-            for (&id, &rank) in &strata {
-                if let (Some(bucket), Some(p)) = (by_stratum.get_mut(rank), self.promises.get(&id))
-                {
-                    bucket.push(p);
+            for (p_i, &rank) in ranks.iter().enumerate() {
+                if let Some(bucket) = by_stratum.get_mut(rank) {
+                    bucket.push(to_u32(p_i));
                 }
             }
         }
 
-        let mut bodies: BTreeMap<PromiseId, Option<Box<dyn Any + Send + Sync>>> = BTreeMap::new();
-        let mut owners: BTreeMap<PromiseId, A> = BTreeMap::new();
+        let mut bodies_dense: Vec<Option<Box<dyn Any + Send + Sync>>> = Vec::with_capacity(n);
+        bodies_dense.resize_with(n, || None);
 
         for bucket in &by_stratum {
-            for &p in bucket {
-                let result = match deps_by_promise.get(&p.id).map(Vec::as_slice) {
-                    None | Some([]) => p.eval(&[]),
-                    Some([dep]) => {
-                        let body = bodies.get(&dep.id).and_then(Option::as_deref);
-                        let val = assess(&p.promiser, dep.as_ref());
-                        let obs = Observed {
-                            promise: dep.as_ref(),
-                            body,
-                            assessment: val,
-                        };
-                        p.eval(core::slice::from_ref(&obs))
+            for &p_u32 in bucket {
+                let p_i = to_usize(p_u32);
+                let Some(&p) = index.promises.get(p_i) else {
+                    continue;
+                };
+                let dep_slice = deps.slice(p_u32);
+                let result = match dep_slice {
+                    [] => p.eval(&[]),
+                    &[d_idx] => {
+                        if let Some(&dep) = index.promises.get(to_usize(d_idx)) {
+                            let body = bodies_dense.get(to_usize(d_idx)).and_then(Option::as_deref);
+                            let val = assess(&p.promiser, dep.as_ref());
+                            let obs = Observed {
+                                promise: dep.as_ref(),
+                                body,
+                                assessment: val,
+                            };
+                            p.eval(core::slice::from_ref(&obs))
+                        } else {
+                            p.eval(&[])
+                        }
                     }
-                    Some(deps) => {
-                        let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(deps.len());
-                        for &dep in deps {
-                            let body = bodies.get(&dep.id).and_then(Option::as_deref);
+                    many => {
+                        let mut obs_slice: Vec<Observed<'_, A, V>> = Vec::with_capacity(many.len());
+                        for &d_idx in many {
+                            let d_i = to_usize(d_idx);
+                            let Some(&dep) = index.promises.get(d_i) else {
+                                continue;
+                            };
+                            let body = bodies_dense.get(d_i).and_then(Option::as_deref);
                             let val = assess(&p.promiser, dep.as_ref());
                             obs_slice.push(Observed {
                                 promise: dep.as_ref(),
@@ -1144,9 +1211,19 @@ impl<A: Ord + Clone, V> PromiseGraph<A, V> {
                         p.eval(&obs_slice)
                     }
                 };
-                bodies.insert(p.id, result);
-                owners.insert(p.id, p.promiser.clone());
+                if let Some(slot) = bodies_dense.get_mut(p_i) {
+                    *slot = result;
+                }
             }
+        }
+
+        let mut bodies = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let mut strata = BTreeMap::new();
+        for ((&p, body), &rank) in index.promises.iter().zip(bodies_dense).zip(&ranks) {
+            bodies.insert(p.id, body);
+            owners.insert(p.id, p.promiser.clone());
+            strata.insert(p.id, rank);
         }
 
         Ok(Resolved {
