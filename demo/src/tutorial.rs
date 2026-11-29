@@ -366,11 +366,25 @@ impl ChapterId {
                             snap.metrics.bob_drawn_watts, snap.sst.leads_to_edges
                         ),
                     )
+                } else if !cfg.alice_offers_power && cfg.bob_accepts_alice {
+                    (
+                        false,
+                        String::from(
+                            "Bob accepts (− 230V, ≤500W), but Alice is not emitting a + offer. Toggle \"Offer +230V (500W)\" on Alice.",
+                        ),
+                    )
+                } else if !cfg.alice_offers_power {
+                    (
+                        false,
+                        String::from(
+                            "Neither agent is promising yet. Enable Alice's +230V (500W) offer and Bob's voluntary (−) acceptance.",
+                        ),
+                    )
                 } else {
                     (
                         false,
                         String::from(
-                            "Alice pushes +500W, yet Bob draws 0W (0 +L edges). Enable Bob's voluntary \"Accept (−)\" to form a binding.",
+                            "Alice pushes +230V (500W), yet Bob draws 0W (0 +L edges). Enable Bob's voluntary \"Accept −230V (≤500W)\" to form a binding.",
                         ),
                     )
                 }

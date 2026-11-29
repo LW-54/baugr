@@ -283,33 +283,35 @@ impl MicrogridStudio {
             .items_center()
             .justify_between()
             .gap_3()
-            // Left: wordmark + compact step dots
+            // Left: optional standalone wordmark + compact step dots
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ZED_TEXT))
-                                    .child("baugr"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(ZED_TEXT_SUBTLE))
-                                    .child("v0.8"),
-                            ),
-                    )
+                    .gap_3()
+                    .when(!self.embedded, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ZED_TEXT))
+                                        .child("baugr"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(ZED_TEXT_SUBTLE))
+                                        .child("v0.8"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -582,13 +584,20 @@ impl MicrogridStudio {
                 .child(node_header(
                     "Alice",
                     "Autonomous promiser",
-                    Some(("THING", rgb(ZED_BLUE).into())),
+                    Some((
+                        if on { "+500 W" } else { "OFF" },
+                        if on {
+                            rgb(ZED_GREEN).into()
+                        } else {
+                            rgb(ZED_TEXT_SUBTLE).into()
+                        },
+                    )),
                 ))
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(ZED_TEXT_MUTED))
-                        .child("Promises only her own behavior. Never commands Bob."),
+                        .child("Promises only her own 230V / 500W AC offer. Never commands Bob."),
                 )
                 .child(
                     switch_pill("s01-offer", "Offer +230V (500W)", on, rgb(ZED_GREEN)).on_click(
@@ -605,14 +614,14 @@ impl MicrogridStudio {
                     .child(node_header(
                         "Bob",
                         "Target agent (passive)",
-                        Some(("TARGET", rgb(ZED_TEXT_MUTED).into())),
+                        Some(("0 W", rgb(ZED_TEXT_MUTED).into())),
                     ))
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(ZED_TEXT_MUTED))
                             .child(if on {
-                                "Sees Alice's voluntary +230V offer in scope, yet remains completely free."
+                                "Sees Alice's voluntary +230V (500W) offer in scope, yet draws 0W without accepting."
                             } else {
                                 "No active offers addressed to Bob."
                             }),
@@ -665,62 +674,102 @@ impl MicrogridStudio {
         let accepted = self.world.bob_accepts_alice;
         let bound = self.snapshot.metrics.bob_drawn_watts > 0;
 
-        let wire_color = if bound {
+        let offer_color = if bound {
             rgb(ZED_GREEN)
         } else if offer_on {
             rgb(ZED_AMBER)
         } else {
             rgb(ZED_TEXT_SUBTLE)
         };
-        let wire = if bound {
-            Wire::solid((300.0, 158.0), (480.0, 158.0), wire_color).with_width(2.8)
-        } else if offer_on {
-            Wire::dashed((300.0, 158.0), (480.0, 158.0), wire_color)
+        let accept_color = if accepted {
+            rgb(ZED_BLUE)
         } else {
-            Wire::dotted((300.0, 158.0), (480.0, 158.0), wire_color)
-        };
-        let wire_txt = if bound {
-            "+ / − bilateral · 500W"
-        } else if offer_on {
-            "imposition · 0W drawn"
-        } else {
-            "no offer"
+            rgb(ZED_TEXT_SUBTLE)
         };
 
-        stage_frame(780.0, 340.0)
-            .child(wires_layer(vec![wire]))
-            .child(wire_label(390.0, 158.0, 156.0, wire_txt, wire_color))
+        let w_offer = if bound {
+            Wire::solid((290.0, 128.0), (490.0, 128.0), offer_color).with_width(2.6)
+        } else if offer_on {
+            Wire::dashed((290.0, 128.0), (490.0, 128.0), offer_color)
+        } else {
+            Wire::dotted((290.0, 128.0), (490.0, 128.0), offer_color)
+        };
+        let w_accept = if bound {
+            Wire::solid((490.0, 194.0), (290.0, 194.0), accept_color).with_width(2.4)
+        } else if accepted {
+            Wire::dashed((490.0, 194.0), (290.0, 194.0), accept_color)
+        } else {
+            Wire::dotted((490.0, 194.0), (290.0, 194.0), accept_color)
+        };
+
+        let offer_txt = if bound {
+            "+230V · 500W bound"
+        } else if offer_on {
+            "+500W imposition · 0W"
+        } else {
+            "no + offer"
+        };
+        let accept_txt = if bound {
+            "− accept 230V (≤500W)"
+        } else if accepted {
+            "− waiting for + offer"
+        } else {
+            "no − acceptance"
+        };
+
+        stage_frame(780.0, 345.0)
+            .child(wires_layer(vec![w_offer, w_accept]))
+            .child(wire_label(390.0, 108.0, 168.0, offer_txt, offer_color))
+            .child(wire_label(390.0, 214.0, 168.0, accept_txt, accept_color))
             // Alice
             .child(
-                node_box("s02-alice", 40.0, 74.0, 260.0, rgb(ZED_BLUE), false)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_and_inspect(PromiseKey::AliceOffer, false, cx);
-                    }))
-                    .child(node_header(
-                        "Alice",
-                        "Donor (+ offer)",
-                        Some(("+500W", rgb(ZED_BLUE).into())),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(ZED_TEXT_MUTED))
-                            .child("Emits +AcPower(230V, 500W) targeting Bob."),
-                    )
-                    .child(
-                        switch_pill("s02-offer", "Emit +230V offer", offer_on, rgb(ZED_BLUE))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.world.alice_offers_power = !this.world.alice_offers_power;
-                                this.recompute(cx);
-                            })),
-                    ),
+                node_box(
+                    "s02-alice",
+                    30.0,
+                    70.0,
+                    260.0,
+                    if offer_on {
+                        rgb(ZED_GREEN)
+                    } else {
+                        rgb(ZED_BORDER_STRONG)
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_and_inspect(PromiseKey::AliceOffer, false, cx);
+                }))
+                .child(node_header(
+                    "Alice",
+                    "Donor (+ offer)",
+                    Some((
+                        if offer_on { "+500 W" } else { "OFF" },
+                        if offer_on {
+                            rgb(ZED_GREEN).into()
+                        } else {
+                            rgb(ZED_TEXT_SUBTLE).into()
+                        },
+                    )),
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(ZED_TEXT_MUTED))
+                        .child("Emits +AcPower(230V, 500W) targeting Bob."),
+                )
+                .child(
+                    switch_pill("s02-offer", "Offer +230V (500W)", offer_on, rgb(ZED_GREEN))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.world.alice_offers_power = !this.world.alice_offers_power;
+                            this.recompute(cx);
+                        })),
+                ),
             )
             // Bob
             .child(
                 node_box(
                     "s02-bob",
-                    480.0,
-                    66.0,
+                    490.0,
+                    64.0,
                     260.0,
                     if bound {
                         rgb(ZED_GREEN)
@@ -751,18 +800,23 @@ impl MicrogridStudio {
                     226.0,
                 ))
                 .child(
-                    switch_pill("s02-accept", "Accept (− promise)", accepted, rgb(ZED_GREEN))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.world.bob_accepts_alice = !this.world.bob_accepts_alice;
-                            this.recompute(cx);
-                        })),
+                    switch_pill(
+                        "s02-accept",
+                        "Accept −230V (≤ 500W)",
+                        accepted,
+                        rgb(ZED_BLUE),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.world.bob_accepts_alice = !this.world.bob_accepts_alice;
+                        this.recompute(cx);
+                    })),
                 ),
             )
             .child(
                 div()
                     .absolute()
                     .left(px(40.0))
-                    .top(px(276.0))
+                    .top(px(282.0))
                     .w(px(700.0))
                     .flex()
                     .justify_center()
@@ -785,12 +839,13 @@ impl MicrogridStudio {
     }
 
     // ========================================================================
-    // STEP 1 · Autonomy — Only 2 Nodes: UiConsole -> Hospital ICU
+    // STEP 03 · The Twist: This UI Is Just an Agent (`UiConsole -> Hospital`)
     // ========================================================================
 
     fn stage_1_autonomy(&self, cx: &mut Context<Self>) -> Div {
         let bound = self.snapshot.shed_status == ProposalStatus::BilaterallyBound;
         let proposed = self.proposals.shed_hospital_600w;
+        let accepted = self.world.hospital_accepts_ui;
         let m = &self.snapshot.metrics;
 
         let wire_color = if bound {
@@ -800,27 +855,53 @@ impl MicrogridStudio {
         } else {
             rgb(ZED_TEXT_SUBTLE)
         };
-        let wire = if bound {
-            Wire::solid((340.0, 175.0), (560.0, 175.0), wire_color).with_width(2.8)
+        let w_offer = if bound {
+            Wire::solid((290.0, 134.0), (490.0, 134.0), wire_color).with_width(2.6)
         } else if proposed {
-            Wire::dashed((340.0, 175.0), (560.0, 175.0), wire_color)
+            Wire::dashed((290.0, 134.0), (490.0, 134.0), wire_color)
         } else {
-            Wire::dotted((340.0, 175.0), (560.0, 175.0), wire_color)
+            Wire::dotted((290.0, 134.0), (490.0, 134.0), wire_color)
         };
+        let w_accept = if bound {
+            Wire::solid((490.0, 198.0), (290.0, 198.0), rgb(ZED_BLUE)).with_width(2.2)
+        } else if accepted {
+            Wire::dashed((490.0, 198.0), (290.0, 198.0), rgb(ZED_BLUE))
+        } else {
+            Wire::dotted((490.0, 198.0), (290.0, 198.0), rgb(ZED_TEXT_SUBTLE))
+        };
+
         let wire_txt = if bound {
-            "+ / − bilateral"
+            "+ shed 600W bound"
         } else if proposed {
             "+ offer ignored · no −"
         } else {
             "no proposal"
         };
+        let accept_txt = if bound {
+            "− accept_ui active"
+        } else if accepted {
+            "− listening (idle)"
+        } else {
+            "no − consent"
+        };
 
-        stage_frame(900.0, 360.0)
-            .child(wires_layer(vec![wire]))
-            .child(wire_label(450.0, 175.0, 170.0, wire_txt, wire_color))
+        stage_frame(780.0, 355.0)
+            .child(wires_layer(vec![w_offer, w_accept]))
+            .child(wire_label(390.0, 114.0, 166.0, wire_txt, wire_color))
+            .child(wire_label(
+                390.0,
+                218.0,
+                166.0,
+                accept_txt,
+                if accepted {
+                    rgb(ZED_BLUE)
+                } else {
+                    rgb(ZED_TEXT_SUBTLE)
+                },
+            ))
             // Left node: UiConsole (this app!)
             .child(
-                node_box("s1-ui", 70.0, 90.0, 270.0, rgb(ZED_BLUE), false)
+                node_box("s1-ui", 30.0, 82.0, 260.0, rgb(ZED_BLUE), false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.select_and_inspect(PromiseKey::UiShedHospital, false, cx);
                     }))
@@ -854,9 +935,9 @@ impl MicrogridStudio {
             .child(
                 node_box(
                     "s1-hosp",
-                    560.0,
-                    82.0,
-                    270.0,
+                    490.0,
+                    74.0,
+                    260.0,
                     if bound {
                         rgb(ZED_GREEN)
                     } else {
@@ -888,7 +969,7 @@ impl MicrogridStudio {
                             m.hospital_req_watts,
                             1000,
                             if bound { rgb(ZED_GREEN) } else { rgb(ZED_BLUE) },
-                            236.0,
+                            226.0,
                         ))
                         .child(
                             div()
@@ -917,9 +998,9 @@ impl MicrogridStudio {
             .child(
                 div()
                     .absolute()
-                    .left(px(70.0))
+                    .left(px(30.0))
                     .top(px(292.0))
-                    .w(px(760.0))
+                    .w(px(720.0))
                     .flex()
                     .justify_center()
                     .child(
@@ -2152,7 +2233,7 @@ impl MicrogridStudio {
             })
             .collect();
 
-        stage_frame(900.0, 420.0)
+        stage_frame(900.0, 456.0)
             .child(wires_layer(wires))
             // Col 1
             .child(self.cone_node(
@@ -2289,6 +2370,38 @@ impl MicrogridStudio {
                 },
                 cx,
             ))
+            // Crisp legend bar using styled J− / J+ superscript badges
+            .child(
+                div()
+                    .absolute()
+                    .left(px(20.0))
+                    .top(px(412.0))
+                    .w(px(860.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(ZED_CHROME))
+                            .border_1()
+                            .border_color(rgb(ZED_BORDER))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(tag("SEL", rgb(ZED_BLUE)))
+                            .child(cone_tag("−", "reverse causes", rgb(ZED_AMBER)))
+                            .child(cone_tag("+", "forward effects", rgb(ZED_PURPLE)))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(ZED_TEXT_MUTED))
+                                    .child("Dimmed = outside cone (Law III invariant)"),
+                            ),
+                    ),
+            )
     }
 
     fn cone_node(
@@ -3290,7 +3403,11 @@ impl MicrogridStudio {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(ZED_TEXT_SUBTLE))
-                            .child("[ / ] step  ·  i inspect  ·  x x-ray  ·  r reset"),
+                            .child(if self.embedded {
+                                "[ / ] step  ·  i inspect  ·  r reset"
+                            } else {
+                                "[ / ] step  ·  i inspect  ·  x x-ray  ·  r reset"
+                            }),
                     ),
             )
             .child(
@@ -3340,7 +3457,13 @@ impl Render for MicrogridStudio {
                 window.remove_window();
             })
             .size_full()
-            .font_family("IBM Plex Sans")
+            .font(gpui::Font {
+                family: "IBM Plex Sans".into(),
+                fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![String::from(
+                    "DejaVu Sans",
+                )])),
+                ..gpui::Font::default()
+            })
             .bg(rgb(ZED_BG))
             .text_color(rgb(ZED_TEXT))
             .flex()

@@ -60,18 +60,10 @@
     set text(font: "Libertinus Serif", size: 9.8pt, lang: "en")
     set par(justify: true, leading: 0.57em)
     show heading: set block(sticky: true)
-    show heading.where(level: 1): it => {
-      v(0.75em, weak: true)
-      set text(size: 12.2pt, weight: "bold", fill: deep)
-      it
-      v(0.32em, weak: true)
-    }
-    show heading.where(level: 2): it => {
-      v(0.55em, weak: true)
-      set text(size: 10.4pt, weight: "bold", fill: accent)
-      it
-      v(0.22em, weak: true)
-    }
+    show heading.where(level: 1): set block(above: 1.45em, below: 0.65em)
+    show heading.where(level: 1): set text(size: 12.2pt, weight: "bold", fill: deep)
+    show heading.where(level: 2): set block(above: 1.10em, below: 0.48em)
+    show heading.where(level: 2): set text(size: 10.4pt, weight: "bold", fill: accent)
     show raw.where(block: true): it => block(
       width: 100%,
       fill: luma(248),
@@ -96,6 +88,41 @@
 #let pdf-space(len) = context {
   if target() != "html" {
     v(len)
+  }
+}
+
+// Crisp Promise Theory labeled arrow: stretchy `\xrightarrow` in PDF, Zed-styled vector arrow in HTML.
+#let promise-expr(from, polarity, label, to, inline: false) = context {
+  let is-plus = polarity == "+"
+  let sign-text = if is-plus { "+" } else { "−" }
+  if target() == "html" {
+    let cls = if is-plus { "promise-plus" } else { "promise-minus" }
+    if inline {
+      html.elem("span", attrs: (class: "promise-inline " + cls))[
+        #html.elem("span", attrs: (class: "pa-agent"))[#from]
+        #html.elem("span", attrs: (class: "pa-inline-arrow"))[#sign-text #label →]
+        #html.elem("span", attrs: (class: "pa-agent"))[#to]
+      ]
+    } else {
+      html.elem("div", attrs: (class: "promise-arrow " + cls), {
+        html.elem("span", attrs: (class: "pa-agent"))[#from]
+        html.elem("span", attrs: (class: "pa-shaft"), {
+          html.elem("span", attrs: (class: "pa-label"))[#sign-text #label]
+          html.elem("span", attrs: (class: "pa-line"))[]
+        })
+        html.elem("span", attrs: (class: "pa-agent"))[#to]
+      })
+    }
+  } else {
+    let col = if is-plus { greenedge } else { accent }
+    let arrow = math.stretch(sym.arrow.r, size: 100% + 1.6em)
+    let badge = text(fill: col, size: 8.2pt)[#sign-text #label]
+    let from-el = raw(from)
+    let to-el = raw(to)
+    math.equation(
+      block: not inline,
+      $ #from-el thin attach(#arrow, t: #badge) thin #to-el $,
+    )
   }
 }
 
@@ -244,7 +271,7 @@
       #v(0.45em)
       #text(size: 9.6pt, fill: luma(75))[
         Promise Theory, Strict $gamma(3,4)$ Causal Geometry, and Four Universal Laws \
-        `baugr` v0.8 — #link("https://github.com/LW-54/baugr")[`github.com/LW-54/baugr`] · #link(base-url)[`Interactive Edition ↗`]
+        `baugr` v0.8 — #link("https://github.com/LW-54/baugr")[`github.com/LW-54/baugr`] · #link(base-url)[#text(fill: accent, weight: "medium")[Interactive Edition ↗]]
       ]
     ]
     v(0.65em)
@@ -305,41 +332,43 @@ Because every observation passes through one uniform visibility rule and causal 
 Every principle in Baugr solves a concrete failure mode of decentralized systems. Below we introduce the primitives one by one—starting with a single promise and adding exactly one idea per step.
 
 #step-section("01", "One Agent, One Promise")[
-  The irreducible atom of Promise Theory is an autonomous agent making a voluntary statement about *its own* behavior @bergstra2008static. Imagine a single generator agent `Alice` that publishes one unconditional offer:
-  $ "Alice" arrow.r^(+230 "V AC") "Bob". $
-  Here `Alice` is the *promiser*, `+` (`Polarity::Plus`) marks an *offer*, `target = {Bob}` names who may act on it, and the payload body is a concrete domain value (`AcPower { voltage: 230, watts: 500 }`). Crucially, `Alice` is *not* commanding `Bob` to consume electricity; `Alice` is solely declaring what `Alice` herself intends to provide. Even in this tiny graph—literally *one promise*—the canonical Semantic Spacetime projection already separates the enduring agent `Alice` (*Thing*), the promise realization (*Event*), and the declared intent (*Concept*).
+  The irreducible atom of Promise Theory is an autonomous agent making a voluntary statement about *its own* behavior @bergstra2008static. Imagine a single generator agent `Alice` that publishes one unconditional offer providing *230~V AC at 500~W* to `Bob`:
+  #promise-expr("Alice", "+", "230 V, 500 W AC", "Bob")
+  Here `Alice` is the *promiser*, `+` (`Polarity::Plus`) marks an *offer*, `target = {Bob}` names who may act on it, and the payload body is a concrete typed value (`AcPower { voltage: 230, watts: 500 }`). Crucially, `Alice` is *not* commanding `Bob` to draw 500~W; `Alice` is solely declaring what `Alice` herself intends to supply. Even in this tiny graph—literally *one promise*—the canonical Semantic Spacetime projection already separates the enduring agents (*Things*), the promise realization (*Event*), and the declared intent (*Concept*).
 
-  #try-box("01", "default", "Explore Step 01", "Start with a 1-promise graph. Toggle Alice's +230V offer on and off, and open Inspect to see the minimal γ(3,4) projection.")
+  #try-box("01", "default", "Explore Step 01", "Start with a 1-promise graph. Toggle Alice's +230V (500W) offer on and off, and open Inspect to see the minimal γ(3,4) projection.")
 ]
 
 #step-section("02", "Imposition Fails: Why + Needs −")[
-  Now ask a deceptively simple question: if `Alice` emits `+230 V AC` targeting `Bob`, how much power does `Bob` draw?
+  Now ask a deceptively simple question: if `Alice` emits `+230V, 500W AC` targeting `Bob`, how much power does `Bob` draw?
 
-  In an obligation-based model, the answer would be `500 W`. In Promise Theory, the answer is *zero*. Pushing a `+` offer at another agent without consent is merely an *imposition* @bergstra2014impositions: `Bob` is autonomous, so `Alice`'s offer has zero causal effect on `Bob` until `Bob` voluntarily declares a matching *acceptance* promise of opposite polarity (`Polarity::Minus`, written `-`) mutually targeting `Alice`:
-  $ "Bob" arrow.r^(-"accept 230V") "Alice". $
-  Only when opposite polarities (`+` and `-`) mutually address one another does Baugr's kernel admit a *bilateral binding*. Notice the symmetry: neither `Alice` nor `Bob` can unilaterally force the other into a dependency.
+  In an obligation-based model, the answer would be 500~W. In Promise Theory, the answer is *0~W*. Pushing a `+` offer at another agent without consent is merely an *imposition* @bergstra2014impositions: `Bob` is autonomous, so `Alice`'s 500~W offer has zero causal effect on `Bob` until `Bob` voluntarily declares a matching *acceptance* promise of opposite polarity (`Polarity::Minus`, written `-`) mutually targeting `Alice` to draw up to 500~W at 230~V:
+  #promise-expr("Bob", "-", "accept 230 V (≤ 500 W)", "Alice")
+  Only when opposite polarities (`+` and `-`) mutually address one another does Baugr's kernel admit a *bilateral binding* (500~W drawn, creating one `+LeadsTo` causal edge in $gamma(3,4)$). Notice the symmetry: neither `Alice` nor `Bob` can unilaterally force the other into a dependency.
 
-  #try-box("02", "unaccepted", "Test Imposition Failure", "Alice pushes +230V at Bob, yet Bob draws 0W. Toggle Bob's voluntary (−) acceptance to watch the bilateral binding snap into place.")
+  #try-box("02", "unaccepted", "Test Imposition Failure", "Alice pushes +230V (500W) at Bob, yet Bob draws 0W. Toggle Bob's voluntary (−) acceptance to watch the bilateral binding snap to 500W.")
 ]
 
 #step-section("03", "The Twist: This Interface Is Just Another Agent")[
   Once you internalize bilateral autonomy, an unexpected architectural consequence appears: *even a human operator's control console is not above the laws of the graph*.
 
-  In Baugr's interactive studio, the UI itself runs as an ordinary peer agent—`Agent::UiConsole`—built as its own standalone `PromiseGraph` and composed into the site via `PromiseGraph::merge`. When you ask the Hospital to shed load from `1000 W` down to `600 W`, the UI does not mutate Hospital state directly; it merely emits an offer `UiConsole` $arrow.r^(+"shed 600W")$ `Hospital`. Until `Hospital` voluntarily publishes a matching `-accept_ui` promise targeting `UiConsole`, clicking the button in the UI produces *zero effect*—demonstrating Law I-c directly on the interface itself!
+  In Baugr's interactive studio, the UI itself runs as an ordinary peer agent—`Agent::UiConsole`—built as its own standalone `PromiseGraph` and composed into the site via `PromiseGraph::merge`. When you ask `Hospital` to shed load from 1000~W down to 600~W, the UI does not mutate Hospital state directly; it merely emits a voluntary offer:
+  #promise-expr("UiConsole", "+", "shed_hospital (600 W)", "Hospital")
+  Until `Hospital` voluntarily publishes a matching `-accept_ui` promise targeting `UiConsole`, clicking the button in the UI produces *zero effect*—demonstrating Law I-c directly on the interface itself! Once `Hospital` consents, it drops to 600~W, automatically freeing 200~W downstream for `Clinic` (600~W $arrow.r$ 800~W) and dropping `Aux` residual draw to 0~W.
 
   #try-box("03", "unaccepted", "Try Command vs. Consent", "Click \"Offer +shed(600W)\" on UiConsole and watch Hospital ignore the UI (1000W). Then enable Hospital's voluntary (−) consent.")
 ]
 
 #step-section("04", "Subjective Reality: Observer-Local Assessments α")[
-  Classical specifications assume one shared boolean truth ("mains is up" or "mains is down"). Distributed physics disagrees. Suppose utility `Mains` makes a single unconditional offer `+Mains(230V, 5000W)` targeting both `Hospital` and a neighboring `Factory`. A transformer fault severs the Hospital's feeder while the Factory's feeder remains energized.
+  Classical specifications assume one shared boolean truth ("mains is up" or "mains is down"). Distributed physics disagrees. Suppose utility `Mains` makes a single unconditional offer `+Mains(230V, 5000W)` targeting `BankEast`, `Hospital`, and a neighboring `Factory`. A transformer fault severs the Hospital's feeder while the Factory's feeder remains energized.
 
-  Baugr models this without splitting `Mains` into artificial global states: every promise evaluation runs strictly under its own promiser's *subjective assessment function* $alpha("observer", "promise") in V$ @burgess2026quantitative. `BankEast` assesses `Mains` as broken ($alpha = bot$) and energizes backup batteries, while `Factory` assesses the *exact same* `Mains` promise as kept ($alpha = top$) and continues drawing `1500 W`. Moreover, $V$ is completely generic—it can be booleans (`bool`), continuous trust scores (`f32` $in [0, 1]$, as in `examples/tenancy.rs`), or multi-valued health lattices.
+  Baugr models this without splitting `Mains` into artificial global states: every promise evaluation runs strictly under its own promiser's *subjective assessment function* $alpha("observer", "promise") in V$ @burgess2026quantitative. On the severed feeder, `Hospital` and `BankEast` assess `Mains` as broken ($alpha = bot$, drawing 0~W from mains and sensing `OUTAGE`), while `Factory` assesses the *exact same* `Mains` promise as kept ($alpha = top$) and continues drawing 1500~W. Moreover, $V$ is completely generic—it can be booleans (`bool`), continuous trust scores (`f32` $in [0, 1]$, as in `examples/tenancy.rs`), or multi-valued health lattices.
 
-  #try-box("04", "split", "Compare Local Realities", "Mains offers one +5000W promise, yet Hospital's feeder reads OUTAGE while Factory draws 1500W. Flip either local breaker independently.")
+  #try-box("04", "split", "Compare Local Realities", "Mains offers one +5000W promise, yet Hospital's feeder reads OUTAGE (0W) while Factory draws 1500W. Flip either local breaker independently.")
 ]
 
 #step-section("05", "Conditional Promises (+b | −c) and Complete Information")[
-  How does an autonomous provider condition an outgoing `+` offer on something it receives from an external peer—for instance, `BankEast` promising `+grant_hospital` *only when* municipal `Mains` is down?
+  Now let `BankEast` rescue `Hospital` during that mains outage: how does an autonomous provider condition an outgoing `+` offer (`+grant_hospital`, 1000~W) on something it senses from an external peer (`Mains`)?
 
   Because Law I forbids a `+` promise from depending directly on another agent's `+` promise, `BankEast` obeys Burgess's *Conditional Promise Law* (`+b | -c`) @burgess2014spacetimes1 @burgess2026quantitative:
   + First, `BankEast` declares an explicit `-sense_mains` acceptance targeting `Mains`.
@@ -347,16 +376,16 @@ Every principle in Baugr solves a concrete failure mode of decentralized systems
 
   This immediately raises a subtle reliability question identified by Burgess (@burgess2015spacetimes2, Def. L475): what if `BankEast` keeps `-sense_mains` hidden from `Hospital`? Then `Hospital` relies on `+grant_hospital` without being able to observe the condition governing it—*incomplete information*. Baugr's static analyzer `PromiseGraph::lint()` detects this automatically as `Diagnostic::IncompleteInformation` before any scenario is executed.
 
-  #try-box("05", "bug", "Break Complete Information", "Hide -sense_mains from Hospital's visibility scope and watch graph.lint() flag IncompleteInformation immediately.")
+  #try-box("05", "bug", "Break Complete Information", "Hide −sense_mains from Hospital's visibility scope and watch graph.lint() flag IncompleteInformation immediately.")
 ]
 
 #step-section("06", "Superagents, Opaque Event Horizons, and Emergence")[
-  Real architectures scale through encapsulation. `BankEast` is not an atomic leaf: it is a *superagent* spatially containing three interior `48 V` DC lithium cells (`EastCell1`, `EastCell2`, `EastCell3`) @burgess2015spacetimes2. Marking `BankEast` *opaque* seals its interior behind a hard event horizon:
-  - Interior cells freely supply `+48 V DC` to their enclosing surface `BankEast`, from which `BankEast`'s surface `+230 V AC` grants *emerge* irreducibly when at least 2 healthy cells are present (Burgess Lemma L1975).
-  - Neither `UiConsole` nor `Hospital` can observe or bind directly across the sealed wall: `UiConsole` is blind to `EastCell1..3`, and an illicit `48 V` tap from `Hospital` straight into `EastCell1` is mechanically blocked (`0 W`) and flagged by `lint()` as `TargetBehindOpaqueWall`.
+  Real architectures scale through encapsulation. `BankEast` is not an atomic leaf: it is a *superagent* spatially containing three interior 48~V DC lithium cells (`EastCell1`, `EastCell2`, `EastCell3`, each 800~W) @burgess2015spacetimes2. Marking `BankEast` *opaque* seals its interior behind a hard event horizon:
+  - Interior cells freely supply `+48V DC` to their enclosing surface `BankEast`, from which `BankEast`'s surface `+230V AC` grants *emerge* irreducibly when at least 2 healthy cells are present (Burgess Lemma L1975).
+  - Neither `UiConsole` nor `Hospital` can observe or bind directly across the sealed wall: `UiConsole` is blind to `EastCell1..3`, and an illicit 48~V tap from `Hospital` straight into `EastCell1` is mechanically blocked (0~W) and flagged by `lint()` as `TargetBehindOpaqueWall`.
   - Only an explicit out-of-band *coarse-graining directory* (`directory_of(&graph, &BankEast)`) can X-ray the interior for debugging without breaking runtime visibility.
 
-  #try-box("06", "sealed", "Probe the Opaque Wall", "With BankEast sealed, both UiConsole and Hospital's 48V tap are blocked. Open the wall lock to watch both visibility and piercing immediately break through.")
+  #try-box("06", "sealed", "Probe the Opaque Wall", "With BankEast sealed, both UiConsole and Hospital's 48V tap are blocked. Open the wall lock to watch both visibility and piercing (500W) break through.")
 
   The exact same opaque-chamber mechanism governs distributed consensus. In `examples/raft.rs` (@fig-opaque), an opaque superagent `cluster` seals three replicas $\{n_1, n_2, n_3\}$: no single replica promises fault-tolerant durability, yet `cluster`'s surface `+durable` counts healthy interior replicas ($>= 2$ of $3$) directly in plain host Rust, absorbing $n_1$'s failure silently while blocking external `app` from piercing the wall to $n_1$.
 
@@ -470,12 +499,12 @@ Every principle in Baugr solves a concrete failure mode of decentralized systems
 ]
 
 #step-section("08", "Full Composition: The Emergent Hospital Microgrid")[
-  Now compose all seven atoms into one complete decentralized site (`examples/microgrid.rs`) using `PromiseGraph::merge`: municipal `Mains` (`230 V, 5000 W`), secondary `Aux` (`230 V, 500 W`), two independent opaque battery banks (`BankEast` with three `48 V` cells and `BankWest` with one `48 V` cell), competing loads (`Hospital` P1 `1000 W`, `Clinic` P2 `800 W`, `Lab` P3 `500 W`, and a `12 V` `DcSensor` P0), `Factory`, `SiteAuditor`, and `UiConsole`.
+  Now compose all seven atoms into one complete decentralized site (`examples/microgrid.rs`) using `PromiseGraph::merge`: municipal `Mains` (230~V, 5000~W), secondary `Aux` (230~V, 500~W), two independent opaque battery banks (`BankEast` with three 48~V cells and `BankWest` with one 48~V cell), competing loads (`Hospital` P1 1000~W, `Clinic` P2 800~W, `Lab` P3 500~W, and a 12~V `DcSensor` P0), `Factory`, `SiteAuditor`, and `UiConsole`.
 
   Without any central orchestrator, rich system-level adaptation emerges purely from local promises:
-  - *Voltage-aware $N$-priority allocation:* During a `Mains` outage, `BankEast` collects all compatible `230 V` requests via `-recv_reqs` (ignoring the `12 V` sensor despite priority 0!) and allocates remaining healthy cell wattage in priority order via `wanted.min(remaining)`.
-  - *Healthy `2/3` backup (`1600 W`):* `Hospital` draws `1000 W`, `Clinic` draws the `600 W` remainder and pulls its exact `200 W` shortfall from `Aux` (`-draw_residual_aux`), while `Lab` receives `0 W` from `BankEast` yet independently draws `500 W` from `BankWest`.
-  - *Degraded `800 W` crisis (`2 × 400 W` cells):* Even Priority 1 (`Hospital`) is never promised more than physically exists—it receives a partial `800 W` offer—while a strict `Clinic` (`min 800 W`, bound to `UiConsole`) refuses under-wattage power and autonomously fires its `800 W` local `230 V` `+LocalDiesel` generator!
+  - *Voltage-aware $N$-priority allocation:* During a `Mains` outage, `BankEast` collects all compatible 230~V requests via `-recv_reqs` (ignoring the 12~V sensor despite priority 0!) and allocates remaining healthy cell wattage in priority order via `wanted.min(remaining)`.
+  - *Healthy 2/3 backup (1600~W):* `Hospital` draws 1000~W, `Clinic` draws the 600~W remainder and pulls its exact 200~W shortfall from `Aux` (`-draw_residual_aux`), while `Lab` receives 0~W from `BankEast` yet independently draws 500~W from `BankWest`.
+  - *Degraded 800~W crisis (2 × 400~W cells):* Even Priority 1 (`Hospital`) is never promised more than physically exists—it receives a partial 800~W offer—while a strict `Clinic` (min 800~W, bound to `UiConsole`) refuses under-wattage power and autonomously fires its 800~W local 230~V `+LocalDiesel` generator!
 
   #try-box("08", "degraded", "Run Degraded 800W Failover", "Watch P1 receive a partial 800W grant, strict Clinic fire 800W local Diesel, Lab hop to Bank West, and the 12V P0 sensor be ignored.")
 ]
@@ -600,10 +629,10 @@ This discipline guarantees dual-link symmetry (storing $+r$ or $-r$ induces iden
 
   #defbox("Definition 2", [Canonical Projection Functor $Phi : "PromiseGraph" -> gamma(3,4)$])[
     Given a `PromiseGraph` $cal(G)$, $Phi(cal(G))$ has nodes $"Agent"(a) : t$, $"Promise"(p) : e$, and $"Intent"(p) : c$, with four well-formed link families:
-    + *Superagent containment* ($t arrow.r^(+C) t$): $"Agent"(s) arrow.r^(+C) "Agent"(c)$ whenever $s = "parent"(c)$.
-    + *Promise participation* ($e arrow.r^(+C) t$): $"Promise"(p) arrow.r^(+C) "Agent"("promiser"(p))$.
-    + *Intent expression* ($t, e arrow.r^(+E) c$): both promiser and promise express $"Intent"(p)$.
-    + *Causal precedence* ($e arrow.r^(+L) e$): $"Promise"(d) arrow.r^(+L) "Promise"(p)$ for every $d in "deps"(cal(G), p)$.
+    + *Superagent containment* (`t +C t`): $"Agent"(s) arrow.r^(+C) "Agent"(c)$ whenever $s = "parent"(c)$.
+    + *Promise participation* (`e +C t`): $"Promise"(p) arrow.r^(+C) "Agent"("promiser"(p))$.
+    + *Intent expression* (`t, e +E c`): both promiser and promise express $"Intent"(p)$.
+    + *Causal precedence* (`e +L e`): $"Promise"(d) arrow.r^(+L) "Promise"(p)$ for every $d in "deps"(cal(G), p)$.
   ]
 
   Every promise $pi$ then acquires two geometric light cones in $Phi(cal(G))$:
@@ -708,9 +737,9 @@ This discipline guarantees dual-link symmetry (storing $+r$ or $-r$ induces iden
               )[
                 #align(left)[#text(size: 7.2pt, weight: "bold", fill: ok-edge)[Events ($e$) inside $J^-_Phi ("clinic:aux")$]]
                 #v(3pt)
-                #text(size: 6.7pt)[`mains`, `cells`, `reqs` $arrow.r^(+L)$ `east:grant`]\
-                #text(size: 6.7pt)[`east:grant` $arrow.r^(+L)$ `clinic:draw`]\
-                #text(size: 6.7pt)[`clinic:draw`, `aux:power` $arrow.r^(+L)$ *`clinic:aux`*]
+                #text(size: 7.1pt)[`mains`, `cells`, `reqs` $arrow.r$ `east:grant`]\
+                #text(size: 7.1pt)[`east:grant` $arrow.r$ `clinic:draw`]\
+                #text(size: 7.1pt)[`clinic:draw`, `aux:power` $arrow.r$ *`clinic:aux`*]
               ],
               block(
                 width: 100%,
@@ -772,6 +801,8 @@ We now state the four universal laws holding for *every* `PromiseGraph` expressi
   + *Event-horizon vertex cut & interior isolation:* Every causal path in $Phi(cal(G))$ from any strict interior promise of $s$ to any exterior promise *must* pass through an explicit *surface promise* owned by $s$ (`opaque_event_horizon_cut`), and any interior perturbation outside $J^-_Phi (pi_"ext")$ leaves $pi_"ext"$ strictly invariant (`opaque_interior_perturbation_contained`).
 ]
 
+*Proof idea:* Because `canObserve` enforces `noOpaqueWall` uniformly with zero special cases, opaque superagents partition the forest into chambers whose surface promises form a graph-theoretic *vertex cut* separating each interior from the entire exterior universe.
+
 == Law III — Causal Locality (Reverse Light-Cone Containment)
 
 #lawbox("III", [Causal Locality (`perturbation_in_reverse_cone`)])[
@@ -789,6 +820,8 @@ We now state the four universal laws holding for *every* `PromiseGraph` expressi
     $ "evalGraph"(cal(G), alpha, "rank"_1, M_1)(p) = "evalGraph"(cal(G), alpha, "rank"_2, M_2)(p). $
   + *Zero closed timelike curves:* No promise $p$ can causally precede itself along any non-empty `+LeadsTo` path in $Phi(cal(G))$ (`causal_dag_no_closed_timelike_curve`).
 ]
+
+*Proof idea:* Because every $d in "deps"(cal(G), p)$ satisfies $"rank"(d) < "rank"(p)$, once evaluation passes $"rank"(p)$, `evalGraph_stable` guarantees $p$ never changes again—making single-pass evaluation a canonical fixed point, forcing stratification independence by strong induction on $"rank"_1(p)$, and making closed timelike curves impossible.
 
 == Complete Machine-Checked Theorem Catalog
 
@@ -848,7 +881,7 @@ To locate Baugr accurately, we surveyed five neighboring ecosystems: Promise The
       align: (left, center, center, center, center, left, left),
       stroke: (x: none, y: 0.4pt + luma(200)),
       fill: (_, row) => if row == 0 { softbg } else { none },
-      [*System / Paradigm*], [*Voluntary `+`/`-` & Autonomy*], [*Observer Subjectivity*], [*Opaque Walls*], [*SST $gamma(3,4)$*], [*Machine Proofs*], [*Where It Beats Baugr*],
+      [*System / Paradigm*], [*Voluntary `+`/`-` & Autonomy*], [*Observer Subjectivity*], [*Opaque Walls*], [*SST $gamma(3,4)$*], [*Machine Proofs*], [*Primary Strength / Niche*],
       [*Baugr v0.8*], [*Yes* (Law I)], [*Yes* (any $V$)], [*Yes* (Law II)], [*Yes* (strict)], [Lean 4 (27 thms) + DRT], [Concrete `Promise<A, B, V>`, Bilateral Law, open payloads, generic $V$, F1 DAG, strict SST],
       [*SSTorytime / N4L* @burgess2025sstorytime], [No], [No], [Partial (`+C`)], [*Yes* (relaxed)], [No], [Human N4L authoring, PostgreSQL knowledge graphs, fuzzy search],
       [*CFEngine* @burgess1995cfengine], [Yes (OS domain)], [Local host], [Bundles (informal)], [No], [No], [Battle-tested Linux convergence runtime across millions of hosts],
@@ -864,7 +897,7 @@ To locate Baugr accurately, we surveyed five neighboring ecosystems: Promise The
 ) <tab-compare>
 
 - *Promise Theory & SST tooling:* `SSTorytime` @burgess2025sstorytime excels at PostgreSQL knowledge graphs and N4L authoring; `CFEngine` @burgess1995cfengine pioneered Promise Theory in production Linux administration. Neither provides a domain-agnostic, formally proved algebraic kernel.
-- *Assume–Guarantee (`Pacti`):* @benveniste2018contracts @incer2025pacti dominate continuous/polyhedral CPS synthesis and algebraic contract decomposition, but model obligations over a single objective environment ($A => G$) rather than voluntary `+`/`-` alignment under subjective non-boolean disagreement.
+- *Assume–Guarantee (`Pacti`):* Benveniste et al. @benveniste2018contracts and `Pacti` @incer2025pacti dominate continuous/polyhedral CPS synthesis and algebraic contract decomposition, but model obligations over a single objective environment ($A => G$) rather than voluntary `+`/`-` alignment under subjective non-boolean disagreement.
 - *Stratified Datalog (`Soufflé`) & ASP (`Clingo`):* Baugr occupies the acyclic fragment of Apt–Blair–Walker stratification @apt1988stratified—trading cyclic recursion (`Soufflé` @jordan2016souffle, AFP @schlichtkrull2024datalog) and multi-equilibrium NP optimization (`Clingo` @gebser2019clingo) for universal structural laws (Laws I–IV) over arbitrary host-language `eval` functions and arbitrary $V$ with zero monotonicity DSL.
 - *Relational, temporal & categorical tools:* `Alloy` @jackson2012alloy finds bounded counterexamples; `TLA+` / `Quint` @lamport2002tla verify multi-step temporal interleavings and fairness (complementing Baugr's snapshot intent & causal geometry); `Catlab.jl` @patterson2022acsets excels at scientific C-set data migrations.
 
@@ -890,6 +923,7 @@ Turning an informal decentralized design into a formally checked Baugr model fol
   #[derive(Clone, Debug, PartialEq, Eq)] struct DcPower { voltage: u16, watts: u32 }
   #[derive(Clone, Debug, PartialEq, Eq)] struct AcPower { voltage: u16, watts: u32 }
   #[derive(Clone, Debug, PartialEq, Eq)] struct PowerRequest { voltage: u16, watts: u32, priority: u8 }
+  #[derive(Clone, Debug, PartialEq, Eq)] struct ResidualPower { voltage: u16, watts: u32 }
   #[derive(Clone, Debug, PartialEq, Eq)] struct MainsSense;
   #[derive(Clone, Debug, PartialEq, Eq)] struct AcceptedRequests(Vec<(u8, &'static str, u32)>);
 
