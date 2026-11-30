@@ -419,6 +419,42 @@ theorem agent_allSelfScoped_implies_trace {A B C : Type}
     TraceSelfScoped tr :=
   traceWithinEnvelope_implies_selfScoped hstat htr
 
+theorem agent_allCooperativeScope_implies_trace {A B C : Type}
+    {ag : Agent A B C} {tr : Trace A B C}
+    (hstat : ag.AllCooperativeScope)
+    (htr : TraceWithinEnvelope (fun d => d ∈ ag.dirs) tr) :
+    TraceCooperativeScope tr :=
+  traceWithinEnvelope_implies_cooperativeScope hstat htr
+
+theorem agent_promiseOnly_implies_trace {A B C : Type}
+    {ag : Agent A B C} {tr : Trace A B C}
+    (hstat : ag.PromiseOnly)
+    (htr : TraceWithinEnvelope (fun d => d ∈ ag.dirs) tr) :
+    TracePromiseOnly tr :=
+  traceWithinEnvelope_implies_promiseOnly hstat htr
+
+/-- If `ag.NonImpersonating`, every emitted directional in `tr` belongs to `ag.dirs`, and `tr`
+    is `TraceNonImpersonating`, then every emitting actor in `tr` is a legitimate member of `ag`! -/
+theorem agent_nonImpersonating_implies_trace_emitters_in_members {A B C : Type}
+    {ag : Agent A B C} {tr : Trace A B C}
+    (hstat : ag.NonImpersonating)
+    (hni : TraceNonImpersonating tr)
+    (htr : TraceWithinEnvelope (fun d => d ∈ ag.dirs) tr) :
+    ∀ ev ∈ tr, ∀ d, ev.action = .emit d → ev.actor ∈ ag.members := by
+  intro ev hev d hact
+  have hd : d ∈ ag.dirs := by
+    have he := htr ev hev
+    unfold TraceEvent.withinEnvelope at he
+    rw [hact] at he
+    exact he
+  have hsrc : d.source = ev.actor := by
+    have hn := hni ev hev
+    unfold TraceEvent.nonImpersonating at hn
+    rw [hact] at hn
+    exact hn
+  rw [← hsrc]
+  exact hstat d hd
+
 /-- Preservation of an arbitrary directional invariant `P` into the post-run active snapshot! -/
 theorem activeAfter_preserves {A B C : Type} [DecidableEq A] [DecidableEq B] [DecidableEq C]
     {P : Directional A B C → Prop}

@@ -3,6 +3,7 @@
 /demo/dist/
 /bench/target/
 /bench/profiles/
+/examples/coffee/target/
 /lean/.lake/
 /paper/*.pdf
 /paper/*.html

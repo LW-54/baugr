@@ -1,13 +1,17 @@
 /-
-  Examples.CoffeeSmoke — End-to-End Smoke Test of Pure `Baugr` + Zero-Boilerplate `Baugr.Auto`
+  Examples.CoffeeSmoke — Modular Compositional Proof Smoke Test (Zero Hardcoded Traces!)
 
   Demonstrates:
-    1. Zero manual theorem declarations: `baugr_prove`, `baugr_prove_rel`, `baugr_prove_trace`
-       automatically generate real kernel-verified Lean theorems (`P` or `¬P`) for every
-       agent, composition, and runtime trace!
-    2. Using the auto-generated theorems directly by name as real first-class proofs.
-    3. Full 6-layer operational autonomy (`FullAutonomy`) on a concrete `coinBox` state machine.
-    4. Observer coarse-graining `coarseGrain` & `directoryOf`.
+    1. Per-agent independent proofs (`baugr_prove`, `baugr_prove_rel`)
+    2. True O(1) modular proof composition (`baugr_prove_compose`, `baugr_prove_compose_rel`)
+       reusing child agent proofs and boundary-checking ONLY emergent properties!
+    3. Static trace-capability bridge theorems (proving that ANY trace staying within
+       `coffeeWorld`'s envelope inherits `TraceSelfScoped` and `TraceCooperativeScope`!).
+    4. Full 6-layer Operational Autonomy (`FullAutonomy`) on `coinBoxLocalStep`.
+    5. Observer coarse-graining `coarseGrain` & `directoryOf`.
+
+  Actual run traces are verified in completely independent trace files (`traces/run_*.lean`),
+  NOT hardcoded here!
 -/
 import Baugr
 
@@ -51,33 +55,57 @@ def dEspressoAccept : Directional CoffeeAgent CoffeeBody CoffeeBody :=
   { source := .buyer, kind := .accept, body := .drink "espresso"
     target := [.dispenser], scope := [.buyer, .dispenser, .display] }
 
+-- 1. Atomic agents proved independently
 def restocker : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .restocker [dRestock]
 def coinBox   : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .coinBox [dCreditOffer]
 def dispenser : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .dispenser [dCreditAccept, dEspressoOffer]
 def display   : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .display []
 def buyer     : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .buyer [dEspressoAccept]
 
-def machineInternal := Agent.compose (Agent.compose coinBox dispenser) display
-def coffeeWorld     := Agent.compose (Agent.compose restocker machineInternal) buyer
-
--- 1. Automatic zero-boilerplate proofs for EVERY agent and EVERY composition!
+baugr_prove restocker
 baugr_prove coinBox
 baugr_prove dispenser
-baugr_prove machineInternal
-baugr_prove coffeeWorld
+baugr_prove display
+baugr_prove buyer
 
+baugr_prove_rel coinBox   compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
 baugr_prove_rel dispenser compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
-baugr_prove_rel machineInternal compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
+baugr_prove_rel display   compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
 
--- Proof that the auto-generated theorems are REAL first-class Lean theorems in the environment!
-example : machineInternal.AllSelfScoped := machineInternal.allSelfScoped
+-- 2. True O(1) modular binary proof composition!
+def coreMachine     := Agent.compose coinBox dispenser
+def machineInternal := Agent.compose coreMachine display
+def stockedMachine  := Agent.compose restocker machineInternal
+def coffeeWorld     := Agent.compose stockedMachine buyer
+
+baugr_prove_compose coreMachine     from coinBox        + dispenser
+baugr_prove_compose machineInternal from coreMachine    + display
+baugr_prove_compose stockedMachine  from restocker      + machineInternal
+baugr_prove_compose coffeeWorld     from stockedMachine + buyer
+
+baugr_prove_compose_rel coreMachine     from coinBox     + dispenser compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
+baugr_prove_compose_rel machineInternal from coreMachine + display   compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
+
+-- Auto-generated composed theorems are real first-class Lean proofs:
+example : coffeeWorld.AllSelfScoped := coffeeWorld.allSelfScoped
 example : ¬coffeeWorld.PromiseOnly := coffeeWorld.not_promiseOnly
-example : ¬machineInternal.ClosedTargets := machineInternal.not_closedTargets
 example : coffeeWorld.ClosedTargets := coffeeWorld.closedTargets
-example : ¬AllQuenched (fun b c => b = c) (fun b₁ b₂ => b₁ = b₂) dispenser := dispenser.not_allQuenched
 example : AllQuenched (fun b c => b = c) (fun b₁ b₂ => b₁ = b₂) machineInternal := machineInternal.allQuenched
 
--- 2. Full 6-layer Operational Autonomy (`FullAutonomy`) for an isolated `coinBox` state machine!
+-- 3. Static Trace-Capability Bridge (holds for EVERY future run trace `tr`!)
+theorem coffeeWorld_trace_selfScoped_capability
+    (tr : Trace CoffeeAgent CoffeeBody CoffeeBody)
+    (henv : TraceWithinEnvelope (fun d => d ∈ coffeeWorld.dirs) tr) :
+    TraceSelfScoped tr :=
+  agent_allSelfScoped_implies_trace coffeeWorld.allSelfScoped henv
+
+theorem coffeeWorld_trace_cooperative_capability
+    (tr : Trace CoffeeAgent CoffeeBody CoffeeBody)
+    (henv : TraceWithinEnvelope (fun d => d ∈ coffeeWorld.dirs) tr) :
+    TraceCooperativeScope tr :=
+  agent_allCooperativeScope_implies_trace coffeeWorld.allCooperativeScope henv
+
+-- 4. Full 6-layer Operational Autonomy (`FullAutonomy`) for an isolated `coinBox` state machine
 def coinBoxLocalStep : LocalStep CoffeeAgent CoffeeBody CoffeeBody Nat :=
   fun cents _ nextCents δ =>
     (nextCents = cents + 100 ∧ δ = { emitted := [dCreditOffer], withdrawn := [] }) ∨
@@ -90,7 +118,7 @@ theorem coinBox_full_autonomy {E : Type} :
     · exact ⟨by simp [dCreditOffer], (fun _ h => nomatch h)⟩
     · exact ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩)
 
--- 3. Observer coarse-graining: collapse `{coinBox, dispenser, display}` into one `machine` grain!
+-- 5. Observer coarse-graining
 inductive CoarseActor where
   | restocker
   | machine
@@ -106,29 +134,5 @@ def zoomOut : CoffeeAgent → CoarseActor
 
 example : (directoryOf zoomOut coffeeWorld).interiorDirs = [dCreditOffer, dCreditAccept] := rfl
 example : (coarseGrain zoomOut coffeeWorld).dirs.length = 3 := rfl
-
--- 4. Automatic zero-boilerplate runtime trace proofs (good, impersonation, stale observation!)
-def goodTrace : Trace CoffeeAgent CoffeeBody CoffeeBody :=
-  [ { step := 1, actor := .restocker, action := .emit dRestock }
-  , { step := 2, actor := .dispenser, action := .observe dRestock }
-  , { step := 3, actor := .dispenser, action := .emit dEspressoOffer }
-  , { step := 4, actor := .display,   action := .observe dEspressoOffer }
-  , { step := 5, actor := .buyer,     action := .observe dEspressoOffer }
-  , { step := 6, actor := .dispenser, action := .withdraw dEspressoOffer }
-  ]
-
-def badImpersonationTrace : Trace CoffeeAgent CoffeeBody CoffeeBody :=
-  [ { step := 1, actor := .buyer, action := .emit dEspressoOffer } ]
-
-def badStaleObserveTrace : Trace CoffeeAgent CoffeeBody CoffeeBody :=
-  goodTrace ++ [ { step := 7, actor := .buyer, action := .observe dEspressoOffer } ]
-
-baugr_prove_trace goodTrace
-baugr_prove_trace badImpersonationTrace
-baugr_prove_trace badStaleObserveTrace
-
-example : TraceCausalActive goodTrace := goodTrace.causalActive
-example : ¬TraceNonImpersonating badImpersonationTrace := badImpersonationTrace.not_nonImpersonating
-example : ¬TraceCausalActive badStaleObserveTrace := badStaleObserveTrace.not_causalActive
 
 end Examples.CoffeeSmoke

@@ -112,5 +112,8 @@ import Baugr.Kernel
 #print axioms Baugr.traceWithinEnvelope_implies_cooperativeScope
 #print axioms Baugr.traceWithinEnvelope_implies_promiseOnly
 #print axioms Baugr.agent_allSelfScoped_implies_trace
+#print axioms Baugr.agent_allCooperativeScope_implies_trace
+#print axioms Baugr.agent_promiseOnly_implies_trace
+#print axioms Baugr.agent_nonImpersonating_implies_trace_emitters_in_members
 #print axioms Baugr.activeAfter_preserves
 #print axioms Baugr.snapshotAgent_allSelfScoped
