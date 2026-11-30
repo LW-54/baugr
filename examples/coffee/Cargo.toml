@@ -3,13 +3,24 @@ name = "coffee"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Interactive Promise Theory coffee machine CLI with ASCII art and modular Lean 4 proof emission"
+description = "Interactive Promise Theory coffee machine CLI with pure const proc-macro Lean 4 proofs"
+
+[features]
+default = []
+# Opt-in runtime trace recording + `--trace <file.lean>` CLI flag.
+trace = []
+# Opt-in compile-time pure `const` Lean 4 proof metadata (zero bytes in production builds!).
+baugr-proof = []
 
 [dependencies]
+baugr-macros = { path = "../../adapters/baugr-macros" }
+
+[[test]]
+name = "verify_lean"
+required-features = ["baugr-proof"]
 
 [lints.rust]
 unsafe_code = "forbid"
-unused_crate_dependencies = "deny"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }

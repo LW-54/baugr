@@ -1,32 +1,24 @@
 //! Interactive Promise Theory Coffee Machine CLI (`coffee`).
 //!
-//! Usage:
-//!   coffee                                  # interactive ASCII-art CLI
-//!   coffee --seed 42 --script "c 100; 1; q" # scripted session
-//!   coffee --emit-proofs <dir>              # emit modular per-agent + composed Lean 4 package
-//!   coffee --trace-out <run.lean>           # emit independent post-run Lean 4 trace proof
-
-mod adapter;
-mod agents;
-mod domain;
-mod lean_emit;
+//! Zero proof-emission flags in the production binary!
+//!   - Default build (`cargo build`): pure interactive ASCII-art CLI (zero tracing, zero Lean).
+//!   - Trace build (`cargo build --features trace`): enables optional `--trace <run.lean>` flag.
 
 use std::env;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agents::{
+use coffee::agents::{
     CoffeeMedium, CoinBox, Dispenser, Display, Restocker, StdinAgent, StdoutAgent, UserCommand,
 };
-use domain::Drink;
+use coffee::domain::Drink;
 
 struct CliConfig {
     seed: u64,
     script: Option<String>,
-    emit_proofs: Option<PathBuf>,
-    baugr_lean: PathBuf,
-    trace_out: Option<PathBuf>,
+    #[cfg(feature = "trace")]
+    trace_out: Option<std::path::PathBuf>,
+    #[cfg(feature = "trace")]
     trace_name: String,
 }
 
@@ -39,9 +31,9 @@ fn default_seed() -> u64 {
 fn parse_args() -> Result<CliConfig, String> {
     let mut seed = default_seed();
     let mut script = None;
-    let mut emit_proofs = None;
-    let mut baugr_lean = PathBuf::from("../../lean");
+    #[cfg(feature = "trace")]
     let mut trace_out = None;
+    #[cfg(feature = "trace")]
     let mut trace_name = "Run001".to_string();
 
     let mut args = env::args().skip(1);
@@ -56,27 +48,25 @@ fn parse_args() -> Result<CliConfig, String> {
             "--script" => {
                 script = Some(args.next().ok_or("--script requires a command string")?);
             }
-            "--emit-proofs" => {
-                let dir = args.next().ok_or("--emit-proofs requires a directory")?;
-                emit_proofs = Some(PathBuf::from(dir));
+            #[cfg(feature = "trace")]
+            "--trace" => {
+                let file = args.next().ok_or("--trace requires a .lean path")?;
+                trace_out = Some(std::path::PathBuf::from(file));
             }
-            "--baugr-lean" => {
-                let dir = args.next().ok_or("--baugr-lean requires a path")?;
-                baugr_lean = PathBuf::from(dir);
-            }
-            "--trace-out" => {
-                let file = args.next().ok_or("--trace-out requires a .lean path")?;
-                trace_out = Some(PathBuf::from(file));
-            }
+            #[cfg(feature = "trace")]
             "--trace-name" => {
                 trace_name = args
                     .next()
                     .ok_or("--trace-name requires a Lean identifier")?;
             }
             "-h" | "--help" => {
+                #[cfg(feature = "trace")]
                 return Err(
-                    "Usage: coffee [--seed N] [--script \"c 100; 1; q\"] [--emit-proofs DIR] [--baugr-lean DIR] [--trace-out FILE.lean] [--trace-name NAME]".to_string(),
+                    "Usage: coffee [--seed N] [--script \"c 100; 1; q\"] [--trace FILE.lean] [--trace-name NAME]"
+                        .to_string(),
                 );
+                #[cfg(not(feature = "trace"))]
+                return Err("Usage: coffee [--seed N] [--script \"c 100; 1; q\"]".to_string());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -85,9 +75,9 @@ fn parse_args() -> Result<CliConfig, String> {
     Ok(CliConfig {
         seed,
         script,
-        emit_proofs,
-        baugr_lean,
+        #[cfg(feature = "trace")]
         trace_out,
+        #[cfg(feature = "trace")]
         trace_name,
     })
 }
@@ -128,9 +118,12 @@ struct MachineWorld {
 }
 
 impl MachineWorld {
-    fn new(seed: u64, record_trace: bool) -> Self {
+    fn new(seed: u64, #[cfg(feature = "trace")] record_trace: bool) -> Self {
         Self {
+            #[cfg(feature = "trace")]
             medium: CoffeeMedium::new(record_trace),
+            #[cfg(not(feature = "trace"))]
+            medium: CoffeeMedium::new(),
             restocker: Restocker::new(seed),
             coin_box: CoinBox::new(),
             dispenser: Dispenser::new(),
@@ -140,7 +133,6 @@ impl MachineWorld {
         }
     }
 
-    /// Runs autonomous agent ticks until the display/output converges and renders if updated.
     fn settle_and_render(&mut self) -> io::Result<()> {
         for _ in 0..3 {
             self.restocker.tick(&mut self.medium);
@@ -158,8 +150,11 @@ impl MachineWorld {
 }
 
 fn run_session(cfg: &CliConfig) -> io::Result<()> {
-    let record_trace = cfg.trace_out.is_some();
-    let mut world = MachineWorld::new(cfg.seed, record_trace);
+    #[cfg(feature = "trace")]
+    let mut world = MachineWorld::new(cfg.seed, cfg.trace_out.is_some());
+    #[cfg(not(feature = "trace"))]
+    let mut world = MachineWorld::new(cfg.seed);
+
     world.settle_and_render()?;
 
     if let Some(script) = &cfg.script {
@@ -207,8 +202,16 @@ fn run_session(cfg: &CliConfig) -> io::Result<()> {
         }
     }
 
+    #[cfg(feature = "trace")]
     if let Some(trace_path) = &cfg.trace_out {
-        lean_emit::emit_independent_trace_file(trace_path, &cfg.trace_name, world.medium.trace())?;
+        coffee::adapter::write_trace_lean(
+            trace_path,
+            &cfg.trace_name,
+            "Coffee",
+            ("CoffeeAgent", "CoffeeBody", "CoffeeCond"),
+            ".restocker, .coinBox, .dispenser, .display, .stdin, .stdout",
+            world.medium.trace(),
+        )?;
         let mut out = io::stdout().lock();
         writeln!(
             out,
@@ -230,28 +233,7 @@ fn main() {
         }
     };
 
-    if let Some(proofs_dir) = &cfg.emit_proofs {
-        let baugr_abs = fs_canonicalize_or_keep(&cfg.baugr_lean);
-        if let Err(err) = lean_emit::emit_modular_proof_project(proofs_dir, &baugr_abs) {
-            let _ = writeln!(io::stderr(), "failed to emit proofs: {err}");
-            return;
-        }
-        let _ = writeln!(
-            io::stdout(),
-            "Emitted modular Lean 4 agent & world proofs -> {}",
-            proofs_dir.display()
-        );
-        // If only `--emit-proofs` was passed without `--script` or `--trace-out`, stop cleanly.
-        if cfg.script.is_none() && cfg.trace_out.is_none() {
-            return;
-        }
-    }
-
     if let Err(err) = run_session(&cfg) {
         let _ = writeln!(io::stderr(), "coffee error: {err}");
     }
-}
-
-fn fs_canonicalize_or_keep(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

@@ -1,8 +1,13 @@
-//! Domain types for the Promise Theory Coffee Machine (`CoffeeAgent`, `Drink`, `CoffeeBody`).
+//! Domain types for the Promise Theory Coffee Machine.
+//!
+//! Annotated with `#[baugr_macros::domain]` so their Lean 4 `inductive` definitions are
+//! extracted directly from this Rust AST under `--features baugr-proof` (0 bytes in production!).
 
+#[cfg(feature = "trace")]
 use crate::adapter::ToLeanExpr;
 
 /// Every component — including terminal I/O — is an autonomous Promise Theory agent.
+#[baugr_macros::domain]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoffeeAgent {
     Restocker,
@@ -13,6 +18,7 @@ pub enum CoffeeAgent {
     Stdout,
 }
 
+#[cfg(feature = "trace")]
 impl ToLeanExpr for CoffeeAgent {
     fn to_lean_expr(&self) -> String {
         match self {
@@ -28,6 +34,7 @@ impl ToLeanExpr for CoffeeAgent {
 }
 
 /// Available drinks in the coffee machine.
+#[baugr_macros::domain]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drink {
     Espresso,
@@ -66,6 +73,7 @@ impl Drink {
     }
 }
 
+#[cfg(feature = "trace")]
 impl ToLeanExpr for Drink {
     fn to_lean_expr(&self) -> String {
         match self {
@@ -78,6 +86,7 @@ impl ToLeanExpr for Drink {
 }
 
 /// Promise/imposition bodies exchanged over the scoped medium.
+#[baugr_macros::domain]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoffeeBody {
     /// Restocker imposes stock replenishment for a drink.
@@ -88,7 +97,7 @@ pub enum CoffeeBody {
     Credit { cents: u32 },
     /// Dispenser imposes credit deduction after vending a drink.
     Deduct { cents: u32 },
-    /// Dispenser offers a drink (conditional on `Credit`); Stdin accepts a drink.
+    /// Dispenser offers a drink (conditional on `CreditRequired`); Stdin accepts a drink.
     DrinkOffer(Drink),
     /// Dispenser offers a vended drink notification to Stdout/Display.
     Vended(Drink),
@@ -98,12 +107,11 @@ pub enum CoffeeBody {
     Frame { seq: u64 },
 }
 
+#[cfg(feature = "trace")]
 impl ToLeanExpr for CoffeeBody {
     fn to_lean_expr(&self) -> String {
         match self {
-            Self::Stock { drink, qty } => {
-                format!(".stock {} {}", drink.to_lean_expr(), qty)
-            }
+            Self::Stock { drink, qty } => format!(".stock {} {}", drink.to_lean_expr(), qty),
             Self::Coin { cents } => format!(".coin {cents}"),
             Self::Credit { cents } => format!(".credit {cents}"),
             Self::Deduct { cents } => format!(".deduct {cents}"),
@@ -116,15 +124,78 @@ impl ToLeanExpr for CoffeeBody {
 }
 
 /// Prerequisite condition type (`C`) for conditional promises (`+drink | creditRequired`).
+#[baugr_macros::domain]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoffeeCond {
     CreditRequired,
 }
 
+#[cfg(feature = "trace")]
 impl ToLeanExpr for CoffeeCond {
     fn to_lean_expr(&self) -> String {
         match self {
             Self::CreditRequired => ".creditRequired".to_string(),
         }
     }
+}
+
+/// Assembles `Coffee/Types.lean` from the proc-macro-extracted `BAUGR_LEAN_DECL` constants
+/// plus observer-local `coffeeCompat`, `coffeeSatisfies`, and dynamic `coffeeEnvelope`.
+#[cfg(feature = "baugr-proof")]
+#[must_use]
+pub fn build_types_lean() -> String {
+    format!(
+        "\
+/-
+  Coffee.Types — Extracted Directly From `src/domain.rs` via `#[baugr_macros::domain]`
+-/
+import Baugr
+
+namespace Coffee
+
+open Baugr
+
+{}
+{}
+{}
+{}
+def coffeeCompat : CoffeeBody → CoffeeBody → Prop
+  | .credit _,      .credit _      => True
+  | .drinkOffer d₁, .drinkOffer d₂ => d₁ = d₂
+  | .vended _,      .vended _      => True
+  | .frame _,       .frame _       => True
+  | _,              _              => False
+
+instance (b₁ b₂ : CoffeeBody) : Decidable (coffeeCompat b₁ b₂) := by
+  unfold coffeeCompat
+  cases b₁ <;> cases b₂ <;> infer_instance
+
+def coffeeSatisfies : CoffeeBody → CoffeeCond → Prop
+  | .credit _, .creditRequired => True
+  | _,         _               => False
+
+instance (b : CoffeeBody) (c : CoffeeCond) : Decidable (coffeeSatisfies b c) := by
+  unfold coffeeSatisfies
+  cases b <;> cases c <;> infer_instance
+
+def coffeeEnvelope (d : Directional CoffeeAgent CoffeeBody CoffeeCond) : Prop :=
+  d.CooperativeScope
+
+instance (d : Directional CoffeeAgent CoffeeBody CoffeeCond) : Decidable (coffeeEnvelope d) :=
+  inferInstanceAs (Decidable d.CooperativeScope)
+
+theorem coffeeEnvelope_trace_capability
+    (tr : Trace CoffeeAgent CoffeeBody CoffeeCond)
+    (henv : TraceWithinEnvelope coffeeEnvelope tr) :
+    TraceSelfScoped tr ∧ TraceCooperativeScope tr :=
+  ⟨traceWithinEnvelope_implies_selfScoped (fun _ h => h.1) henv,
+   traceWithinEnvelope_implies_cooperativeScope (fun _ h => h) henv⟩
+
+end Coffee
+",
+        CoffeeAgent::BAUGR_LEAN_DECL,
+        Drink::BAUGR_LEAN_DECL,
+        CoffeeBody::BAUGR_LEAN_DECL,
+        CoffeeCond::BAUGR_LEAN_DECL,
+    )
 }
