@@ -1,0 +1,14 @@
+name = "coffee_lean"
+version = "0.1.0"
+defaultTargets = ["CoffeeLean", "coffee-lean"]
+
+[[require]]
+name = "baugr"
+path = "../../../lean"
+
+[[lean_lib]]
+name = "CoffeeLean"
+
+[[lean_exe]]
+name = "coffee-lean"
+root = "Main"

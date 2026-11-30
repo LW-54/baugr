@@ -43,6 +43,26 @@ def IsOverCommitted {A B C : Type} [DecidableEq A] (compat : B → B → Bool)
     (cap : Nat) (ag : Agent A B C) (d : Directional A B C) : Prop :=
   cap < bindingDegree compat ag d
 
+instance {A B C : Type} [DecidableEq A] (compat : B → B → Bool)
+    (cap : Nat) (ag : Agent A B C) (d : Directional A B C) :
+    Decidable (WithinValency compat cap ag d) :=
+  inferInstanceAs (Decidable (bindingDegree compat ag d ≤ cap))
+
+instance {A B C : Type} [DecidableEq A] (compat : B → B → Bool)
+    (ag : Agent A B C) (d : Directional A B C) :
+    Decidable (IsExclusive compat ag d) :=
+  inferInstanceAs (Decidable (WithinValency compat 1 ag d))
+
+instance {A B C : Type} [DecidableEq A] (compat : B → B → Bool)
+    (cap : Nat) (ag : Agent A B C) (d : Directional A B C) :
+    Decidable (IsSaturated compat cap ag d) :=
+  inferInstanceAs (Decidable (cap ≤ bindingDegree compat ag d))
+
+instance {A B C : Type} [DecidableEq A] (compat : B → B → Bool)
+    (cap : Nat) (ag : Agent A B C) (d : Directional A B C) :
+    Decidable (IsOverCommitted compat cap ag d) :=
+  inferInstanceAs (Decidable (cap < bindingDegree compat ag d))
+
 /-- Impositions always have binding degree `0` (cannot accumulate promise bindings). -/
 theorem imposition_bindingDegree_zero {A B C : Type} [DecidableEq A]
     (compat : B → B → Bool) (ag : Agent A B C) {d : Directional A B C}

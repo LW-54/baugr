@@ -5,6 +5,10 @@
 /bench/profiles/
 /examples/coffee/target/
 /examples/coffee/coin-box-core/target/
+/examples/coffee-lab/v1-typed/target/
+/examples/coffee-lab/v2-aeneas/core/target/
+/examples/coffee-lab/v2-aeneas/cli/target/
+/examples/coffee-lab/v3-lean-native/.lake/
 /adapters/baugr-macros/target/
 /lean/.lake/
 /paper/*.pdf
