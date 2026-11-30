@@ -4,6 +4,7 @@
 /bench/target/
 /bench/profiles/
 /examples/coffee/target/
+/examples/coffee/coin-box-core/target/
 /adapters/baugr-macros/target/
 /lean/.lake/
 /paper/*.pdf

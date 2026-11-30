@@ -11,4 +11,9 @@ name = "coffee"
 version = "0.1.0"
 dependencies = [
  "baugr-macros",
+ "coin-box-core",
 ]
+
+[[package]]
+name = "coin-box-core"
+version = "0.1.0"

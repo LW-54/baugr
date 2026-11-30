@@ -1,0 +1,27 @@
+[package]
+name = "coin-box-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure #![no_std] state-machine core of CoinBox — executed at runtime by coffee and verified directly from MIR via Charon + Aeneas"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_crate_dependencies = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+string_slice = "deny"
+panic_in_result_fn = "deny"
+panic = "deny"
+exit = "deny"
+as_conversions = "deny"

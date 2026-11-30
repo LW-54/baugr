@@ -14,6 +14,7 @@ baugr-proof = []
 
 [dependencies]
 baugr-macros = { path = "../../adapters/baugr-macros" }
+coin-box-core = { path = "coin-box-core" }
 
 [[test]]
 name = "verify_lean"
