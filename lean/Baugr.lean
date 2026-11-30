@@ -1,16 +1,10 @@
 /-
-  Baugr — Pure Compositional Bergstra–Burgess Promise Theory Kernel in Lean 4
+  Baugr — Pure Compositional Bergstra–Burgess Promise Theory Kernel + Automatic Prover in Lean 4
 
-  Zero Semantic Spacetime coupling, zero Mathlib dependency, zero sorryAx,
-  100% parametric over arbitrary identifier (`A`), body (`B`), and condition (`C`) types.
+  - `Baugr.Kernel`: 100% pure mathematical Promise Theory kernel (zero `import Lean`, zero Mathlib,
+    zero SST, zero `sorryAx`, 100% parametric over arbitrary `(A, B, C, S, E)` types).
+  - `Baugr.Auto`: Zero-boilerplate automatic theorem generator (`baugr_prove`, `baugr_prove_rel`,
+    `baugr_prove_trace`) emitting real, first-class kernel-verified Lean theorems.
 -/
-import Baugr.Verdict
-import Baugr.Core
-import Baugr.Compose
-import Baugr.Autonomy
-import Baugr.Binding
-import Baugr.Conditional
-import Baugr.Valency
-import Baugr.CoarseGrain
-import Baugr.Trace
-import Baugr.Properties
+import Baugr.Kernel
+import Baugr.Auto

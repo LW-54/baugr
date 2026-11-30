@@ -1,14 +1,13 @@
 /-
-  Examples.CoffeeSmoke — End-to-End Smoke Verification of Pure `Baugr` Kernel
+  Examples.CoffeeSmoke — End-to-End Smoke Test of Pure `Baugr` + Zero-Boilerplate `Baugr.Auto`
 
-  Lives strictly OUTSIDE `Baugr/` so the kernel stays 100% domain-free.
-  Exercises on our upcoming Coffee Machine scenario:
-    1. Arbitrary user-defined types `(A := CoffeeAgent, B := CoffeeBody, C := CoffeeBody)`
-    2. Binary composition `compose (compose coinBox dispenser) display`
-    3. Exact three-valued `Verdict` (`holds`, `violated`, `undetermined`)
-    4. Emergent `HasBinding` & `AllQuenched` appearing only after `compose`
-    5. Observer coarse-graining `coarseGrain` & `directoryOf` (machine boundary = observer choice!)
-    6. Post-run dynamic `Trace` verification (including dynamic withdrawal + refuted impersonation!)
+  Demonstrates:
+    1. Zero manual theorem declarations: `baugr_prove`, `baugr_prove_rel`, `baugr_prove_trace`
+       automatically generate real kernel-verified Lean theorems (`P` or `¬P`) for every
+       agent, composition, and runtime trace!
+    2. Using the auto-generated theorems directly by name as real first-class proofs.
+    3. Full 6-layer operational autonomy (`FullAutonomy`) on a concrete `coinBox` state machine.
+    4. Observer coarse-graining `coarseGrain` & `directoryOf`.
 -/
 import Baugr
 
@@ -31,7 +30,6 @@ inductive CoffeeBody where
   | frame
   deriving DecidableEq, Repr
 
--- Atomic agents declared independently (zero global graph required!)
 def dRestock : Directional CoffeeAgent CoffeeBody CoffeeBody :=
   { source := .restocker, kind := .impose, body := .stock "espresso"
     target := [.dispenser], scope := [.restocker, .dispenser] }
@@ -59,53 +57,40 @@ def dispenser : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .dispens
 def display   : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .display []
 def buyer     : Agent CoffeeAgent CoffeeBody CoffeeBody := Agent.atomic .buyer [dEspressoAccept]
 
--- Binary inductive composition (atomic & composed share the exact same type `Agent`!)
 def machineInternal := Agent.compose (Agent.compose coinBox dispenser) display
 def coffeeWorld     := Agent.compose (Agent.compose restocker machineInternal) buyer
 
--- 1. Compositional local verdicts (exact `holds` / `violated` proof terms!)
-def vCoinBox   := analyzeAgent coinBox
-def vDispenser := analyzeAgent dispenser
-def vDisplay   := analyzeAgent display
-def vRestocker := analyzeAgent restocker
-def vBuyer     := analyzeAgent buyer
+-- 1. Automatic zero-boilerplate proofs for EVERY agent and EVERY composition!
+baugr_prove coinBox
+baugr_prove dispenser
+baugr_prove machineInternal
+baugr_prove coffeeWorld
 
-def vMachine := composeVerdicts (composeVerdicts vCoinBox vDispenser) vDisplay
-def vWorld   := composeVerdicts (composeVerdicts vRestocker vMachine) vBuyer
+baugr_prove_rel dispenser compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
+baugr_prove_rel machineInternal compat (fun b₁ b₂ => b₁ = b₂) satisfies (fun b c => b = c)
 
-example : vMachine.allSelfScoped.isHolds = true := rfl
-example : vMachine.allCooperativeScope.isHolds = true := rfl
-example : vMachine.nonImpersonating.isHolds = true := rfl
-example : vMachine.promiseOnly.isHolds = true := rfl
--- `vRestocker` issues an imposition `!stock`, so `vWorld.promiseOnly` is REFUTED (`violated`)!
-example : vWorld.promiseOnly.isViolated = true := rfl
--- `vMachine` targets external `buyer`, so `closedTargets` is REFUTED alone, yet HOLDS in `vWorld`!
-example : vMachine.closedTargets.isViolated = true := rfl
-example : vWorld.closedTargets.isHolds = true := rfl
+-- Proof that the auto-generated theorems are REAL first-class Lean theorems in the environment!
+example : machineInternal.AllSelfScoped := machineInternal.allSelfScoped
+example : ¬coffeeWorld.PromiseOnly := coffeeWorld.not_promiseOnly
+example : ¬machineInternal.ClosedTargets := machineInternal.not_closedTargets
+example : coffeeWorld.ClosedTargets := coffeeWorld.closedTargets
+example : ¬AllQuenched (fun b c => b = c) (fun b₁ b₂ => b₁ = b₂) dispenser := dispenser.not_allQuenched
+example : AllQuenched (fun b c => b = c) (fun b₁ b₂ => b₁ = b₂) machineInternal := machineInternal.allQuenched
 
--- 2. Emergent relational properties: `dispenser` is NOT quenched alone, yet IS quenched in `machineInternal`!
-def rCoinBox   := analyzeRelational (fun b₁ b₂ => b₁ = b₂) (fun b c => b = c) coinBox
-def rDispenser := analyzeRelational (fun b₁ b₂ => b₁ = b₂) (fun b c => b = c) dispenser
-def rDisplay   := analyzeRelational (fun b₁ b₂ => b₁ = b₂) (fun b c => b = c) display
-def rMachine   := composeRelationalVerdicts (composeRelationalVerdicts rCoinBox rDispenser) rDisplay
+-- 2. Full 6-layer Operational Autonomy (`FullAutonomy`) for an isolated `coinBox` state machine!
+def coinBoxLocalStep : LocalStep CoffeeAgent CoffeeBody CoffeeBody Nat :=
+  fun cents _ nextCents δ =>
+    (nextCents = cents + 100 ∧ δ = { emitted := [dCreditOffer], withdrawn := [] }) ∨
+    (nextCents = cents ∧ δ = { emitted := [], withdrawn := [] })
 
-example : rDispenser.hasBinding.isViolated = true := rfl
-example : rDispenser.allQuenched.isViolated = true := rfl
-example : rMachine.hasBinding.isHolds = true := rfl
-example : rMachine.allQuenched.isHolds = true := rfl
-example : rMachine.completeInfo.isHolds = true := rfl
+theorem coinBox_full_autonomy {E : Type} :
+    FullAutonomy .coinBox (coinBoxLocalStep.toAgentStep (E := E) .coinBox) :=
+  localStep_fullAutonomy .coinBox coinBoxLocalStep (by
+    rintro s fs s' δ (⟨_, rfl⟩ | ⟨_, rfl⟩)
+    · exact ⟨by simp [dCreditOffer], (fun _ h => nomatch h)⟩
+    · exact ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩)
 
--- 3. Honest realized verdict: `NoCovertChannels` defaults to `.undetermined` (zero false confidence!)
-def realizedMachine : RealizedAgent CoffeeAgent CoffeeBody CoffeeBody :=
-  { spec := machineInternal, hasCovertAccess := false }
-
-def rvDefault  := analyzeRealizedObservable realizedMachine
-def rvIsolated := rvDefault.withIsolationProof rfl
-
-example : rvDefault.noCovertChannels.isUndetermined = true := rfl
-example : rvIsolated.noCovertChannels.isHolds = true := rfl
-
--- 4. Observer coarse-graining: collapse `{coinBox, dispenser, display}` into a single `machine` grain!
+-- 3. Observer coarse-graining: collapse `{coinBox, dispenser, display}` into one `machine` grain!
 inductive CoarseActor where
   | restocker
   | machine
@@ -119,35 +104,31 @@ def zoomOut : CoffeeAgent → CoarseActor
   | .display   => .machine
   | .buyer     => .buyer
 
--- Interior credit exchange (`coinBox <-> dispenser`) vanishes from coarse exterior and lives in `directoryOf`!
 example : (directoryOf zoomOut coffeeWorld).interiorDirs = [dCreditOffer, dCreditAccept] := rfl
 example : (coarseGrain zoomOut coffeeWorld).dirs.length = 3 := rfl
 
--- 5. Post-run dynamic trace: emit -> observe -> dispense -> withdraw (out of stock!)
+-- 4. Automatic zero-boilerplate runtime trace proofs (good, impersonation, stale observation!)
 def goodTrace : Trace CoffeeAgent CoffeeBody CoffeeBody :=
   [ { step := 1, actor := .restocker, action := .emit dRestock }
   , { step := 2, actor := .dispenser, action := .observe dRestock }
   , { step := 3, actor := .dispenser, action := .emit dEspressoOffer }
-  , { step := 4, actor := .display,   action := .observe dEspressoOffer }  -- passive in `scope \ target`!
+  , { step := 4, actor := .display,   action := .observe dEspressoOffer }
   , { step := 5, actor := .buyer,     action := .observe dEspressoOffer }
-  , { step := 6, actor := .dispenser, action := .withdraw dEspressoOffer } -- stock hit 0!
+  , { step := 6, actor := .dispenser, action := .withdraw dEspressoOffer }
   ]
 
 def badImpersonationTrace : Trace CoffeeAgent CoffeeBody CoffeeBody :=
-  [ { step := 1, actor := .buyer, action := .emit dEspressoOffer } ] -- buyer impersonates dispenser!
+  [ { step := 1, actor := .buyer, action := .emit dEspressoOffer } ]
 
 def badStaleObserveTrace : Trace CoffeeAgent CoffeeBody CoffeeBody :=
-  goodTrace ++ [ { step := 7, actor := .buyer, action := .observe dEspressoOffer } ] -- observed AFTER withdraw!
+  goodTrace ++ [ { step := 7, actor := .buyer, action := .observe dEspressoOffer } ]
 
-def vtGood := analyzeTrace goodTrace
-def vtBadImp := analyzeTrace badImpersonationTrace
-def vtBadStale := analyzeTrace badStaleObserveTrace
+baugr_prove_trace goodTrace
+baugr_prove_trace badImpersonationTrace
+baugr_prove_trace badStaleObserveTrace
 
-example : vtGood.nonImpersonating.isHolds = true := rfl
-example : vtGood.selfScoped.isHolds = true := rfl
-example : vtGood.causalActive.isHolds = true := rfl
-example : vtGood.ordered.isHolds = true := rfl
-example : vtBadImp.nonImpersonating.isViolated = true := rfl
-example : vtBadStale.causalActive.isViolated = true := rfl
+example : TraceCausalActive goodTrace := goodTrace.causalActive
+example : ¬TraceNonImpersonating badImpersonationTrace := badImpersonationTrace.not_nonImpersonating
+example : ¬TraceCausalActive badStaleObserveTrace := badStaleObserveTrace.not_causalActive
 
 end Examples.CoffeeSmoke

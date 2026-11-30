@@ -1,12 +1,7 @@
 /-
-  Baugr.Audit — Mechanical Zero-`sorryAx` Axiom Audit across EVERY Theorem in `Baugr`
+  Baugr.Audit — Mechanical Zero-`sorryAx` Axiom Audit across EVERY Theorem in `Baugr.Kernel`
 -/
-import Baugr
-
--- Baugr.Verdict
-#print axioms Baugr.Verdict.and_holds_iff
-#print axioms Baugr.Verdict.not_isHolds_iff_isViolated
-#print axioms Baugr.Independent.not_entails
+import Baugr.Kernel
 
 -- Baugr.Core
 #print axioms Baugr.DirKind.isOppositePromise_symm
@@ -47,9 +42,14 @@ import Baugr
 -- Baugr.Autonomy
 #print axioms Baugr.fragmentsFor_cons_out_of_scope
 #print axioms Baugr.viewOf_compose_out_of_scope
-#print axioms Baugr.blackBox_nonCoercion_out_of_scope
-#print axioms Baugr.surprise_directional_inert
-#print axioms Baugr.noCovertChannels_independent_of_observable
+#print axioms Baugr.nonInterfering_of_layers
+#print axioms Baugr.fullAutonomy_nonInterfering
+#print axioms Baugr.scopeLocalRead_surprise_inert
+#print axioms Baugr.localStep_fullAutonomy
+#print axioms Baugr.inert_fullAutonomy
+#print axioms Baugr.inert_ignores_imposition
+#print axioms Baugr.multiStep_preserves_env
+#print axioms Baugr.multiStepWithout_preserves_private_state
 
 -- Baugr.Binding
 #print axioms Baugr.complementaryPair_symm

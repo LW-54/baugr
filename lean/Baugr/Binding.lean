@@ -67,6 +67,12 @@ instance {A B C : Type} [DecidableEq A] (d₁ d₂ : Directional A B C) :
   unfold OfferAcceptPair
   infer_instance
 
+instance {A B C : Type} [DecidableEq A]
+    (compat : B → B → Prop) [∀ b₁ b₂, Decidable (compat b₁ b₂)]
+    (ag : Agent A B C) : Decidable (HasBinding compat ag) := by
+  unfold HasBinding
+  infer_instance
+
 -- ============================================================================
 -- Universal Laws of Bilateral Binding
 -- ============================================================================

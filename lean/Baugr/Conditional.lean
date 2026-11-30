@@ -84,6 +84,51 @@ def HasCompleteInfoFor {A B C : Type} (satisfies : B → C → Prop)
 def CompleteInfo {A B C : Type} (satisfies : B → C → Prop) (ag : Agent A B C) : Prop :=
   ∀ d ∈ ag.dirs, d.isPromise → HasCompleteInfoFor satisfies ag d
 
+instance {A B C : Type} [DecidableEq A]
+    (satisfies : B → C → Prop) [∀ b c, Decidable (satisfies b c)]
+    (ag : Agent A B C) (d : Directional A B C) (c : C) :
+    Decidable (SelfQuenched satisfies ag d c) := by
+  unfold SelfQuenched
+  infer_instance
+
+instance {A B C : Type} [DecidableEq A]
+    (satisfies : B → C → Prop) [∀ b c, Decidable (satisfies b c)]
+    (compat : B → B → Prop) [∀ b₁ b₂, Decidable (compat b₁ b₂)]
+    (ag : Agent A B C) (d : Directional A B C) (c : C) :
+    Decidable (AssistedQuenched satisfies compat ag d c) := by
+  unfold AssistedQuenched
+  infer_instance
+
+instance {A B C : Type} [DecidableEq A]
+    (satisfies : B → C → Prop) [∀ b c, Decidable (satisfies b c)]
+    (compat : B → B → Prop) [∀ b₁ b₂, Decidable (compat b₁ b₂)]
+    (ag : Agent A B C) (d : Directional A B C) :
+    Decidable (IsQuenched satisfies compat ag d) := by
+  unfold IsQuenched
+  cases d.cond <;> infer_instance
+
+instance {A B C : Type} [DecidableEq A]
+    (satisfies : B → C → Prop) [∀ b c, Decidable (satisfies b c)]
+    (compat : B → B → Prop) [∀ b₁ b₂, Decidable (compat b₁ b₂)]
+    (ag : Agent A B C) :
+    Decidable (AllQuenched satisfies compat ag) := by
+  unfold AllQuenched
+  infer_instance
+
+instance {A B C : Type} [DecidableEq A]
+    (satisfies : B → C → Prop) [∀ b c, Decidable (satisfies b c)]
+    (ag : Agent A B C) (d : Directional A B C) :
+    Decidable (HasCompleteInfoFor satisfies ag d) := by
+  unfold HasCompleteInfoFor
+  cases d.cond <;> infer_instance
+
+instance {A B C : Type} [DecidableEq A]
+    (satisfies : B → C → Prop) [∀ b c, Decidable (satisfies b c)]
+    (ag : Agent A B C) :
+    Decidable (CompleteInfo satisfies ag) := by
+  unfold CompleteInfo
+  infer_instance
+
 -- ============================================================================
 -- Universal Theorems on Conditional Promises & Complete Information
 -- ============================================================================
